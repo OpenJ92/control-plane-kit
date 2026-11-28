@@ -51,6 +51,13 @@ liveness. An independently declared HTTP verification contract keeps its own
 wait when its sample receiver configuration covers every check. Registered
 product admission and execution authority belong to Operations.
 
+A configured Docker image replacement can carry a `RetainedImagePredecessor`
+in its runtime effect. Operations constructs it from the approved graph pair and
+the previous successful installation receipt. It commits to both product
+selections, the unchanged runtime material and the expected container incarnation.
+The commitment travels with the request and its read-only observation. The Docker
+interpreter must verify the observed predecessor and access before removal.
+
 A product may declare payload-free `ConfigurationArtifactRequirement` values in
 the keyword-only `configuration_requirements` tuple. `product_configuration_slots`
 projects the canonical union of required and concrete declared slots. Every
