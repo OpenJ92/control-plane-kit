@@ -328,3 +328,14 @@ preserving the historical HTTP compiler. Its initial source checkpoint retains
 the original SQL review and all dependency/observation activities. Only after
 qualified whole-plan admission and the original SQL execution arm are connected
 may supported SQL coverage remove that review; V2 readiness alone is insufficient.
+
+## Retained image with declared checks
+
+`compile_retained_image_declared_checks_activity_plan` accepts one pinned image
+change on a managed workload with unchanged configuration, runtime access, secret
+selections and routes. It observes the existing management path, reconciles the
+workload, and observes its selected signed health kind. A fully covered HTTP
+sample contract keeps its own verification activity after the signed observation.
+Unsupported or partly covered verification contracts produce a review activity.
+See `RetainedImageDeclaredChecksTests` in the owning test module. Operations
+selects profiles and checks registered products.

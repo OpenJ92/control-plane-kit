@@ -12,3 +12,17 @@ This guard does not prove selection or registration. Operations #2012 must match
 the registered required/concrete slot union before discharging requirements,
 preserve reference/image and retain historical no-fresh-resolution cleanup.
 No effect dispatch, secret selection, history, retry or provider behavior changes.
+
+## Retained image replacement
+
+For a configured Docker reconciliation, `RetainedImagePredecessor.for_materials`
+checks that the prior and desired products differ only in image digest, build
+provenance and product pins. It binds the exact desired process material,
+workspace, plan, graph pair and runtime authority to the prior request fingerprint
+and the installed container incarnation reported by the earlier receipt.
+The optional `retained_image_predecessor` field survives request/intent conversion
+and read-only observation. Historical descriptors omit the field.
+
+Operations selects the successful prior receipt, checks current registration and
+authorizes dispatch. Docker checks the observed container and mounts before
+removal. The predecessor descriptor contains product pins and fingerprints only.
