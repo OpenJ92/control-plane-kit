@@ -437,6 +437,14 @@ consumer_kind = "production"
 consumer = "GraphAuthoringService ExecutionCoordinator and GatewayProbeCommandService require every active product"
 
 [[read]]
+module = "control_plane_kit_operations.postgres.product_store"
+selector = "RegisteredProductStore.require_active_for_update"
+category = "fixed-cardinality"
+sql = "unique workspace_id and descriptor_sha256 with exact product_reference and active status; SELECT 1 FOR UPDATE returns at most one row"
+consumer_kind = "production"
+consumer = "Retained image execution locks the prior and replacement product registrations by their exact references before dispatch"
+
+[[read]]
 module = "control_plane_kit_operations.postgres.runtime_authority_store"
 selector = "RuntimeAuthorityStore.get_active_for_update"
 category = "fixed-cardinality"
@@ -459,6 +467,14 @@ category = "public-paged"
 sql = "workspace active filter; authority identity keyset; LIMIT limit plus one"
 consumer_kind = "production"
 consumer = "InstanceReadService runtime-authority page projection"
+
+[[read]]
+module = "control_plane_kit_operations.postgres.runtime_authority_store"
+selector = "RuntimeAuthorityDeliveryStore.require_active_for_update"
+category = "fixed-cardinality"
+sql = "unique active workspace_id and authority_ref with exact delivery document; SELECT 1 FOR UPDATE returns at most one row"
+consumer_kind = "production"
+consumer = "Retained image execution locks each approved runtime authority delivery before dispatch"
 
 [[read]]
 module = "control_plane_kit_operations.postgres.runtime_authority_store"
