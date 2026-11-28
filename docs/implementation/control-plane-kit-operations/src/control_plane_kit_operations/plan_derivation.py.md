@@ -72,3 +72,5 @@ profile; current fresh selection belongs to runtime-management admission.
 Omitted and existing HTTP-only descriptors/fingerprints/replay stay unchanged.
 The initial plumbing checkpoint preserves SQL review and refuses execution
 until the qualified normal original-Wait arm is connected; it is not a release.
+
+The stored `retained-image-declared-checks-v1` profile replays the retained-image compiler against the recorded pair of graphs. This preserves the check ordering selected when the plan was prepared.

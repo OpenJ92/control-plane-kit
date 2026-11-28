@@ -43,3 +43,5 @@ pair or uncertain invocation. Both execution denials remain closed. Composition
 must lower these Operations records into Core/public interpreter inputs; the
 interpreter owns actual resolution, both fingerprint checks before pair emission,
 fresh ordinal credentials and sampling inside the original check budget.
+
+A retained-image HTTP wait binds the transit and workload signing roles to its original plan, projection, attempt, activity and declared check ID.

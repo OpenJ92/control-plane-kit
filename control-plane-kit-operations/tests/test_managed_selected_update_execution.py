@@ -37,6 +37,8 @@ class ManagedSelectedUpdateExecutionTests(chain.ManagedApplicationFixture):
         self.family = "version"
 
     def expected_derivation_profile(self):
+        if self.family == "retained-access":
+            return PlanDerivationProfile.RETAINED_IMAGE_DECLARED_CHECKS_V1
         return (PlanDerivationProfile.RETAINED_IMAGE_INGRESS_V1 if self.family == "image"
             else PlanDerivationProfile.MANAGED_UPDATE_V1)
 
@@ -102,6 +104,52 @@ class ManagedSelectedUpdateExecutionTests(chain.ManagedApplicationFixture):
         self.assertEqual(DEFAULT_GRAPH_CODEC.decode(stored.graph_descriptor).node("api").secret_selections,
             selected.node("api").secret_selections)
         return selected
+
+    def register_prerequisites(self):
+        super().register_prerequisites()
+        for delivery in self.graph.node("api").runtime_authority_deliveries:
+            with self.unit_of_work() as uow:
+                uow.stores.runtime_authority_deliveries.register(workspace_id="workspace-a", delivery=delivery,
+                    admitted_by="operator-a", admitted_at=chain.now())
+                uow.commit()
+        if self.family == "retained-access":
+            import control_plane_kit_operations as operations
+            from tests.test_postgres_coordinator_permissions import _CurrentCoordinatorPermission
+            _CurrentCoordinatorPermission.configure_permissions(self, self.worker.identity, installation="retained-image")
+            with self.unit_of_work() as uow:
+                runtime = uow.stores.runtime_authorities.get_active_for_update(
+                    "workspace-a", self.graph.runtimes["docker"].authority_ref)
+            assignments = operations.ManagedRuntimeAssignmentCommandService(self.unit_of_work,
+                administration_policy=self.admin_policy, capability_policy=self.capabilities,
+                clock=chain.now, id_factory=self.ids["session"])
+            assignments.grant(operations.GrantManagedRuntimeAccess(self.admin_context, "workspace-a", "docker",
+                runtime.authority_ref, runtime.registration_id, "local-docker", 0,
+                operations.IdempotencyKey("retained-image-management")))
+
+    async def invoke(self, route, role, **arguments):
+        if self.family == "retained-access" and route == "command.deployment.execute":
+            from control_plane_kit_core.planning import derive_schedule, project_activity_journal
+            from control_plane_kit_operations.activity_journal import activity_journal_events
+            from control_plane_kit_operations.workspace_permissions import WorkspaceContextResolver
+            run_id = arguments["path"]["run_id"]
+            command_key = (run_id, arguments["payload"]["idempotency_key"])
+            with self.unit_of_work() as uow:
+                run = uow.stores.execution.get_run(run_id)
+                plan = uow.stores.activity_history.get_plan(run.plan_id).plan
+                history = uow.stores.execution.events_for_run(run_id)
+                receipt = uow.stores.execution.command_receipt_for_idempotency(*command_key)
+            schedule = derive_schedule(plan, project_activity_journal(plan, activity_journal_events(history)).state)
+            if receipt is None and schedule.ready:
+                operation = schedule.ready[0].operation
+                qualifies = type(operation) is ReconcileNode or (type(operation) is StartNode and self.qualified_original)
+                if qualifies and operation.target.node_id == "api":
+                    self.qualified_commands.add(command_key)
+            if command_key in self.qualified_commands:
+                app = self.application(permission_policy=self.policy, runtime_registration=chain.RuntimeAdapterRegistration(
+                    self.runtime, exact_version_execute_with_authority=True, invocation_profile="cpk.semantic-invocations.v1"))
+                arguments["app"] = replace(app, authority_mode="dynamic", workspace_context_resolver=
+                    WorkspaceContextResolver(self.unit_of_work, installation_id=self.installation))
+        return await super().invoke(route, role, **arguments)
 
     async def author_initial_desired(self):
         self.consumer_provider, self.consumer_reference = admit_selection_reference(
@@ -267,6 +315,10 @@ class ManagedSelectedUpdateExecutionTests(chain.ManagedApplicationFixture):
         with self.unit_of_work() as uow:
             self.assertEqual(uow.stores.workspaces.get("workspace-a").current_graph_id,
                 self.before_update.current_graph_id)
+        accepted = await self.advance_selected_update()
+        self.assertEqual(accepted.secret_selections, material.secret_selections)
+
+    async def advance_selected_update(self):
         plan = self.update_plan
         advanced = await self.invoke("command.graph.advance-current", ControlPlaneServiceRole.LIFECYCLE,
             path={"workspace_id": "workspace-a", "run_id": self.update_run}, principal=self.worker,
@@ -282,8 +334,7 @@ class ManagedSelectedUpdateExecutionTests(chain.ManagedApplicationFixture):
             workspace = uow.stores.workspaces.get("workspace-a")
             accepted = uow.stores.graphs.get(workspace.current_graph_id)
         self.assertEqual(workspace.current_graph_id, plan["desired_graph_id"])
-        self.assertEqual(DEFAULT_GRAPH_CODEC.decode(accepted.graph_descriptor).node("api").secret_selections,
-            material.secret_selections)
+        return DEFAULT_GRAPH_CODEC.decode(accepted.graph_descriptor).node("api")
 
     async def test_existing_content_carries_exact_selected_version(self):
         self.family = "content"
@@ -309,3 +360,172 @@ class ManagedSelectedUpdateExecutionTests(chain.ManagedApplicationFixture):
         self.assertEqual(update.products[0].product.runtime_contract.configuration_artifacts,
             self.documents["api"].product.runtime_contract.configuration_artifacts)
         self.assertEqual(len(self.metadata_calls), 1)
+
+
+    def configure_retained_access(self, *, qualified_original):
+        from control_plane_kit_core.runtime_authority import (
+            RuntimeAuthorityAccessDelivery, RuntimeAuthorityAccessDeliveryKind,
+        )
+        from tests.test_postgres_accepted_installation_sources import _TwoIngressRuntime
+        self.runtime = _TwoIngressRuntime(self)
+        self.qualified_original = qualified_original
+        self.qualified_commands = set()
+        self.family = "retained-access"
+        delivery = RuntimeAuthorityAccessDelivery(self.graph.runtimes["docker"].authority_ref,
+            RuntimeAuthorityAccessDeliveryKind.LOCAL_DOCKER_SOCKET_MOUNT)
+        node = replace(self.graph.node("api"), runtime_authority_deliveries=(delivery,))
+        self.graph = self.graph.update_node(node)
+        selected = self.graph.update_node(replace(node, secret_selections=(
+            SecretVersionSelection(DELIVERY.reference, DELIVERY.intent, "version-1"),)))
+        self.graph = replace(self.graph, public_ingresses=self.native_before_path_graph(selected).public_ingresses)
+
+    async def test_retained_access_replacement_is_bound_to_original_installed_receipts(self):
+        from control_plane_kit_core.runtime_effect_observation import (
+            runtime_effect_intent_for_request, runtime_effect_intent_fingerprint,
+        )
+        self.configure_retained_access(qualified_original=True)
+        await self.prepare_content()
+        original, = (request for request in self.origin_calls if type(request.operation) is StartNode
+            and request.operation.target.node_id == "api")
+        original_incarnation = self.runtime.containers["api"]
+        result = await self.execute_content()
+        self.assertEqual(result["coordinator_status"], "completed")
+        update, = self.runtime.calls[len(self.origin_calls):]
+        predecessor = update.retained_image_predecessor
+        self.assertEqual(predecessor.prior_request_fingerprint,
+            runtime_effect_intent_fingerprint(runtime_effect_intent_for_request(original)))
+        self.assertEqual(predecessor.current_realization_fingerprint, original_incarnation)
+        self.assertEqual(update.authority_deliveries, original.authority_deliveries)
+        self.assertEqual(update.products[0].secret_selections, original.products[0].secret_selections)
+        self.assertEqual(update.source.base_graph_id, self.before_update.current_graph_id)
+        self.assertTrue(self.forged_managed_fold_refused)
+        accepted = await self.advance_selected_update()
+        self.assertEqual(accepted.metadata["product_descriptor_digest"], update.products[0].reference.descriptor_sha256.value)
+        self.assertEqual(accepted.secret_selections, original.products[0].secret_selections)
+        with self.unit_of_work() as uow:
+            configuration = uow.stores.configuration_acceptance.read_current_configuration("workspace-a", node_id="api")
+        self.assertTrue(configuration.bindings)
+        self.assertEqual({binding.source.identity.activity_id for binding in configuration.bindings},
+            {update.activity_id.value})
+
+    async def test_retained_access_replacement_requires_original_runtime_registration_proof(self):
+        from control_plane_kit_operations.coordinator import ExecutionCommandPreparationFailure
+        self.configure_retained_access(qualified_original=False)
+        await self.prepare_content()
+        original = self.runtime.containers["api"]
+        with self.assertRaisesRegex(ExecutionCommandPreparationFailure, "material-unavailable"):
+            await self.execute_content()
+        self.assertEqual(self.runtime.containers["api"], original)
+        self.assertEqual(tuple(self.runtime.calls), self.origin_calls)
+        with self.unit_of_work() as uow:
+            self.assertEqual(uow.stores.workspaces.get("workspace-a").current_graph_id,
+                self.before_update.current_graph_id)
+
+    async def check_registration_change_before_final_dispatch(self, change):
+        from control_plane_kit_operations.execution_invocations import ExecutionInvocationConflict
+        self.configure_retained_access(qualified_original=True)
+        await self.prepare_content()
+        original = self.runtime.containers["api"]
+        changed = []
+
+        def change_registration(request):
+            self.assertIs(type(request.operation), ReconcileNode)
+            with self.unit_of_work() as uow:
+                change(uow.stores, request)
+                uow.commit()
+            changed.append(request.activity_id.value)
+
+        self.runtime.before_dispatch = change_registration
+        with self.assertRaises(ExecutionInvocationConflict):
+            await self.execute_content()
+        self.assertEqual(changed, [next(activity.activity_id.value for activity in self.record.plan.activities
+            if type(activity.operation) is ReconcileNode)])
+        self.assertEqual(self.runtime.containers["api"], original)
+        self.assertEqual(tuple(self.runtime.calls), self.origin_calls)
+        with self.unit_of_work() as uow:
+            self.assertEqual(uow.stores.workspaces.get("workspace-a").current_graph_id,
+                self.before_update.current_graph_id)
+
+    async def test_retained_access_replacement_rechecks_delivery_before_final_dispatch(self):
+        def revoke_delivery(stores, request):
+            delivery, = request.authority_deliveries
+            stores.runtime_authority_deliveries.revoke(request.source.workspace_id, delivery.authority_ref)
+
+        await self.check_registration_change_before_final_dispatch(revoke_delivery)
+
+    async def test_retained_private_pull_scope_rechecked_before_final_dispatch(self):
+        from control_plane_kit_core.runtime_effects import ImagePullAuthority
+
+        def register_pull(stores, request):
+            material, = request.products
+            self.assertIsNone(material.pull_authority)
+            stores.image_pull_authorities.register(workspace_id=request.source.workspace_id,
+                authority=ImagePullAuthority(material.product.image.registry, None, "secret://local/workspace-a/pull"),
+                admitted_by="operator-a", admitted_at=chain.now())
+
+        await self.check_registration_change_before_final_dispatch(register_pull)
+
+    async def test_retained_private_pull_scope_at_plan_admission_and_fresh_effect(self):
+        from control_plane_kit_core.policies import PolicyScope
+        from control_plane_kit_core.runtime_effects import ImagePullAuthority
+        from control_plane_kit_operations.admission import ExecutionAdmissionDenied
+        from control_plane_kit_operations.workflows import InvalidOperationCommand
+        from tests.test_cpk_server_adapters import operator_principal
+
+        self.configure_retained_access(qualified_original=True)
+        prepared = await self.prepare_content(prepare_only=True)
+        workspace = {"workspace_id": "workspace-a"}
+        session = await self.invoke("command.operation-session.start", ControlPlaneServiceRole.LIFECYCLE,
+            path=workspace, payload={"title": "Recheck retained image", "idempotency_key": "private-pull-plan"})
+        plan_input = dict(session_id=session["session_id"], expected_current_graph_id=self.record.base_graph_id,
+            expected_desired_graph_id=self.record.desired_graph_id, expected_desired_graph_revision=self.record.desired_graph_revision)
+
+        def register_pull(repository, reference):
+            with self.unit_of_work() as uow:
+                registered = uow.stores.image_pull_authorities.register(workspace_id="workspace-a",
+                    authority=ImagePullAuthority("ghcr.io", repository, "secret://local/workspace-a/" + reference),
+                    admitted_by="operator-a", admitted_at=chain.now())
+                uow.commit()
+            return registered
+
+        register_pull("test/another-product", "unrelated")
+        control = await self.invoke("command.deployment.plan", ControlPlaneServiceRole.PLANNING,
+            path=workspace, payload=dict(plan_input, idempotency_key="unrelated-pull"))
+        self.assertNotEqual(control["plan_id"], self.record.plan_id)
+        matching = register_pull("test/chain-api", "matching")
+        plans_before = self.rows("cpk_activity_plans")
+        refused = "retained image replacement requires no image pull authority"
+        with self.assertRaisesRegex(InvalidOperationCommand, refused):
+            await self.invoke("command.deployment.plan", ControlPlaneServiceRole.PLANNING,
+                path=workspace, payload=dict(plan_input, idempotency_key="matching-pull"))
+        self.assertEqual(self.rows("cpk_activity_plans"), plans_before)
+        await self.invoke("command.approval.decide", ControlPlaneServiceRole.APPROVAL,
+            path=dict(workspace, approval_id=prepared["approval_request_id"]),
+            payload={"session_id": self.record.session_id, "decision": "approved", "idempotency_key": "approve-retained"},
+            principal=operator_principal(subject_id="manager-a", scopes=(PolicyScope.PLAN_APPROVE,)))
+        admit = dict(session_id=self.record.session_id, approval_request_id=prepared["approval_request_id"], readiness=[])
+        requests_before = self.rows("cpk_execution_requests")
+        with self.assertRaisesRegex(ExecutionAdmissionDenied, refused):
+            await self.invoke("command.deployment.admit", ControlPlaneServiceRole.ADMISSION,
+                path=dict(workspace, plan_id=self.record.plan_id), payload=dict(admit, idempotency_key="matching-pull-admit"))
+        self.assertEqual(self.rows("cpk_execution_requests"), requests_before)
+        with self.unit_of_work() as uow:
+            uow.stores.image_pull_authorities.revoke("workspace-a", matching.authority_id)
+            uow.commit()
+        admitted = await self.invoke("command.deployment.admit", ControlPlaneServiceRole.ADMISSION,
+            path=dict(workspace, plan_id=self.record.plan_id), payload=dict(admit, idempotency_key="revoked-pull-admit"))
+        claim = await self.invoke("command.run.claim", ControlPlaneServiceRole.LIFECYCLE,
+            path=dict(workspace, run_id=admitted["execution_request_id"]), principal=self.worker,
+            payload={"lease_duration_seconds": 1800, "idempotency_key": "claim-retained"})
+        self.update_run, self.update_generation = claim["run_id"], claim["claim_generation"]
+        await self.invoke("command.run.start", ControlPlaneServiceRole.EXECUTION,
+            path=dict(workspace, run_id=self.update_run), principal=self.worker,
+            payload={"claim_generation": self.update_generation, "idempotency_key": "start-retained"})
+        self.health.responses.append(chain.NativeConnectionOutcome.CONNECTED)
+        register_pull("test", "parent-repository")
+        with self.assertRaisesRegex(InvalidOperationCommand, refused):
+            await self.execute_content()
+        self.assertEqual(tuple(self.runtime.calls), self.origin_calls)
+        with self.unit_of_work() as uow:
+            self.assertEqual(uow.stores.workspaces.get("workspace-a").current_graph_id,
+                self.before_update.current_graph_id)

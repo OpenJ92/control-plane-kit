@@ -115,3 +115,7 @@ The same pure material-node selector is used by the existing configuration
 preparation store before its bounded ingress-reference reads. This keeps
 configuration-bearing graphs and the ordinary context on the same pinned
 connector selection; no historical request is enriched after admission.
+
+A retained-image reconciliation requires preparation against the accepted installation. Calling the ordinary runtime effect lowering path for that activity fails before a request can reach Docker.
+
+Lowering refuses a matching image pull grant for this profile. This constraint covers delivery of credentials. Docker’s ordinary behavior for anonymous image pulls remains a separate interpreter concern.

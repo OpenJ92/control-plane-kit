@@ -42,3 +42,5 @@ focused Operations composition nonreproduction, not full-suite acceptance,
 provider conformance, a diagnosis of the live error or permission to replay it.
 See the [governing result](https://github.com/OpenJ92/control-plane-kit/issues/2076#issuecomment-6593705646)
 for the prior failed attempts and next boundary.
+
+The optional pre-dispatch hook allows a test to change authority after credential resolution and observe the final dispatch decision through Operations.

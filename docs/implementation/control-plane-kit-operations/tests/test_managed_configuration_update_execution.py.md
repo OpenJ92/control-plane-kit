@@ -18,3 +18,5 @@ attempt, dispatch, configuration claim/reference mutation, desired workload
 health or advancement. The exact existing InvalidOperationCommand remains
 mandatory at reconcile lowering. This replaces only the obsolete assumption
 that the first command reaches replacement; content V1 coverage remains.
+
+The fixture returns the pending plan when a scenario stops at preparation so the caller can change a registration before requesting execution.

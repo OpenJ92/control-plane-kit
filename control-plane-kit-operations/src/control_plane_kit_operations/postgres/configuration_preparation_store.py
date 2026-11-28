@@ -232,7 +232,8 @@ class _OrdinaryStartReadBoundsOwner:
         base_pair = (material.base_graph.source_authored_graph_id, material.base_graph.projection_id)
         from control_plane_kit_operations.plan_derivation import PlanDerivationProfile
         managed_update = material.plan_record.derivation_profile in (
-            PlanDerivationProfile.MANAGED_UPDATE_V1, PlanDerivationProfile.RETAINED_IMAGE_INGRESS_V1)
+            PlanDerivationProfile.MANAGED_UPDATE_V1, PlanDerivationProfile.RETAINED_IMAGE_INGRESS_V1,
+            PlanDerivationProfile.RETAINED_IMAGE_DECLARED_CHECKS_V1)
         # Ordinary initial execution still starts without accepted receiver
         # history. The closed retained-update profiles are the only continuations:
         # its base receivers must already have accepted origins and its new
@@ -619,6 +620,8 @@ class ConfigurationPreparationStore:
             *, prepared_runtime=False):
         if self._ordinary_owner is not None or unit_of_work.stores.configuration_preparation is not self:
             raise _Unavailable
+        if command.intent.retained_image_predecessor is not None and not prepared_runtime:
+            raise _Unavailable
         owner = _OrdinaryStartReadBoundsOwner(unit_of_work, guard, prefix, prepared_runtime=prepared_runtime)
         owner._identity = command.transition.identity
         self._ordinary_owner = owner
@@ -676,7 +679,7 @@ class ConfigurationPreparationStore:
                       AND jsonb_typeof(payload->'version')='number'
                       AND ((payload->>'version'='1' AND payload->>'derivation_profile'
                             IN ('structural-v1','management-graph-pair-v1','managed-update-v1',
-                                'retained-image-ingress-v1'))
+                                'retained-image-ingress-v1','retained-image-declared-checks-v1'))
                         OR (payload->>'version'='2' AND payload->>'derivation_profile'
                             IN ('configuration-cleanup-v1','configuration-cleanup-v2')))
                     THEN payload->'plan'
@@ -844,7 +847,93 @@ class ConfigurationPreparationStore:
             raise _Unavailable
         observed = acceptance._observed_bindings(receipt, rows, read)
         refs = tuple(binding.ref for binding in observed.bindings)
-        return _propose_configuration(identity, intent, refs), observed.bindings
+        proposed = _propose_configuration(identity, intent, refs)
+        from control_plane_kit_operations.plan_derivation import PlanDerivationProfile
+        if material.plan_record.derivation_profile is PlanDerivationProfile.RETAINED_IMAGE_DECLARED_CHECKS_V1:
+            if (type(activity.operation) is not ReconcileNode
+                    or (workspace.desired_graph_id, workspace.desired_realized_projection_id, workspace.desired_graph_revision)
+                    != (material.plan_record.desired_graph_id, material.plan_record.desired_realized_projection_id,
+                        material.plan_record.desired_graph_revision)):
+                raise _Unavailable
+            from dataclasses import replace
+            binding = self._retained_image_predecessor(stores, material, base, receipt, observed, proposed, read)
+            proposed = replace(proposed, retained_image_predecessor=binding)
+        return proposed, observed.bindings
+
+    @staticmethod
+    def _retained_image_predecessor(stores, material, base, receipt, observed, proposed, read):
+        """Join the accepted configuration source to the same installation's receipts and dispatch."""
+        from control_plane_kit_core.configuration_installation import (
+            configuration_installation_receipt_for_result, configuration_installation_receipt_for_observation,
+        )
+        from control_plane_kit_core.configuration_invocation import configuration_invocation_correlation_for_request
+        from control_plane_kit_core.operations import EffectAttemptStatus
+        from control_plane_kit_core.runtime_effect_observation import runtime_effect_request_for_intent
+        from control_plane_kit_core.runtime_effects import RetainedImagePredecessor
+        from control_plane_kit_operations.effect_outcome_evidence import ExecutionEffectOutcome, ObservedEffectOutcome
+        from control_plane_kit_operations.execution_invocations import (
+            ExecutionInvocationDisposition, ExecutionInvocationKind, ExecutionInvocationOutcome,
+        )
+        from control_plane_kit_operations.runtime_effects import _products_for_context
+        from control_plane_kit_core.secret_installation import (
+            secret_installation_receipt_for_result, secret_installation_receipt_for_observation,
+        )
+        desired, = proposed.products
+        key = desired.runtime_id, desired.node_id
+        sources = {binding.source.identity for binding in observed.bindings}
+        if len(sources) != 1 or proposed.configuration_instances.instances != tuple(b.ref for b in observed.bindings):
+            raise _Unavailable
+        identity, = sources
+        original = stores.effect_attempt_intents.get(identity)
+        attempt = stores.effect_attempts.get(identity)
+        record = stores.effect_outcomes.get(identity, attempt.latest_transition_event.event_id)
+        old_request = runtime_effect_request_for_intent(original.intent, effect_id=original.original_start_event.event_id)
+        fp = original.request_fingerprint
+        if (record.attempt != attempt or attempt.state.status is not EffectAttemptStatus.SUCCEEDED
+                or fp != attempt.state.request_fingerprint or record.outcome.request_fingerprint != fp
+                or any(b.source.source.request_fingerprint != fp for b in observed.bindings)
+                or old_request.configuration_instances != proposed.configuration_instances
+                or old_request.authority_ref != proposed.authority_ref
+                or old_request.authority_deliveries != proposed.authority_deliveries):
+            raise _Unavailable
+        activity = material.plan_record.plan.activity(proposed.activity_id)
+        if old_request.products != _products_for_context(material, base, desired.runtime_id, activity):
+            raise _Unavailable
+        authority = tuple(r for r in material.runtime_authorities if r.authority_ref == proposed.authority_ref)
+        dispatch = stores.execution.original_final_invocation(identity, original_event_id=old_request.effect_id,
+            request_fingerprint=fp, kind=ExecutionInvocationKind.PREPARED_RUNTIME_DISPATCH)
+        if (len(authority) != 1 or dispatch is None
+                or dispatch.disposition is not ExecutionInvocationDisposition.ADMITTED
+                or dispatch.outcome is not ExecutionInvocationOutcome.RETURNED
+                or dispatch.runtime_registration_id != authority[0].registration_id):
+            raise _Unavailable
+        outcome = record.outcome
+        correlation = configuration_invocation_correlation_for_request(old_request)
+        if type(outcome) is ExecutionEffectOutcome:
+            configuration = configuration_installation_receipt_for_result(correlation, outcome.result)
+            secrets = secret_installation_receipt_for_result(old_request, outcome.result)
+        elif type(outcome) is ObservedEffectOutcome:
+            configuration = configuration_installation_receipt_for_observation(correlation, outcome.observation)
+            secrets = secret_installation_receipt_for_observation(old_request, outcome.observation)
+        else:
+            raise _Unavailable
+        if configuration is None or (secrets is not None and
+                (secrets.disposition, secrets.prior_realization_fingerprint, secrets.current_realization_fingerprint) !=
+                (configuration.disposition, configuration.prior_realization_fingerprint,
+                    configuration.current_realization_fingerprint)):
+            raise _Unavailable
+        if key in stores.configuration_acceptance._installation_nodes(base):
+            bundle = stores.configuration_acceptance._installation_bundle(*receipt[:3], read)
+            installed = tuple(b for b in bundle.bindings if b.key == key)
+            if (secrets is None or len(installed) != 1 or installed[0].source != identity
+                    or installed[0].original_request_fingerprint != fp
+                    or installed[0].outcome_fingerprint != outcome.outcome_fingerprint):
+                raise _Unavailable
+        return RetainedImagePredecessor.for_materials(workspace_id=proposed.source.workspace_id,
+            plan_id=proposed.source.plan_id, base_graph_id=proposed.source.base_graph_id,
+            desired_graph_id=proposed.source.desired_graph_id, authority_ref=proposed.authority_ref,
+            previous=old_request.products[0], desired=desired, prior_request_fingerprint=fp,
+            current_realization_fingerprint=configuration.current_realization_fingerprint)
 
     def _node_history(self, ref, read):
         """Discover both indexed sides before proving any source or pairing."""

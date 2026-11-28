@@ -36,3 +36,5 @@ admission and the independent managed replacement-receipt check. Existing plan,
 request, operation, current authority, fencing and correlation joins are unchanged.
 A forged success without replacement installation evidence must still refuse
 before durable folding. Other declaration/verifier/cleanup profiles are not widened.
+
+The retained-image declared-checks profile rejects a successful configuration replacement whose reported prior incarnation differs from the predecessor recorded on the original intent. The ordinary Core receipt reader also binds secret installation to the same old and new incarnation.

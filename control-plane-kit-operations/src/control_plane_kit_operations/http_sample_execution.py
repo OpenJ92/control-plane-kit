@@ -3,9 +3,10 @@ from dataclasses import dataclass, replace
 
 from control_plane_kit_core._node_control_public_wire import reference_violation
 from control_plane_kit_core.public_ingress import NamedPublicIngress, PublicIngressExposure
-from control_plane_kit_core.planning import NodeTarget, StartRuntime, WaitForHealthy
+from control_plane_kit_core.planning import NodeTarget, ReconcileNode, StartRuntime, WaitForHealthy
 from control_plane_kit_core.topology import DEFAULT_GRAPH_CODEC
 from control_plane_kit_core.types import RuntimeKind
+from control_plane_kit_operations.plan_derivation import PlanDerivationProfile
 from control_plane_kit_operations.graph_authoring import product_reference_in_node
 from control_plane_kit_operations.http_sample_compatibility import (
     GatewayHttpSampleBinding, HttpSampleCompatibility, bind_http_sample_compatibility,
@@ -79,6 +80,13 @@ def load_http_sample_route(stores, *, workspace_id, plan, node_id, support):
         desired=desired, products=products, node_id=node_id, support=support)
 
 
+def requires_http_sample_execution(plan):
+    if plan.derivation_profile is PlanDerivationProfile.MANAGED_HTTP_SAMPLE_BOOTSTRAP_V1:
+        return True
+    return (plan.derivation_profile is PlanDerivationProfile.RETAINED_IMAGE_DECLARED_CHECKS_V1
+        and any(type(activity.operation) is WaitForHealthy for activity in plan.plan.activities))
+
+
 def require_http_sample_plan_support(*, workspace_id, plan, current, desired, products,
         runtime_authorities, support):
     """Complete plan compatibility; caller separately qualifies its actual consumer."""
@@ -88,6 +96,9 @@ def require_http_sample_plan_support(*, workspace_id, plan, current, desired, pr
     graph = DEFAULT_GRAPH_CODEC.decode(desired.graph_descriptor)
     starts = tuple(activity.operation.target.runtime_id for activity in plan.plan.activities
         if type(activity.operation) is StartRuntime)
+    retained = plan.derivation_profile is PlanDerivationProfile.RETAINED_IMAGE_DECLARED_CHECKS_V1
+    replacements = tuple(activity.operation.target.node_id for activity in plan.plan.activities
+        if type(activity.operation) is ReconcileNode)
     for identity in starts:
         runtime = graph.runtimes[identity]
         authorities = tuple(value for value in runtime_authorities
@@ -106,7 +117,13 @@ def require_http_sample_plan_support(*, workspace_id, plan, current, desired, pr
         authorities = tuple(value for value in runtime_authorities
             if value.workspace_id == workspace_id and value.authority_ref == runtime.authority_ref
             and value.runtime_kind is RuntimeKind.DOCKER and value.status.value == "active")
-        if node.runtime_id not in starts or len(authorities) != 1:
+        if retained:
+            # The canonical graph-pair plan replaces this workload on its retained runtime.
+            # select_http_sample_route independently rederives the entire pinned plan below.
+            placed = replacements == (node.node_id,) and not starts
+        else:
+            placed = node.runtime_id in starts
+        if not placed or len(authorities) != 1:
             raise ValueError("HTTP sample execution runtime is unavailable")
         route = select_http_sample_route(workspace_id=workspace_id, plan=plan, current=current,
             desired=desired, products=products, node_id=node.node_id, support=support)

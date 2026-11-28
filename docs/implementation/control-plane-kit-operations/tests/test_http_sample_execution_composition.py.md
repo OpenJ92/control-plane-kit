@@ -11,3 +11,5 @@ private Docker TLS roles; ordinary verification keeps its existing roles and
 fingerprints. The declared adapter never executes and earns no native or
 reached-check qualification. Genuine command/admission/history and native
 composition remain separate owning proofs.
+
+A two-check retained workload requires two signing-role acquisitions per check and no private Docker connection credentials.

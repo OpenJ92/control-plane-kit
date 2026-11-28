@@ -24,3 +24,5 @@ neither current permission nor evidence of installed configuration or responses.
 No stores, credentials, provider or network handles are accepted; no durable
 receipt or executable authority is created. Both execution denials stay closed.
 Consumers must load owner records and enforce current admission separately.
+
+Retained-image revision pairs use the same graph-pinned public HTTP receiver, gateway and product checks as a fresh deployment. Re-derivation uses the stored retained planning profile and selects the approved wait target.

@@ -15,3 +15,5 @@ and digest, including revoked admissions, with the existing 262144-byte
 descriptor ceiling. It reconstructs and validates the original reference rather
 than hashing display data. These methods do not commit, mutate registrations,
 fetch images, or grant cross-workspace access; the application owns authorization.
+
+The final replacement dispatch can lock an active registration by workspace and immutable product reference. It uses this check for both images without transferring either descriptor body a second time.

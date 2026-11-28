@@ -43,3 +43,7 @@ publication association checks with the private gateway child association owner.
 This service still locks the rotation and requires its current admitting phase,
 exact publication version and canonical projected child plan. Later execution
 consumes the original admitted association without rerunning that new-child policy.
+
+On retained image changes, admission revalidates the pinned product pair against the management planner. When the plan includes an independent HTTP wait, it also requires the registered native sampling adapter, the active runtime authority and full registered check coverage.
+
+Execution admission checks the image-pull scope again because workspace registrations can change after plan preparation.

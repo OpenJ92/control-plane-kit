@@ -17,3 +17,5 @@ wire language. Independent localhost examples refuse, while a Core-valid long
 issuer and a nondefault route alias survive unchanged. The frozen expected route
 slot in these generic tests describes the inspected product owner's contract;
 Operations must receive it as input rather than embed the production constant.
+
+The retained image case binds an actual successor and checks its declared samples on an existing runtime, rejecting a missing runtime authority or successor registration.

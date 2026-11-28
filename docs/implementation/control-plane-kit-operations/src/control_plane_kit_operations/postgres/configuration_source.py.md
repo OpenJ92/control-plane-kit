@@ -22,3 +22,5 @@ shared component caps and the 80,000-byte aggregate using known coordinates plus
 the full unknown 16,384-byte event, 2,048-byte event ID and 64-byte time/kind caps.
 Canonical JSON size alone is insufficient. Postinsert original commitment and
 protection verification still run; preflight does not replace them.
+
+The bounded configuration-source projection accepts the optional retained-image predecessor field in a recorded intent. Historical requests remain readable with their original field set.

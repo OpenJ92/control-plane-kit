@@ -804,10 +804,25 @@ def _require_original_observation_plan(original, plan, *, request=None):
                         (original.workspace_id, original.request_id, plan.plan_id, plan.session_id)):
                 raise ValueError
         return plan.derivation_profile in (
-            PlanDerivationProfile.MANAGED_UPDATE_V1, PlanDerivationProfile.RETAINED_IMAGE_INGRESS_V1)
+            PlanDerivationProfile.MANAGED_UPDATE_V1, PlanDerivationProfile.RETAINED_IMAGE_INGRESS_V1,
+            PlanDerivationProfile.RETAINED_IMAGE_DECLARED_CHECKS_V1)
     except (ValueError, TypeError, AttributeError, KeyError, RecursionError):
         pass
     raise OperationsRecordError("effect outcome original plan is invalid") from None
+
+
+def _require_replaced_installation(plan, material, receipt):
+    """Validate the configuration receipt against the approved predecessor when required.
+
+    The Core secret receipt reader independently requires the same disposition
+    and both incarnation fingerprints when the node has selected secrets.
+    """
+    if receipt is None or receipt.disposition is not ConfigurationInstallationDisposition.REPLACED:
+        raise ValueError
+    if plan.derivation_profile is PlanDerivationProfile.RETAINED_IMAGE_DECLARED_CHECKS_V1:
+        predecessor = material.retained_image_predecessor
+        if predecessor is None or receipt.prior_realization_fingerprint != predecessor.current_realization_fingerprint:
+            raise ValueError
 
 
 def _require_observed_configuration_receipt(original, observation, *, original_plan=None, request=None):
@@ -824,8 +839,8 @@ def _require_observed_configuration_receipt(original, observation, *, original_p
                 original.original_start_event.event_id, intent.kind, intent.source,
                 intent.operation, intent.configuration_instances)
             receipt = configuration_installation_receipt_for_observation(correlation, observation)
-        if required and (receipt is None or receipt.disposition is not ConfigurationInstallationDisposition.REPLACED):
-            raise ValueError
+        if required:
+            _require_replaced_installation(original_plan, original.intent, receipt)
         return receipt
     except (ValueError, TypeError, AttributeError, KeyError, RecursionError):
         pass

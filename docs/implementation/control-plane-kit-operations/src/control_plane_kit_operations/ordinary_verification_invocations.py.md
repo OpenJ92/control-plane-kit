@@ -12,3 +12,5 @@ arm does not connect to Docker and declares no unused private TLS roles.
 Ordinary Docker profiles retain their prior target recipe and TLS/password
 roles. The profile and family bound are immutable history descriptions, not
 current authority or evidence that a runtime consumes the supplied capability.
+
+On a retained-image declared HTTP wait, each check acquires the signed sample roles. No database readiness or private Docker connection roles are introduced for the HTTP request.

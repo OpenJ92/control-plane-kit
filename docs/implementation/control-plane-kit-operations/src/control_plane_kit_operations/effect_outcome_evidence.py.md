@@ -13,3 +13,5 @@ Native acceptance retains its original sample and acceptance reason; successful
 connection, signed management path, public readiness, replacement/configuration
 receipt and protected workload health remain separate facts. No new provider,
 credential, network, database schema or retry surface is added by the profile.
+
+A successful observation for the retained-image declared-checks profile must identify the approved prior incarnation. The same comparison protects direct successful results on admission and durable fold.

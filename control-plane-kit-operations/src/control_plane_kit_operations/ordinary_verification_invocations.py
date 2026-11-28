@@ -109,7 +109,8 @@ def ordinary_verification_invocation_profile(intent, *, original_event_id, runti
         from control_plane_kit_operations.plan_derivation import PlanDerivationProfile
         if plan.plan_id != intent.source.plan_id:
             raise ValueError("ordinary verification plan is incongruent")
-        sample = plan.derivation_profile is PlanDerivationProfile.MANAGED_HTTP_SAMPLE_BOOTSTRAP_V1
+        sample = plan.derivation_profile in (PlanDerivationProfile.MANAGED_HTTP_SAMPLE_BOOTSTRAP_V1,
+            PlanDerivationProfile.RETAINED_IMAGE_DECLARED_CHECKS_V1)
         managed = plan.derivation_profile is PlanDerivationProfile.MANAGED_SQL_HTTP_BOOTSTRAP_V1
         if managed:
             checks = request.products[0].product.runtime_contract.verification.checks
@@ -119,8 +120,9 @@ def ordinary_verification_invocation_profile(intent, *, original_event_id, runti
                 and checks[0].policy.maximum_attempts == 1)
             if not sample and not (sql and type(runtime_authority.authority) is LocalDockerSocketAuthority):
                 raise ValueError("managed verification check shape or local runtime is unsupported")
-        if sample and any(type(check) is not HttpCheck
-                for check in request.products[0].product.runtime_contract.verification.checks):
+        declared = request.products[0].product.runtime_contract.verification.checks
+        if sample and (any(type(check) is not HttpCheck for check in declared)
+                or (plan.derivation_profile is PlanDerivationProfile.RETAINED_IMAGE_DECLARED_CHECKS_V1 and not declared)):
             raise ValueError("HTTP sample check is unsupported")
     target = hashlib.sha256(rfc8785.dumps(dict(
         domain="cpk.ordinary-verification-acquisition-target.v1",

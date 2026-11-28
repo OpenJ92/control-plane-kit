@@ -102,3 +102,5 @@ No existing row or uncertain attempt is rewritten. The history store owns the
 strict legacy/envelope representation. Fresh managed planning now exists;
 transport adoption remains separate work. The closed profile's prior reader
 upgrade/downgrade requirements still apply before any rollout.
+
+Preparing a retained-image plan checks for pull authority scoped to the successor image. An active match puts the replacement outside this profile. Registrations for unrelated repositories do not affect the plan.

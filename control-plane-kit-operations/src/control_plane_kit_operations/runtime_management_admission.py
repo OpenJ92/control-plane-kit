@@ -21,6 +21,7 @@ from control_plane_kit_core.planning import (
     ActivityPlan,
     ManagementBootstrapStage,
     ObserveManagementBootstrap,
+    ReconcileNode,
     StartRuntime,
     compile_activity_plan,
 )
@@ -124,16 +125,20 @@ def runtime_management_plan_profile(
                         and not runtime_management_planning_is_unsupported(transition, registered_products=registered_products)):
                     return PlanDerivationProfile.EXISTING_RUNTIME_BOOTSTRAP_V1
                 return None
-        retained = derive_activity_plan(
-            transition, profile=PlanDerivationProfile.RETAINED_IMAGE_INGRESS_V1,
-        )
-        if retained.activities and retained.ready_for_execution:
-            if (_registered_retained_image_shape(transition.current.graph, transition.desired.graph,
-                    registered_products)
-                    and not runtime_management_planning_is_unsupported(
-                        transition, registered_products=registered_products)):
-                return PlanDerivationProfile.RETAINED_IMAGE_INGRESS_V1
-            return None
+        if _managed_image_nodes(before, after):
+            recognized = False
+            for profile in (PlanDerivationProfile.RETAINED_IMAGE_INGRESS_V1,
+                    PlanDerivationProfile.RETAINED_IMAGE_DECLARED_CHECKS_V1):
+                retained = derive_activity_plan(transition, profile=profile)
+                if retained.activities and retained.ready_for_execution:
+                    recognized = True
+                    if (_registered_retained_image_shape(before, after, registered_products,
+                            declared_checks=profile is PlanDerivationProfile.RETAINED_IMAGE_DECLARED_CHECKS_V1)
+                            and not runtime_management_planning_is_unsupported(
+                                transition, registered_products=registered_products)):
+                        return profile
+            if recognized:
+                return None
     if type(transition) is not UpdateDeployment or not (
         _managed_update_candidate_shape(transition.current.graph, transition.desired.graph)
         or _managed_content_runtime(transition.current.graph, transition.desired.graph) is not None
@@ -220,7 +225,8 @@ def runtime_management_execution_is_unsupported(
         return True
     # This closed recorded profile cannot inherit legacy no-management/empty exemptions.
     # Revalidate its own compiler, never the fresh-preparation profile selector.
-    if derivation_profile is PlanDerivationProfile.RETAINED_IMAGE_INGRESS_V1:
+    if derivation_profile in (PlanDerivationProfile.RETAINED_IMAGE_INGRESS_V1,
+            PlanDerivationProfile.RETAINED_IMAGE_DECLARED_CHECKS_V1):
         if plan is None:
             return True
         validated_current = validate_graph(current, codec=codec)
@@ -232,7 +238,8 @@ def runtime_management_execution_is_unsupported(
         return (type(transition) is not UpdateDeployment
             or not canonical.activities or not canonical.ready_for_execution
             or plan != canonical
-            or not _registered_retained_image_shape(current, desired, registered_products))
+            or not _registered_retained_image_shape(current, desired, registered_products,
+                declared_checks=derivation_profile is PlanDerivationProfile.RETAINED_IMAGE_DECLARED_CHECKS_V1))
     registered_management = any(
         product.reference in references
         and (
@@ -527,7 +534,17 @@ def _registered_bootstrap_products(current, desired, registered_products):
         return False
 
 
-def _registered_retained_image_shape(current, desired, registered_products):
+def retained_image_has_pull_authority(pull_store, workspace_id, plan, desired, registered_products):
+    """Check the registered replacement target for a credentialed pull."""
+    target, = (activity.operation.target.node_id for activity in plan.activities
+        if type(activity.operation) is ReconcileNode)
+    product = _selected_product(desired.node(target), registered_products)
+    if product is None or product.workspace_id != workspace_id:
+        raise ValueError("retained image registration is unavailable")
+    return pull_store.has_active_for_image(workspace_id, product.descriptor_document.product.image)
+
+
+def _registered_retained_image_shape(current, desired, registered_products, *, declared_checks=False):
     """Bind the separate Core image relation to exact active full-contract truth."""
     try:
         nodes = _managed_image_nodes(current, desired)
@@ -540,12 +557,17 @@ def _registered_retained_image_shape(current, desired, registered_products):
         if old is None or new is None:
             return False
         old_product, new_product = old.descriptor_document.product, new.descriptor_document.product
+        if declared_checks:
+            permitted_image = replace(old_product.image, digest=new_product.image.digest,
+                provenance=new_product.image.provenance)
+            if replace(old_product, identity=new_product.identity, image=permitted_image) != new_product:
+                return False
         if (old_product.runtime_contract != new_product.runtime_contract
                 or before.metadata["oci_image"] != old_product.image.execution_reference
                 or after.metadata["oci_image"] != new_product.image.execution_reference):
             return False
         return _managed_retained_participants_are_exact(
-            current, desired, after.runtime_id, registered_products)
+            current, desired, after.runtime_id, registered_products, declared_checks=declared_checks)
     except (TypeError, ValueError, KeyError, AttributeError, RecursionError):
         return False
 
@@ -578,7 +600,7 @@ def _managed_content_runtime(current, desired):
     return node.runtime_id
 
 
-def _managed_retained_participants_are_exact(current, desired, runtime_id, registered_products):
+def _managed_retained_participants_are_exact(current, desired, runtime_id, registered_products, *, declared_checks=False):
     """Bind every participant and the complete routes of the affected runtime."""
     try:
         runtime = desired.runtimes[runtime_id]
@@ -592,12 +614,13 @@ def _managed_retained_participants_are_exact(current, desired, runtime_id, regis
                     continue
                 product = _selected_product(node, registered_products)
                 if (product is None or not _node_matches_product(node, product)
-                        or node.runtime_authority_deliveries):
+                        or (node.runtime_authority_deliveries and not declared_checks)):
                     return False
                 products[node.node_id] = product
             if not _management_routes_are_exact(
                 _configured_management_routes(graph, gateway_id),
-                _expected_management_routes(graph, products, gateway_id, runtime_id=runtime_id),
+                _expected_management_routes(graph, products, gateway_id, runtime_id=runtime_id,
+                    include_liveness=declared_checks),
             ):
                 return False
     except (TypeError, ValueError, KeyError, AttributeError, RecursionError):
@@ -740,12 +763,14 @@ def _configured_management_routes(graph, gateway_id):
     )
 
 
-def _expected_management_routes(graph, products, gateway_id, *, runtime_id=None):
+def _expected_management_routes(graph, products, gateway_id, *, runtime_id=None, include_liveness=False):
     configurations = {}
     for node in graph.nodes.values():
         if runtime_id is not None and node.runtime_id != runtime_id:
             continue
-        if node.node_id != gateway_id and not _has_readiness(node):
+        if (node.node_id != gateway_id and not _has_readiness(node)
+                and not (include_liveness and any(NodeHealthReadKind.LIVENESS in surface.health_reads
+                    for surface in node.block_spec.control_surfaces))):
             continue
         artifact = select_receiver_node_control_configuration_artifact(
             artifacts=node.configuration_artifacts,
