@@ -23,6 +23,12 @@ from control_plane_kit_operations.products import (
 )
 
 
+_ACTIVE_IMAGE_SCOPE = (
+    "workspace_id=%s AND registry=%s AND status='active' AND "
+    "(repository IS NULL OR repository=%s OR left(%s,length(repository)+1)=repository||'/')"
+)
+
+
 class ImagePullAuthorityStore:
     """Persist pull authority admitted into one workspace's operational truth."""
 
@@ -135,6 +141,16 @@ class ImagePullAuthorityStore:
         )
         return self.get(workspace_id, authority_id)
 
+    def has_active_for_image(self, workspace_id, image) -> bool:
+        """Check the target registry/repository scope without fetching credential references."""
+        from .configuration_evidence import _active_read
+        query = "SELECT EXISTS (SELECT 1 FROM cpk_image_pull_authorities WHERE " + _ACTIVE_IMAGE_SCOPE + ")"
+        params = (workspace_id, image.registry, image.repository, image.repository)
+        read = _active_read(self._connection)
+        if read is None:
+            return self._connection.execute(query, params).fetchone()[0]
+        return read.query(query, params, records=1, octets=1, cells=1)[0][0]
+
     def _configuration_image_authorities(self, workspace_id, image, read):
         # OCI repository syntax admits at most 128 nonempty components within
         # 255 characters. One active row per exact scope plus the registry row
@@ -143,9 +159,7 @@ class ImagePullAuthorityStore:
             ("authority", "json", 16384), ("admitted_by", "text", 2048),
             ("admitted_at", "time", 64), ("status", "text", 64), ("metadata", "json", 16384))
         rows = read.bounded_rows("cpk_image_pull_authorities", columns,
-            "workspace_id=%s AND registry=%s AND status='active' AND "
-            "(repository IS NULL OR repository=%s OR left(%s,length(repository)+1)=repository||'/')",
-            (workspace_id, image.registry, image.repository, image.repository), maximum=129,
+            _ACTIVE_IMAGE_SCOPE, (workspace_id, image.registry, image.repository, image.repository), maximum=129,
             order="repository NULLS FIRST,authority_id", point=False)
         authorities = tuple(_row_to_authority(row) for row in rows)
         if any(value.workspace_id != workspace_id or value.status is not RegisteredImagePullAuthorityStatus.ACTIVE

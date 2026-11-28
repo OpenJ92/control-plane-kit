@@ -617,6 +617,18 @@ class RuntimeAuthorityDeliveryStore:
         )
         return self.get(workspace_id, authority_ref)
 
+    def require_active_for_update(self, workspace_id: str, delivery: RuntimeAuthorityAccessDelivery) -> None:
+        """Fence the approved access delivery by its exact immutable declaration."""
+        from .configuration_evidence import _active_read
+        query = ("SELECT 1 FROM cpk_runtime_authority_deliveries WHERE workspace_id=%s AND authority_ref=%s "
+            "AND delivery=%s AND status='active' FOR UPDATE")
+        parameters = (workspace_id, delivery.authority_ref.reference_id, Jsonb(delivery.descriptor()))
+        read = _active_read(self._connection)
+        rows = (self._connection.execute(query, parameters).fetchall() if read is None
+            else read.query(query, parameters, records=1, octets=1, cells=1))
+        if len(rows) != 1:
+            raise RuntimeAuthorityNotFound("active runtime authority delivery is unavailable")
+
     def _get_active_by_ref(
         self,
         workspace_id: str,

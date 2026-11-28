@@ -190,3 +190,5 @@ Existing JSONB plan rows are not rewritten. New-profile readers/workers must be
 available before admitting new records; an older binary cannot resume them by
 rewriting the profile. Caller-owned transaction, ledger, lock, retry and
 uncertainty boundaries remain unchanged.
+
+A retained-image replacement reuses the accepted configuration allocations. Preparation matches their source request to the prior runtime dispatch and its registration. Configuration and secret installation receipts must identify the same incumbent. The resulting intent carries the predecessor commitment for Docker to verify.

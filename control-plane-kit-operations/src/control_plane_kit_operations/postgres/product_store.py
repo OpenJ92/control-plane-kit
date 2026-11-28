@@ -115,6 +115,18 @@ class RegisteredProductStore:
         """Fence fresh admission against concurrent registration revocation."""
         return self._get(workspace_id, reference, for_update=True)
 
+    def require_active_for_update(self, workspace_id: str, reference: ProductReference) -> None:
+        """Fence a previously verified immutable document without reading its contents again."""
+        from .configuration_evidence import _active_read
+        query = ("SELECT 1 FROM cpk_registered_products WHERE workspace_id=%s AND descriptor_sha256=%s "
+            "AND product_reference=%s AND status='active' FOR UPDATE")
+        parameters = (workspace_id, reference.descriptor_sha256.value, Jsonb(reference.descriptor()))
+        read = _active_read(self._connection)
+        rows = (self._connection.execute(query, parameters).fetchall() if read is None
+            else read.query(query, parameters, records=1, octets=1, cells=1))
+        if len(rows) != 1:
+            raise ProductRegistrationNotFound("active product registration is unavailable")
+
     def _get(self, workspace_id, reference, *, for_update):
         row = self._connection.execute(
             """

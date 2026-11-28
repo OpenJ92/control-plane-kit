@@ -7,7 +7,8 @@ or interpreter packages.
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
+from hashlib import sha256
 from enum import StrEnum
 import re
 from typing import Mapping
@@ -345,6 +346,124 @@ class RuntimeProductMaterial:
         )
 
 
+_RETAINED_IMAGE_PROFILE = "docker.retained-image-predecessor.v1"
+_RETAINED_IMAGE_FIELDS = frozenset({
+    "profile", "prior_reference", "prior_image_digest", "prior_request_fingerprint",
+    "current_realization_fingerprint", "binding_fingerprint",
+})
+
+
+@dataclass(frozen=True)
+class RetainedImagePredecessor:
+    """Correlate an approved image pair with prior installed evidence. Grants no authority."""
+
+    prior_reference: ProductReference
+    prior_image_digest: str
+    prior_request_fingerprint: str
+    current_realization_fingerprint: str
+    binding_fingerprint: str
+
+    def __post_init__(self):
+        if (type(self.prior_reference) is not ProductReference or type(self.prior_image_digest) is not str
+                or not re.fullmatch(r"sha256:[0-9a-f]{64}", self.prior_image_digest)
+                or any(type(value) is not str or not re.fullmatch(r"[0-9a-f]{64}", value) for value in (
+                    self.prior_request_fingerprint, self.current_realization_fingerprint, self.binding_fingerprint))):
+            raise RuntimeEffectContractError("retained image predecessor is malformed")
+
+    def descriptor(self):
+        self.__post_init__()
+        return {
+            "profile": _RETAINED_IMAGE_PROFILE,
+            "prior_reference": self.prior_reference.descriptor(),
+            "prior_image_digest": self.prior_image_digest,
+            "prior_request_fingerprint": self.prior_request_fingerprint,
+            "current_realization_fingerprint": self.current_realization_fingerprint,
+            "binding_fingerprint": self.binding_fingerprint,
+        }
+
+    @classmethod
+    def from_descriptor(cls, value):
+        _require_keys(value, _RETAINED_IMAGE_FIELDS, "retained image predecessor")
+        if type(value["profile"]) is not str or value["profile"] != _RETAINED_IMAGE_PROFILE:
+            raise RuntimeEffectContractError("retained image predecessor profile is malformed")
+        try:
+            prior = ProductReferenceCodec().decode(_mapping(value, "prior_reference", "retained image predecessor"))
+        except (TypeError, ValueError, KeyError):
+            prior = None
+        if prior is None:
+            raise RuntimeEffectContractError("retained image predecessor reference is malformed")
+        return cls(prior, value["prior_image_digest"], value["prior_request_fingerprint"],
+            value["current_realization_fingerprint"], value["binding_fingerprint"])
+
+    @classmethod
+    def for_materials(cls, *, workspace_id, plan_id, base_graph_id, desired_graph_id, authority_ref,
+                      previous, desired, prior_request_fingerprint, current_realization_fingerprint):
+        if type(previous) is not RuntimeProductMaterial or type(desired) is not RuntimeProductMaterial:
+            raise RuntimeEffectContractError("retained image predecessor requires exact materials")
+        old_product, new_product = previous.product, desired.product
+        # Preserve tag, platforms, concrete runtime configuration, selected secrets,
+        # process access, and instance environment. Build provenance follows the image.
+        changed_image = replace(old_product.image, digest=new_product.image.digest,
+            provenance=new_product.image.provenance)
+        changed_product = replace(old_product, identity=new_product.identity, image=changed_image)
+        if replace(previous, reference=desired.reference, product=changed_product) != desired:
+            raise RuntimeEffectContractError("retained image predecessor material changed")
+        digest = _retained_image_binding(workspace_id, plan_id, base_graph_id, desired_graph_id,
+            authority_ref, desired, previous.reference, old_product.image.digest,
+            prior_request_fingerprint, current_realization_fingerprint)
+        return cls(previous.reference, old_product.image.digest, prior_request_fingerprint,
+            current_realization_fingerprint, digest)
+
+
+def _retained_image_binding(workspace_id, plan_id, base_graph_id, desired_graph_id,
+                            authority_ref, desired, prior_reference, prior_image_digest,
+                            prior_request_fingerprint, current_realization_fingerprint):
+    if any(type(value) is not str or not re.fullmatch(r"[0-9a-f]{64}", value)
+           for value in (prior_request_fingerprint, current_realization_fingerprint)):
+        raise RuntimeEffectContractError("retained image predecessor receipt is malformed")
+    for value in (workspace_id, plan_id, base_graph_id, desired_graph_id):
+        _required_text(value, "retained image plan coordinate")
+    old, new = prior_reference.identity, desired.reference.identity
+    if (type(authority_ref) is not RuntimeAuthorityReference or base_graph_id == desired_graph_id
+            or (old.namespace, old.name) != (new.namespace, new.name)
+            or old.contract_revision == new.contract_revision
+            or prior_reference.descriptor_sha256 == desired.reference.descriptor_sha256
+            or prior_image_digest == desired.product.image.digest
+            or any(access.authority_ref != authority_ref for access in desired.runtime_authority_deliveries)
+            or any(type(selection) is not SecretVersionSelection for selection in desired.secret_selections)):
+        raise RuntimeEffectContractError("retained image pair or authority does not match")
+    # The material is an input to a commitment. Its file contents, references,
+    # and environment are never included in the predecessor descriptor.
+    body = {
+        "profile": _RETAINED_IMAGE_PROFILE, "workspace_id": workspace_id, "plan_id": plan_id,
+        "base_graph_id": base_graph_id, "desired_graph_id": desired_graph_id,
+        "authority_ref": authority_ref.descriptor(), "desired_material": desired.descriptor(),
+        "prior_reference": prior_reference.descriptor(), "prior_image_digest": prior_image_digest,
+        "prior_request_fingerprint": prior_request_fingerprint,
+        "current_realization_fingerprint": current_realization_fingerprint,
+    }
+    return sha256(rfc8785.dumps(body)).hexdigest()
+
+
+def _validate_retained_image_predecessor(effect):
+    binding = effect.retained_image_predecessor
+    if binding is None:
+        return
+    if (type(binding) is not RetainedImagePredecessor or effect.kind is not RuntimeEffectKind.CONFIGURATION_ACTIVITY_V1
+            or effect.runtime_kind is not RuntimeKind.DOCKER
+            or type(effect.operation) is not ReconcileNode or len(effect.products) != 1
+            or effect.operation.target.node_id != effect.products[0].node_id):
+        raise RuntimeEffectContractError("retained image predecessor requires an exact Docker reconciliation")
+    binding.__post_init__()
+    source = effect.source
+    expected = _retained_image_binding(source.workspace_id, source.plan_id, source.base_graph_id,
+        source.desired_graph_id, effect.authority_ref, effect.products[0],
+        binding.prior_reference, binding.prior_image_digest,
+        binding.prior_request_fingerprint, binding.current_realization_fingerprint)
+    if expected != binding.binding_fingerprint:
+        raise RuntimeEffectContractError("retained image predecessor does not match the approved pair")
+
+
 @dataclass(frozen=True, order=True)
 class GatewayTargetId:
     """Stable target identity derived from node id x provider socket."""
@@ -520,6 +639,7 @@ class RuntimeEffectRequest:
     )
     products: tuple[RuntimeProductMaterial, ...] = ()
     configuration_instances: ConfigurationInstanceSelection | None = None
+    retained_image_predecessor: RetainedImagePredecessor | None = None
 
     def __post_init__(self) -> None:
         _required_text(self.effect_id, "effect_id")
@@ -605,12 +725,16 @@ class RuntimeEffectRequest:
             self.authority_deliveries, self.configuration_instances,
         )
         _validate_selected_target_material(self.operation, self.products)
+        _validate_retained_image_predecessor(self)
         _validate_resolution_grants(self)
 
     def descriptor(self) -> dict[str, object]:
         _validate_selected_target_material(self.operation, self.products)
+        _validate_retained_image_predecessor(self)
         return {
             "effect_id": self.effect_id,
+            **({"retained_image_predecessor": self.retained_image_predecessor.descriptor()}
+               if self.retained_image_predecessor is not None else {}),
             **({"configuration_instances": ConfigurationInstanceSelectionCodec().encode(self.configuration_instances)}
                if self.configuration_instances is not None else {}),
             "kind": self.kind.value,

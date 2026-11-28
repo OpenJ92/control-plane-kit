@@ -75,6 +75,7 @@ from control_plane_kit_core.secrets import (
 )
 from control_plane_kit_core.topology import DEFAULT_GRAPH_CODEC, DeploymentGraph, validate_graph
 from control_plane_kit_core.types import RuntimeKind
+from control_plane_kit_operations.execution_invocation_service import ExecutionInvocationService
 from control_plane_kit_operations import coordinator, health_receiver_trust
 from control_plane_kit_operations.activity_journal import activity_journal_events
 from control_plane_kit_operations.admission import ExecutionAdmissionCommandService
@@ -238,7 +239,8 @@ class RecordingRuntime:
                     self.installation_selection_fingerprint
                     or configuration_invocation_selection_fingerprint(correlation.selection),
                     self.installation_disposition,
-                    "1" * 64,
+                    (self.containers[request.operation.target.node_id]
+                        if request.retained_image_predecessor is not None else "1" * 64),
                     "2" * 64,
                 )
             evidence["configuration_installation_receipt"] = configuration.descriptor()
@@ -496,7 +498,7 @@ class ManagedApplicationFixture(unittest.IsolatedAsyncioTestCase):
                 return candidate
         self.fail("bounded authored hostnames did not provide native-before-PATH fixture ordering")
 
-    def application(self, *, runtime_registration=None):
+    def application(self, *, runtime_registration=None, permission_policy=None):
         uow = self.unit_of_work
         lifecycle = RunLifecycleCommandService(uow, clock=now, id_factory=self.ids["lifecycle"])
         fold = EffectAttemptFoldService(uow, id_factory=self.ids["effect-fold"])
@@ -519,23 +521,29 @@ class ManagedApplicationFixture(unittest.IsolatedAsyncioTestCase):
                             and request.effect_id == outcome.result.effect_id
                             for request in fixture.runtime.calls)
                     ):
-                        forged_result = RuntimeEffectResult.succeeded(
-                            outcome.result.effect_id,
-                            evidence={key: value for key, value in outcome.result.evidence.items()
-                                if key != receipt_key},
-                            observations=outcome.result.observations,
-                        )
-                        forged_outcome = replace(outcome, result=forged_result)
-                        forged = replace(
-                            command,
-                            transition=effect_outcome_transition(forged_outcome),
-                            failure=effect_outcome_failure(forged_outcome),
-                            outcome=forged_outcome,
-                        )
+                        evidence = outcome.result.evidence
+                        candidates = [{k: v for k, v in evidence.items() if k != receipt_key}]
+                        original, = (r for r in fixture.runtime.calls if r.effect_id == outcome.result.effect_id)
+                        if original.retained_image_predecessor is not None:
+                            # Matching config/secret receipts for the wrong prior incarnation are still invalid.
+                            receipt = evidence[receipt_key]
+                            other = next(c * 64 for c in "abc" if c * 64 not in (
+                                receipt["prior_realization_fingerprint"], receipt["current_realization_fingerprint"]))
+                            wrong = dict(evidence)
+                            for key in (receipt_key, "secret_installation_receipt"):
+                                if key in evidence:
+                                    wrong[key] = {**evidence[key], "prior_realization_fingerprint": other}
+                            candidates.append(wrong)
                         before = fixture.durable_snapshot()
-                        with fixture.assertRaises(EffectAttemptFoldConflict):
-                            delegate.execute(forged)
-                        fixture.assertEqual(fixture.durable_snapshot(), before)
+                        for candidate in candidates:
+                            forged_result = RuntimeEffectResult.succeeded(outcome.result.effect_id,
+                                evidence=candidate, observations=outcome.result.observations)
+                            forged_outcome = replace(outcome, result=forged_result)
+                            forged = replace(command, transition=effect_outcome_transition(forged_outcome),
+                                failure=effect_outcome_failure(forged_outcome), outcome=forged_outcome)
+                            with fixture.assertRaises(EffectAttemptFoldConflict):
+                                delegate.execute(forged)
+                            fixture.assertEqual(fixture.durable_snapshot(), before)
                         fixture.forged_managed_fold_refused = True
                     return delegate.execute(command)
 
@@ -549,9 +557,11 @@ class ManagedApplicationFixture(unittest.IsolatedAsyncioTestCase):
                 {IngressAuthorityProviderKind.CLOUDFLARE: self.ingress}, now, authorizer))
         execution = ExecutionCoordinator(uow, lifecycle=lifecycle, adapter=adapter,
             start_service=EffectAttemptStartService(uow, id_factory=self.ids["effect-start"],
-                health_receiver_decoders=self.registry), fold_service=fold,
+                health_receiver_decoders=self.registry, permission_policy=permission_policy), fold_service=fold,
             reconciliation_service=EffectAttemptReconciliationService(uow, ForbiddenRecovery(), fold),
-            clock=now, id_factory=self.ids["execution"], managed_health=self.health,
+            clock=now, id_factory=self.ids["execution"], managed_health=self.health, permission_policy=permission_policy,
+            invocation_service=(ExecutionInvocationService(uow, permission_policy=permission_policy, clock=now,
+                health_receiver_decoders=self.registry) if permission_policy is not None else None),
             health_signing_authority=HealthSigningAuthorityReloadService(uow,
                 health_receiver_decoders=self.registry))
         return CpkServerOperationsApplication(cpk_server_services(unit_of_work_factory=uow,

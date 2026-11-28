@@ -789,6 +789,30 @@ def _require_fresh_effect_receiver_permission(stores, request, guard, intent, *,
     _validate_receiver_execution_approval(stores, request)
     original, derived = stores.execution._receiver_execution_material(request.identity, guard)
     _validate_effect_receiver_material(request.identity, original, derived, intent, compensation=compensation)
+    from control_plane_kit_core.planning import ReconcileNode
+    from control_plane_kit_operations.plan_derivation import PlanDerivationProfile
+    plan, base, _ = original
+    predecessor = intent.retained_image_predecessor
+    required = (plan.derivation_profile is PlanDerivationProfile.RETAINED_IMAGE_DECLARED_CHECKS_V1
+        and type(intent.operation) is ReconcileNode)
+    if required != (predecessor is not None):
+        raise ValueError("retained image replacement evidence does not match the approved plan")
+    if required:
+        from control_plane_kit_core.topology import DEFAULT_GRAPH_CODEC
+        from control_plane_kit_operations.graph_authoring import product_reference_in_node
+        workspace = request.identity.workspace_id
+        previous = DEFAULT_GRAPH_CODEC.decode(base.graph_descriptor).node(intent.operation.target.node_id)
+        if (compensation or product_reference_in_node(previous) != predecessor.prior_reference
+                or previous.runtime_authority_deliveries != intent.authority_deliveries):
+            raise ValueError("retained image predecessor differs from Current")
+        stores.runtime_authorities.get_active_for_update(workspace, intent.authority_ref)
+        for ref in sorted((predecessor.prior_reference, intent.products[0].reference),
+                key=lambda item: item.descriptor_sha256.value):
+            stores.registered_products.require_active_for_update(workspace, ref)
+        if stores.image_pull_authorities.has_active_for_image(workspace, intent.products[0].product.image):
+            raise ValueError("retained image replacement requires no image pull authority")
+        for delivery in sorted(intent.authority_deliveries, key=lambda item: item.authority_ref.reference_id):
+            stores.runtime_authority_deliveries.require_active_for_update(workspace, delivery)
 
 
 __all__ = ["EffectAttemptStartService"]

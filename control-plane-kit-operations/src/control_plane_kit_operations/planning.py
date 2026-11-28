@@ -65,6 +65,7 @@ from control_plane_kit_operations.runtime_authorities import (
     _admitted_runtime_authority_deliveries,
 )
 from control_plane_kit_operations.runtime_management_admission import (
+    retained_image_has_pull_authority,
     runtime_management_plan_profile,
     runtime_management_planning_is_unsupported,
 )
@@ -728,11 +729,9 @@ class ActivityPlanningCommandService:
                     graph_codec=self._graph_codec,
                     profile=profile,
                 )
+                products = unit_of_work.stores.registered_products.list_active(command.workspace_id)
                 selected_profile = profile if (command.http_verification_intent is not None or command.managed_verification is not None) else runtime_management_plan_profile(
-                    transition,
-                    registered_products=unit_of_work.stores.registered_products.list_active(
-                        command.workspace_id,
-                    ),
+                    transition, registered_products=products,
                 )
                 if selected_profile is None:
                     raise InvalidOperationCommand(
@@ -778,12 +777,11 @@ class ActivityPlanningCommandService:
                 invalid_receiver = True
             if invalid_receiver:
                 raise ActivityPlanningError("receiver reference admission is unavailable")
-            if runtime_management_planning_is_unsupported(
-                transition,
-                registered_products=unit_of_work.stores.registered_products.list_active(
-                    command.workspace_id,
-                ),
-            ):
+            if (profile is PlanDerivationProfile.RETAINED_IMAGE_DECLARED_CHECKS_V1
+                    and retained_image_has_pull_authority(unit_of_work.stores.image_pull_authorities,
+                        command.workspace_id, plan, transition.desired.graph, products)):
+                raise InvalidOperationCommand("retained image replacement requires no image pull authority")
+            if runtime_management_planning_is_unsupported(transition, registered_products=products):
                 raise InvalidOperationCommand("runtime management planning is unsupported")
             _require_fresh_plan_delivery_admission(
                 unit_of_work, plan, transition.desired.graph,

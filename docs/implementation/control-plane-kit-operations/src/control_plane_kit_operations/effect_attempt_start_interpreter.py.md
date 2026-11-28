@@ -87,3 +87,5 @@ execution permit nor evidence that the provider call occurred. Prepared and
 ordinary-verification starts keep their existing invocation owners. Fresh
 unregistered no-preparation execution remains available; older attempts never
 acquire a fabricated selection during replay, observation or schema upgrade.
+
+Before the final runtime dispatch of a retained-image replacement, Operations rechecks the predecessor against the approved base graph, the original socket delivery and the active product registrations. Revoking that delivery after credential resolution prevents dispatch.

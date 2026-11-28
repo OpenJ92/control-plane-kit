@@ -192,3 +192,5 @@ plan from both validated snapshots and compares it with the recorded approval
 subject. It rechecks active product bindings and the new-node image and ingress
 origin constraints, including for older records. Each effect still requires its
 own current authority, worker fence and installation evidence.
+
+The retained-image profile compares both active products and the gateway bindings for the approved graph pair. Checks declared by the workload determine the replacement verification steps. A change to the image tag or supported platforms falls outside this profile.

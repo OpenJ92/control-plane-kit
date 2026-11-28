@@ -96,7 +96,7 @@ WITH original AS MATERIALIZED (
    AND doc->>'activity_id'=activity_id AND original_event_run_id=run_id
    AND jsonb_typeof(doc)='object'
    AND doc - ARRAY['kind','runtime_kind','authority_ref','authority_deliveries','source',
-     'activity_id','operation','products','configuration_instances']::text[] = '{{}}'::jsonb
+     'activity_id','operation','products','configuration_instances','retained_image_predecessor']::text[] = '{{}}'::jsonb
    AND octet_length(workspace_id) BETWEEN 1 AND 128
    AND octet_length(request_id) BETWEEN 1 AND 2048
    AND octet_length(original_event_id) BETWEEN 1 AND 2048

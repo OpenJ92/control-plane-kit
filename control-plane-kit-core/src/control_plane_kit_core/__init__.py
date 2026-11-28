@@ -348,6 +348,7 @@ from control_plane_kit_core.runtime_effects import (
     RuntimeEffectContractError,
     RuntimeEffectFailure,
     RuntimeEffectKind,
+    RetainedImagePredecessor,
     RuntimeEffectRequest,
     RuntimeEffectResult,
     RuntimeEffectSource,
@@ -633,6 +634,7 @@ __all__ = [
     "RuntimeEffectContractError",
     "RuntimeEffectFailure",
     "RuntimeEffectKind",
+    "RetainedImagePredecessor",
     "RuntimeEffectRequest",
     "RuntimeEffectResult",
     "RuntimeEffectSource",
@@ -816,6 +818,7 @@ from control_plane_kit_core.planning.management_compiler import (
     compile_managed_verification_bootstrap_activity_plan,
     compile_existing_runtime_bootstrap_activity_plan,
     compile_managed_update_activity_plan, compile_retained_image_ingress_activity_plan,
+    compile_retained_image_declared_checks_activity_plan,
     resolve_management_observation,
 )
 
@@ -825,7 +828,7 @@ __all__ += [
     "PlanGraphSide", "ResolvedManagementBootstrap", "ResolvedNodeHealth",
     "compile_graph_activity_plan", "compile_http_sample_bootstrap_activity_plan", "compile_managed_update_activity_plan",
     "compile_managed_verification_bootstrap_activity_plan",
-    "compile_retained_image_ingress_activity_plan",
+    "compile_retained_image_ingress_activity_plan", "compile_retained_image_declared_checks_activity_plan",
     "compile_existing_runtime_bootstrap_activity_plan",
     "resolve_management_observation",
 ]

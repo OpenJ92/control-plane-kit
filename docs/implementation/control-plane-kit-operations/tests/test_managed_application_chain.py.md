@@ -97,3 +97,5 @@ image fixture does. The original product document and strict catalog-count
 assertion remain intact. Without this bookkeeping, the recording health selector
 raises and preflight reports unsupported; that fixture failure earns no production
 image acceptance evidence. Corrected image execution is pending the green run.
+
+For a retained-image intent with predecessor evidence, the durable fold probe also supplies consistent replacement receipts for a different prior incarnation. It requires refusal with the original durable snapshot intact.

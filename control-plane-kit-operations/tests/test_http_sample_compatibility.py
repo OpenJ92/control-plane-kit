@@ -118,6 +118,68 @@ def case(test, *, socket="http-api", receiver_port=8080, check_socket=None, chec
 
 
 class HttpSampleCompatibilityTests(unittest.TestCase):
+    def test_retained_image_declared_checks_use_existing_runtime_and_exact_successor(self):
+        from control_plane_kit_operations.http_sample_execution import (
+            HttpSampleExecutionSupport, require_http_sample_plan_support,
+        )
+        from control_plane_kit_operations.http_sample_compatibility import GatewayHttpSampleBinding
+        from control_plane_kit_operations.runtime_authorities import LocalDockerSocketAuthority, RegisteredRuntimeAuthority
+        from tests.test_http_sample_application_admission import _GatewayDecoder
+
+        from control_plane_kit_core.planning import StartRuntime, WaitForHealthy
+        values, reference, slot = case(self)
+        graph = DEFAULT_GRAPH_CODEC.decode(values["desired"].graph_descriptor)
+        from control_plane_kit_core.runtime_authority import RuntimeAuthorityReference
+        graph = replace(graph, runtimes={rid: replace(runtime, authority_ref=RuntimeAuthorityReference("local-docker"))
+            for rid, runtime in graph.runtimes.items()})
+        node = graph.node("api")
+        old, = [p for p in values["products"] if p.reference.identity.key == node.metadata["product_identity"]]
+        product = old.descriptor_document.product
+        before = graph.update_node(replace(node, metadata={**node.metadata, "oci_image": product.image.execution_reference}))
+        successor = replace(product, identity=replace(product.identity, contract_revision=product.identity.contract_revision + 1),
+            image=replace(product.image, digest="sha256:" + "d" * 64))
+        doc = core.ProductDescriptorCodec().encode_document(successor)
+        new = RegisteredProduct.from_document(workspace_id="workspace-a", descriptor_document=doc,
+            source=InlineDescriptorSource(), imported_by="operator-a", imported_at=old.imported_at)
+        after = before.update_node(replace(node, metadata={**node.metadata, "oci_image": successor.image.execution_reference,
+            "product_identity": new.reference.identity.key, "product_descriptor_digest": new.reference.descriptor_sha256.value}))
+        compiled = core.compile_retained_image_declared_checks_activity_plan(validate_graph(before), validate_graph(after))
+        self.assertTrue(compiled.ready_for_execution)
+        self.assertFalse(any(type(a.operation) is StartRuntime for a in compiled.activities))
+        self.assertTrue(any(type(a.operation) is WaitForHealthy for a in compiled.activities))
+        current, desired = (RealizedGraphProjectionRecord.identity_for_authored(authored_record=GraphVersionRecord.from_graph(
+            graph_id=gid, workspace_id="workspace-a", version=i, graph=g, created_by="operator-a", created_at=old.imported_at))
+            for i, (gid, g) in enumerate((("prior", before), ("next", after)), 1))
+        plan = replace(values["plan"], plan=compiled, base_graph_id="prior", desired_graph_id="next",
+            base_realized_projection_id=current.projection_id, desired_realized_projection_id=desired.projection_id,
+            derivation_profile=PlanDerivationProfile.RETAINED_IMAGE_DECLARED_CHECKS_V1)
+        runtime = after.runtimes[node.runtime_id]
+        authority = RegisteredRuntimeAuthority.from_authority(workspace_id="workspace-a", authority_ref=runtime.authority_ref,
+            runtime_kind=runtime.kind, authority=LocalDockerSocketAuthority(), admitted_by="operator-a", admitted_at=old.imported_at)
+        ingress, = after.public_ingresses
+        support = HttpSampleExecutionSupport(GatewayHttpSampleBinding(reference, slot, _GatewayDecoder(), route_slot=ROUTE_SLOT),
+            ingress.target.provider_socket)
+        args = dict(workspace_id="workspace-a", plan=plan, current=current, desired=desired,
+            products=(*values["products"], new), runtime_authorities=(authority,), support=support)
+        require_http_sample_plan_support(**args)
+        from control_plane_kit_core.operations import EffectAttemptIdentity, RunId
+        from control_plane_kit_operations.http_sample_execution import select_http_sample_route
+        from control_plane_kit_operations.http_sample_sender_input import bind_http_sample_sender_input
+        from tests.test_http_sample_sender_input import supplied_case
+        route = select_http_sample_route(workspace_id="workspace-a", plan=plan, current=current,
+            desired=desired, products=args["products"], node_id=node.node_id, support=support)
+        wait, = (a for a in compiled.activities if type(a.operation) is WaitForHealthy)
+        for check in successor.runtime_contract.verification.checks:
+            context, roles = supplied_case(self, compatibility=route.compatibility, plan=plan, check_id=check.check_id,
+                attempt=EffectAttemptIdentity(RunId("retained-run"), wait.activity_id.value, 1))
+            selected = bind_http_sample_sender_input(**context, **roles)
+            self.assertEqual(selected.check, check)
+            self.assertEqual(selected.compatibility.workload_product, new.reference)
+        with self.assertRaises(ValueError):
+            require_http_sample_plan_support(**{**args, "runtime_authorities": ()})
+        with self.assertRaises(ValueError):
+            require_http_sample_plan_support(**{**args, "products": values["products"]})
+
     def test_http_sample_compatibility_requires_independent_route_slot_after_repins(self):
         api = importlib.import_module(MODULE)
         for changes in (dict(target_path="/etc/test/wrong-routes.json"), dict(artifact_id="other-routes"),

@@ -65,12 +65,12 @@ class HttpSampleExecutionCompositionTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 self.require_support(support, registration)
 
-    def test_only_original_sample_profile_omits_unused_private_tls_roles(self):
+    def invocation_profiles(self, profile, names):
         _, _, plan = self.support()
         material = product_material()
         material = replace(material, product=replace(material.product,
             runtime_contract=replace(material.product.runtime_contract,
-                verification=VerificationContract((HttpCheck(check_id="ready", provider_socket="http", path="/ready"),)))))
+                verification=VerificationContract(tuple(HttpCheck(check_id=name, provider_socket="http", path="/"+name) for name in names)))))
         intent = EffectAttemptIntentFixture.intent(self, products=(material,), process_delivery=False,
             operation=WaitForHealthy(NodeTarget("api")))
         authority = RegisteredRuntimeAuthority.from_authority(workspace_id="workspace-a",
@@ -81,13 +81,27 @@ class HttpSampleExecutionCompositionTests(unittest.TestCase):
         options = dict(original_event_id="event-a", runtime_authority=authority)
         ordinary = ordinary_verification_invocation_profile(intent, **options)
         sample = ordinary_verification_invocation_profile(intent, **options,
-            plan=replace(plan, plan_id=intent.source.plan_id))
+            plan=replace(plan, plan_id=intent.source.plan_id, derivation_profile=profile))
+        self.assertEqual(ordinary_verification_invocation_profile(intent, **options), ordinary)
+        return ordinary, sample
+
+    def test_retained_image_invokes_both_signers_for_each_declared_http_check(self):
+        from control_plane_kit_operations.plan_derivation import PlanDerivationProfile
+        ordinary, sample = self.invocation_profiles(PlanDerivationProfile.RETAINED_IMAGE_DECLARED_CHECKS_V1, ("first", "second"))
+        self.assertEqual([(c.check_id, c.http_sample) for c in sample.checks], [("first", True), ("second", True)])
+        self.assertEqual(sample.family_bound, 7)
+        self.assertFalse(sample.managed_verification)
+        self.assertEqual(sample.connection_uses, ())
+        self.assertNotEqual(sample.target_fingerprint, ordinary.target_fingerprint)
+
+    def test_only_original_sample_profile_omits_unused_private_tls_roles(self):
+        from control_plane_kit_operations.plan_derivation import PlanDerivationProfile
+        ordinary, sample = self.invocation_profiles(PlanDerivationProfile.MANAGED_HTTP_SAMPLE_BOOTSTRAP_V1, ("ready",))
         self.assertEqual(len(ordinary.connection_uses), 3)
         self.assertEqual(sample.connection_uses, ())
         self.assertTrue(sample.http_sample)
         self.assertEqual(sample.family_bound, 4)  # acquisition, two uses, one check
         self.assertNotEqual(sample.target_fingerprint, ordinary.target_fingerprint)
-        self.assertEqual(ordinary_verification_invocation_profile(intent, **options), ordinary)
 
 
 class ManagedVerificationInvocationCompositionTests(unittest.TestCase):

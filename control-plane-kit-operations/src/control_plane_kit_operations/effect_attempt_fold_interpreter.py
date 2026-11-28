@@ -27,7 +27,6 @@ from control_plane_kit_core.planning import (
     CleanupConfigurationInstances,
 )
 from control_plane_kit_core.configuration_installation import (
-    ConfigurationInstallationDisposition,
     configuration_installation_receipt_for_result,
 )
 from control_plane_kit_core.configuration_invocation import ConfigurationInvocationCorrelation
@@ -63,6 +62,7 @@ from control_plane_kit_operations.effect_attempts import (
     effect_attempt_state_fingerprint,
 )
 from control_plane_kit_operations.effect_outcome_evidence import (
+    _require_replaced_installation,
     EffectAttemptOutcomeRecord,
     ExecutionEffectOutcome,
     NativeConnectionEffectOutcome,
@@ -708,7 +708,8 @@ def _require_managed_installation_receipt(stores, intent_record, request, outcom
         plan = stores.activity_history.get_plan(request.identity.plan_id)
         if (
             plan.derivation_profile not in (
-                PlanDerivationProfile.MANAGED_UPDATE_V1, PlanDerivationProfile.RETAINED_IMAGE_INGRESS_V1)
+                PlanDerivationProfile.MANAGED_UPDATE_V1, PlanDerivationProfile.RETAINED_IMAGE_INGRESS_V1,
+                PlanDerivationProfile.RETAINED_IMAGE_DECLARED_CHECKS_V1)
             or type(intent.operation) is not ReconcileNode
         ):
             return
@@ -761,12 +762,7 @@ def _require_managed_installation_receipt(stores, intent_record, request, outcom
         receipt = configuration_installation_receipt_for_result(
             correlation, outcome.result,
         )
-        if (
-            receipt is None
-            or receipt.disposition
-            is not ConfigurationInstallationDisposition.REPLACED
-        ):
-            raise ValueError
+        _require_replaced_installation(plan, intent, receipt)
         return
     except (KeyError, ValueError, TypeError, AttributeError, RecursionError):
         pass

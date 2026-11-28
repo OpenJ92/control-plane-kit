@@ -17,6 +17,7 @@ from control_plane_kit_core.planning import (
     compile_managed_verification_bootstrap_activity_plan,
     compile_managed_update_activity_plan,
     compile_retained_image_ingress_activity_plan,
+    compile_retained_image_declared_checks_activity_plan,
 )
 from control_plane_kit_core.planning.codec import (
     ACTIVITY_PLAN_SCHEMA,
@@ -44,6 +45,7 @@ class PlanDerivationProfile(StrEnum):
     EXISTING_RUNTIME_BOOTSTRAP_V1 = "existing-runtime-bootstrap-v1"
     MANAGED_UPDATE_V1 = "managed-update-v1"
     RETAINED_IMAGE_INGRESS_V1 = "retained-image-ingress-v1"
+    RETAINED_IMAGE_DECLARED_CHECKS_V1 = "retained-image-declared-checks-v1"
     CONFIGURATION_CLEANUP_V1 = "configuration-cleanup-v1"
     CONFIGURATION_CLEANUP_V2 = "configuration-cleanup-v2"
 
@@ -100,6 +102,8 @@ def derive_activity_plan(
         )
     if profile is PlanDerivationProfile.EXISTING_RUNTIME_BOOTSTRAP_V1:
         return compile_existing_runtime_bootstrap_activity_plan(transition.current, transition.desired)
+    if profile is PlanDerivationProfile.RETAINED_IMAGE_DECLARED_CHECKS_V1:
+        return compile_retained_image_declared_checks_activity_plan(transition.current, transition.desired)
     if profile is PlanDerivationProfile.RETAINED_IMAGE_INGRESS_V1:
         return compile_retained_image_ingress_activity_plan(
             transition.current, transition.desired,

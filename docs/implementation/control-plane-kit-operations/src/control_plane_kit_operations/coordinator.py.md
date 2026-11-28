@@ -284,3 +284,5 @@ configuration replay or proposal. It only selects metadata through the existing
 accounted material loader; it does not grant admission. Latest waiting-predecessor,
 current runtime/permission/lease, original intent copying and dispatch equality
 checks remain authoritative. Post-fold classification uses ordinary context.
+
+The retained-image declared-checks worker reads the existing connector installation and authenticates the gateway before replacement. It checks the prior incarnation in the replacement receipt and requires each independent HTTP wait to run through the registered sample adapter.

@@ -27,6 +27,7 @@ def require_managed_effect_plan(stores, intent, request):
                     PlanDerivationProfile.EXISTING_RUNTIME_BOOTSTRAP_V1,
                     PlanDerivationProfile.MANAGED_UPDATE_V1,
                     PlanDerivationProfile.RETAINED_IMAGE_INGRESS_V1,
+                    PlanDerivationProfile.RETAINED_IMAGE_DECLARED_CHECKS_V1,
                     PlanDerivationProfile.MANAGED_HTTP_SAMPLE_BOOTSTRAP_V1,
                     PlanDerivationProfile.MANAGED_SQL_HTTP_BOOTSTRAP_V1,
                 )

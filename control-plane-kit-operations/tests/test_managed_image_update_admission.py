@@ -312,3 +312,57 @@ class ExistingRuntimeBootstrapExecutionBoundaryTests(unittest.TestCase):
             self.assertTrue(plan.ready_for_execution)
             self.assertTrue(runtime_management_execution_is_unsupported(current, altered, plan,
                 registered_products=products, derivation_profile=profile))
+
+
+class RetainedImageDeclaredChecksAdmissionTests(unittest.TestCase):
+    def pair(self):
+        from control_plane_kit_core.runtime_authority import (
+            RuntimeAuthorityAccessDelivery, RuntimeAuthorityAccessDeliveryKind,
+        )
+        current, desired, products, old, new = ManagedImageUpdateAdmissionTests().pair()
+        delivery = RuntimeAuthorityAccessDelivery(current.runtimes["docker"].authority_ref,
+            RuntimeAuthorityAccessDeliveryKind.LOCAL_DOCKER_SOCKET_MOUNT)
+        pair = tuple(graph.update_node(replace(graph.node("api-x"), runtime_authority_deliveries=(delivery,)))
+            for graph in (current, desired))
+        return *pair, products, old, new
+
+    def test_registered_image_pair_with_retained_process_access_has_its_own_profile(self):
+        current, desired, products, old, new = self.pair()
+        transition = Deploy(validate_graph(current), validate_graph(desired))
+        selected = runtime_management_plan_profile(transition, registered_products=products)
+        self.assertEqual(getattr(selected, "value", None), "retained-image-declared-checks-v1")
+        plan = derive_activity_plan(transition, profile=selected)
+        self.assertTrue(plan.ready_for_execution)
+        self.assertEqual(decode_stored_activity_plan(encode_stored_activity_plan(plan, profile=selected)),
+            (plan, selected))
+        self.assertFalse(runtime_management_execution_is_unsupported(current, desired, plan,
+            registered_products=products, derivation_profile=selected))
+        for missing in (old, new):
+            available = tuple(product for product in products if product != missing)
+            with self.subTest(missing=missing.reference.identity.key):
+                self.assertIsNone(runtime_management_plan_profile(transition, registered_products=available))
+                self.assertTrue(runtime_management_execution_is_unsupported(current, desired, plan,
+                    registered_products=available, derivation_profile=selected))
+        for historical in (PROFILE, PlanDerivationProfile.RETAINED_IMAGE_INGRESS_V1):
+            self.assertTrue(runtime_management_execution_is_unsupported(current, desired, plan,
+                registered_products=products, derivation_profile=historical))
+
+    def test_registered_successor_cannot_change_the_retained_tag_or_platform(self):
+        from control_plane_kit_core.products import OciPlatform
+        current, desired, products, _, new = self.pair()
+        product = new.descriptor_document.product
+        for image in (replace(product.image, tag="other-tag"),
+                replace(product.image, platforms=(OciPlatform("linux", "s390x"),))):
+            with self.subTest(image=image):
+                upgraded = RegisteredProduct.from_document(workspace_id=new.workspace_id,
+                    descriptor_document=ProductDescriptorCodec().encode_document(replace(product, image=image)),
+                    source=InlineDescriptorSource(), imported_by="operator-a", imported_at=new.imported_at)
+                changed = desired.update_node(replace(desired.node("api-x"), metadata=selected_metadata(upgraded)))
+                transition = Deploy(validate_graph(current), validate_graph(changed))
+                active = tuple(upgraded if row == new else row for row in products)
+                profile = PlanDerivationProfile.RETAINED_IMAGE_DECLARED_CHECKS_V1
+                plan = derive_activity_plan(transition, profile=profile)
+                self.assertTrue(plan.ready_for_execution)
+                self.assertIsNone(runtime_management_plan_profile(transition, registered_products=active))
+                self.assertTrue(runtime_management_execution_is_unsupported(current, changed, plan,
+                    registered_products=active, derivation_profile=profile))

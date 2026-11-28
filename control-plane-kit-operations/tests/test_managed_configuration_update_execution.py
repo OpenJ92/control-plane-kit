@@ -71,7 +71,7 @@ class ManagedConfigurationUpdateExecutionTests(chain.ManagedApplicationFixture):
             self.assertEqual((self.rows("cpk_execution_requests"), self.rows("cpk_effect_attempts")),
                 initial_execution)
             self.assertFalse(any(row[3] == self.record.plan_id for row in self.rows("cpk_execution_requests")))
-            return
+            return prepared
         await self.invoke("command.approval.decide", ControlPlaneServiceRole.APPROVAL,
             path={"workspace_id": "workspace-a", "approval_id": prepared["approval_request_id"]},
             payload={"session_id": detail["plan"]["session_id"], "decision": "approved",

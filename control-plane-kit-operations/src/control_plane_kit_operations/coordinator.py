@@ -39,7 +39,6 @@ from control_plane_kit_core.planning import (
     SwitchSocketConnection,
 )
 from control_plane_kit_core.configuration_installation import (
-    ConfigurationInstallationDisposition,
     configuration_installation_receipt_for_result,
 )
 from control_plane_kit_core.configuration_invocation import (
@@ -127,6 +126,7 @@ from control_plane_kit_operations.effect_attempts import (
 )
 from control_plane_kit_operations.effect_attempt_intent_evidence import EffectAttemptIntentRecord
 from control_plane_kit_operations.effect_outcome_evidence import (
+    _require_replaced_installation,
     ExecutionEffectOutcome,
     NativeConnectionObservation,
     NativeConnectionEffectOutcome,
@@ -564,7 +564,8 @@ class ActivityRealizationContext:
                 if (type(installation) is not CurrentConnectorInstallation
                         or self.plan_record.derivation_profile not in (
                             PlanDerivationProfile.MANAGED_UPDATE_V1,
-                            PlanDerivationProfile.RETAINED_IMAGE_INGRESS_V1)
+                            PlanDerivationProfile.RETAINED_IMAGE_INGRESS_V1,
+                            PlanDerivationProfile.RETAINED_IMAGE_DECLARED_CHECKS_V1)
                         or not is_native_connection_operation(self.activity.operation)):
                     raise ValueError
                 CurrentConnectorInstallation.__post_init__(installation)
@@ -1252,7 +1253,7 @@ class ExecutionCoordinator:
             return guarded
         from control_plane_kit_operations.plan_derivation import PlanDerivationProfile
         if (context.plan_record.derivation_profile in (PlanDerivationProfile.MANAGED_HTTP_SAMPLE_BOOTSTRAP_V1,
-                    PlanDerivationProfile.MANAGED_SQL_HTTP_BOOTSTRAP_V1)
+                    PlanDerivationProfile.MANAGED_SQL_HTTP_BOOTSTRAP_V1, PlanDerivationProfile.RETAINED_IMAGE_DECLARED_CHECKS_V1)
                 and context.run.status is not ActivityRunStatus.RUNNING):
             return None
         expected = tuple(activity.activity_id for activity in context.plan.activities
@@ -1519,7 +1520,8 @@ class ExecutionCoordinator:
         if realization.plan_record.derivation_profile not in (
                 PlanDerivationProfile.EXISTING_RUNTIME_BOOTSTRAP_V1,
                 PlanDerivationProfile.MANAGED_UPDATE_V1,
-                PlanDerivationProfile.RETAINED_IMAGE_INGRESS_V1):
+                PlanDerivationProfile.RETAINED_IMAGE_INGRESS_V1,
+                PlanDerivationProfile.RETAINED_IMAGE_DECLARED_CHECKS_V1):
             return realization
         resolved = _native_connector_observation(realization)
         workspace = stores.workspaces.get(realization.request.identity.workspace_id)
@@ -2414,8 +2416,9 @@ class ExecutionCoordinator:
             return None
         from control_plane_kit_operations.plan_derivation import PlanDerivationProfile
         sample_supported = True
-        if context.plan_record.derivation_profile in (PlanDerivationProfile.MANAGED_HTTP_SAMPLE_BOOTSTRAP_V1,
-                PlanDerivationProfile.MANAGED_SQL_HTTP_BOOTSTRAP_V1):
+        from control_plane_kit_operations.http_sample_execution import requires_http_sample_execution
+        if (requires_http_sample_execution(context.plan_record)
+                or context.plan_record.derivation_profile is PlanDerivationProfile.MANAGED_SQL_HTTP_BOOTSTRAP_V1):
             try:
                 from control_plane_kit_operations.http_sample_execution import require_http_sample_plan_support
                 from control_plane_kit_operations.runtime_adapter_registration import require_http_sample_execution_support
@@ -3258,7 +3261,8 @@ def _admit_managed_installation_result(context, request, result):
     if (
         type(context) is not ActivityRealizationContext
         or context.plan_record.derivation_profile
-        not in (PlanDerivationProfile.MANAGED_UPDATE_V1, PlanDerivationProfile.RETAINED_IMAGE_INGRESS_V1)
+        not in (PlanDerivationProfile.MANAGED_UPDATE_V1, PlanDerivationProfile.RETAINED_IMAGE_INGRESS_V1,
+            PlanDerivationProfile.RETAINED_IMAGE_DECLARED_CHECKS_V1)
         or type(request.operation) is not ReconcileNode
         or result.kind is not EffectResultKind.SUCCEEDED
     ):
@@ -3266,12 +3270,7 @@ def _admit_managed_installation_result(context, request, result):
     try:
         correlation = configuration_invocation_correlation_for_request(request)
         receipt = configuration_installation_receipt_for_result(correlation, result)
-        if (
-            receipt is None
-            or receipt.disposition
-            is not ConfigurationInstallationDisposition.REPLACED
-        ):
-            raise ValueError
+        _require_replaced_installation(context.plan_record, request, receipt)
     except (TypeError, ValueError, KeyError, AttributeError, RecursionError):
         return _uncertain_runtime_result(
             request,

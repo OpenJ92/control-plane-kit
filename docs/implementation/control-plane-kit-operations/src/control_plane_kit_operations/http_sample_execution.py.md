@@ -17,3 +17,5 @@ It also validates every original StartRuntime, including those with only
 bootstrap activities, against the declared kind and exact active authority.
 It grants no authority. Admission and coordinator separately qualify the actual
 registration/executor identity; no global support flag can replace that check.
+
+For a retained image replacement the target must be the sole reconciled node, on a Docker runtime with live workspace authority. A fresh bootstrap still requires a corresponding runtime start.
