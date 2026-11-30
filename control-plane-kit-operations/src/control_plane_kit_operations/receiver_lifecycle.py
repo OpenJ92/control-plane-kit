@@ -114,13 +114,18 @@ def _retained_receiver_material(stores, workspace_id, graph_id, projection_id):
     return bindings
 
 
-def _receiver_origin(stores, binding):
+def _receiver_origin(stores, binding, *, memberships=None):
     origin = stores.graphs.receiver_introduction(binding.workspace_id, binding.receiver_id)
     if origin is None:
         return None
     _require(_receiver_scope(origin) == _receiver_scope(binding) and origin.retired_action_id is None)
-    original = stores.graphs.receiver_bindings(origin.workspace_id,
-        origin.introducing_graph_id, origin.introducing_realized_projection_id)
+    key = (origin.workspace_id, origin.introducing_graph_id, origin.introducing_realized_projection_id)
+    if memberships is None:
+        original = stores.graphs.receiver_bindings(*key)
+    else:
+        if key not in memberships:
+            memberships[key] = stores.graphs.receiver_bindings(*key)
+        original = memberships[key]
     _require(any(_receiver_scope(item) == _receiver_scope(binding) for item in original))
     try:
         stores.graphs._require_receiver_origin_action(origin)
@@ -136,10 +141,16 @@ def _receiver_sources(stores, workspace, *, draft_head=None):
 
 def _receiver_source_parts(stores, workspace, *, draft_head=None):
     """Rederive complete retained membership; no returned permission survives a write."""
-    current = _retained_receiver_material(stores, workspace.workspace_id,
-        workspace.current_graph_id, workspace.current_realized_projection_id)
-    desired = _retained_receiver_material(stores, workspace.workspace_id,
-        workspace.desired_graph_id, workspace.desired_realized_projection_id)
+    memberships = {}
+
+    def retained(graph_id, projection_id):
+        key = (workspace.workspace_id, graph_id, projection_id)
+        if key not in memberships:
+            memberships[key] = _retained_receiver_material(stores, *key)
+        return memberships[key]
+
+    current = retained(workspace.current_graph_id, workspace.current_realized_projection_id)
+    desired = retained(workspace.desired_graph_id, workspace.desired_realized_projection_id)
     head = ()
     if draft_head is not None:
         draft_id, revision = draft_head
@@ -157,25 +168,30 @@ def _receiver_source_parts(stores, workspace, *, draft_head=None):
         except KeyError:
             _require(not head)
         else:
-            head = _retained_receiver_material(stores, workspace.workspace_id,
-                record.graph_id, projection.projection_id)
-    accepted = {}
+            head = retained(record.graph_id, projection.projection_id)
+    # These sets were independently checked against their graph and projection.
+    # Share that evidence only inside this read, while lifecycle is locked.
+    origins = {}
+
+    def origin_for(binding):
+        if binding.receiver_id not in origins:
+            origin = _receiver_origin(stores, binding, memberships=memberships)
+            _require(origin is not None)
+            origins[binding.receiver_id] = origin
+        origin = origins[binding.receiver_id]
+        _require(_receiver_scope(origin) == _receiver_scope(binding))
+        return origin
+
     for binding in current:
-        origin = _receiver_origin(stores, binding)
-        _require(origin is not None and origin.first_accepted_action_id is not None)
-        accepted[binding.receiver_id] = origin
+        _require(origin_for(binding).first_accepted_action_id is not None)
+    accepted = dict(origins)
     if accepted:
         stores.execution._receiver_acceptance_evidence(tuple(accepted.values()))
-    pending = {}
     for binding in desired + head:
-        origin = _receiver_origin(stores, binding)
-        _require(origin is not None)
+        origin = origin_for(binding)
         if origin.first_accepted_action_id is not None:
             _require(accepted.get(binding.receiver_id) == origin)
-        else:
-            prior = pending.setdefault(binding.receiver_id, origin)
-            _require(prior == origin)
-    return current, desired, head, accepted | pending
+    return current, desired, head, origins
 
 
 def _validate_receiver_admission(stores, workspace, expectation, proposed, guard, *, draft_head=None):
@@ -219,7 +235,7 @@ def _validate_receiver_reference(stores, workspace, graph_id, projection_id, *, 
 
 
 def _validate_receiver_execution(stores, request, guard):
-    """Check original execution against held current truth; return no grant.
+    """Check original execution against held truth and return its verified material.
 
     The command owner enters L and its request/run/session prefix first. This
     workspace suffix never asks whether the original work is nonconflicting:
@@ -231,8 +247,8 @@ def _validate_receiver_execution(stores, request, guard):
     _require(session.workspace_id == request.identity.workspace_id
              and session.status is OperationSessionStatus.OPEN)
     workspace = stores.workspaces.get_for_update(request.identity.workspace_id)
-    original, _ = stores.execution._receiver_execution_material(request.identity, guard)
-    plan, base, desired = original
+    material = stores.execution._receiver_execution_material(request.identity, guard)
+    plan, base, desired = material[0]
     _require((workspace.current_graph_id, workspace.current_realized_projection_id,
               workspace.desired_graph_id, workspace.desired_realized_projection_id,
               workspace.desired_graph_revision) ==
@@ -250,12 +266,13 @@ def _validate_receiver_execution(stores, request, guard):
         for item, bindings in zip((base, desired), expected, strict=True):
             _require(stores.graphs.receiver_bindings(workspace.workspace_id,
                 item.source_authored_graph_id, item.projection_id) == bindings)
-        return
+        return material
     current_bindings, desired_bindings, _, _ = _receiver_source_parts(stores, workspace)
     # Pins above bind each side to its original projection. One fresh complete
     # traversal checks their origins and acceptance; keep side/order/multiplicity
     # in these comparisons rather than treating membership as a combined set.
     _require((current_bindings, desired_bindings) == expected)
+    return material
 
 
 def _validate_receiver_execution_approval(stores, request):

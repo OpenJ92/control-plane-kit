@@ -42,7 +42,7 @@ class ExecutionInvocationConflict(ExecutionInvocationControlError):
 
 
 class ExecutionInvocationEvidenceLimit(ExecutionInvocationConflict):
-    """A command-local capacity refusal observed while acknowledging a call."""
+    """A command-local capacity refusal observed during invocation admission or acknowledgement."""
 
     def __init__(self, limit):
         if limit not in ("record-limit", "byte-limit"):

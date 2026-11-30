@@ -785,9 +785,8 @@ def _require_fresh_effect_receiver_permission(stores, request, guard, intent, *,
         _validate_receiver_execution, _validate_receiver_execution_approval,
     )
     from control_plane_kit_operations.receiver_execution_scopes import _validate_effect_receiver_material
-    _validate_receiver_execution(stores, request, guard)
+    original, derived = _validate_receiver_execution(stores, request, guard)
     _validate_receiver_execution_approval(stores, request)
-    original, derived = stores.execution._receiver_execution_material(request.identity, guard)
     _validate_effect_receiver_material(request.identity, original, derived, intent, compensation=compensation)
     from control_plane_kit_core.planning import ReconcileNode
     from control_plane_kit_operations.plan_derivation import PlanDerivationProfile
