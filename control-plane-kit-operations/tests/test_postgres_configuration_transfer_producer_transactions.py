@@ -9,6 +9,7 @@ from control_plane_kit_operations.postgres import PostgresUnitOfWork
 from control_plane_kit_operations.postgres.configuration_acceptance_store import ConfigurationAcceptanceStore
 from control_plane_kit_operations.postgres.configuration_evidence import _EvidenceRead, _Capacity
 from tests import test_postgres_configuration_transfer_producer as producer
+from tests.configuration_record_limit_fixture import with_reachable_record_limit
 
 
 class PostgresConfigurationTransferProducerTransactionTests(unittest.TestCase):
@@ -121,6 +122,7 @@ class PostgresConfigurationTransferProducerTransactionTests(unittest.TestCase):
         self.assertEqual((replay.action.action_id, replay.event.event_id), ("action-advance-config", "event-advance-config"))
         self.assertEqual(self.snapshot(member), committed)
 
+    @with_reachable_record_limit
     def test_actual_prefix_evidence_exhaustion_refuses_before_clock_and_ids(self):
         member = self.member()
         before, reached, rejections = self.snapshot(member), [], []

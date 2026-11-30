@@ -9,10 +9,11 @@ It is not a hosted API process and it does not contain concrete Docker,
 Cloudflare, or secret-provider SDKs. `cpk-server` composes these services behind
 HTTP and MCP; external interpreters perform runtime IO.
 
-Operations allows up to 40 MiB of accounted configuration evidence and 8,192
-records in a shared read budget. PostgreSQL readers use the remaining allowance
-before fetching rows. A receiver lookup also has its own 16 MiB returned-value
-limit. A lookup must fit both budgets when it participates in a command.
+Operations limits configuration evidence to 100,000,000 records and 40 MiB of
+accounted transport per command. Every record costs at least 128 accounted bytes.
+The byte ceiling therefore permits at most 327,680 records, and real SQL also
+incurs statement, scalar and payload charges. Each PostgreSQL fetch retains an
+8,192-identity ceiling. Receiver lookups also have a 16 MiB returned-value limit.
 
 
 The package is pre-alpha. Its durable boundaries and tests are substantial, but

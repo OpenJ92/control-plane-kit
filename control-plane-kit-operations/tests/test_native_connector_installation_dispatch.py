@@ -214,7 +214,7 @@ class NativeConnectorInstallationDispatchTests(CurrentConnectorInstallationFixtu
         read = ConfigurationAcceptanceStore.read_current_connector_installation
         exit_unit = PostgresUnitOfWork.__exit__
         reads, exits = [], []
-        charged = ConfigurationEvidenceFootprint(8192, 0, 0, 0)
+        charged = ConfigurationEvidenceFootprint(0, 40 * 1024 * 1024, 0, 0)
         interruption = RuntimeError("injected proof read interruption")
 
         def observe(store, *args, **kwargs):

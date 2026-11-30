@@ -47,6 +47,7 @@ from tests.test_secret_installation_admission import receipt_result
 from tests.test_secret_selection_preparation import _MetadataReader
 from tests.test_runtime_effect_translation import _configuration_product
 from tests.test_postgres_secret_installation_admission import ProofReadObserver
+from tests.configuration_record_limit_fixture import with_reachable_record_limit
 
 
 def measurement_footprint(value):
@@ -429,6 +430,7 @@ class PostgresConfigurationInstallationCapacityTests(unittest.TestCase):
             fragment_octets=sum(trace["shape"].widths), start_records=trace["used"].records,
             start_accounted_bytes=trace["used"].accounted_bytes))
 
+    @with_reachable_record_limit
     def test_selected_publication_exact_record_and_byte_edges_include_real_shapes_and_prior_work(self):
         member = self.installation_witness()
         member.setUp()

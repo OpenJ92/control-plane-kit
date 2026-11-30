@@ -15,6 +15,7 @@ from control_plane_kit_operations.configuration_preparation import Configuration
 from control_plane_kit_operations.postgres.configuration_evidence import _Capacity, _EvidenceRead
 from control_plane_kit_operations.postgres.receiver_execution_scopes import _ExecutionScopeStorage
 from tests.receiver_execution_scope_fixture import ReceiverExecutionScopeFixture, SCOPES
+from tests.configuration_record_limit_fixture import with_reachable_record_limit
 
 
 class QueryRecorder:
@@ -56,6 +57,23 @@ class ReceiverExecutionScopeQueryTests(ReceiverExecutionScopeFixture, unittest.T
                 read.bounded_rows(*point)
             self.assertEqual(len(recording.calls), calls)
 
+    def test_large_command_allowance_preserves_statement_limit_and_complete_prefix(self):
+        with _configuration_accounting("query-window"):
+            recording = QueryRecorder(self.connection)
+            read = _EvidenceRead(recording)
+            # The large command budget must never become the SQL LIMIT.
+            with self.assertRaises(_Capacity):
+                read.bounded_rows("generate_series(1,8193) AS bounded(value)", (("value", "int", 32),),
+                    "value > %s", (0,), maximum=100_000_000, point=False)
+            self.assertEqual([params[-1] for _, params in recording.calls], [8192])
+            self.assertEqual(read.used.records, 8192)
+            self.assertIsNone(read.accounting.refused_limit, "this is a per-query refusal")
+            rows = read.bounded_rows("cpk_workspaces", (("workspace_id", "text", 2048),),
+                "workspace_id=%s", ("workspace-a",))
+            self.assertEqual(rows, (("workspace-a",),))
+            self.assertEqual(read.used.records, 8194)
+
+    @with_reachable_record_limit
     def test_shared_bounded_point_transport_uses_8192_record_allowance(self):
         # Literal policy edges; injected prior work is not a large-history claim.
         for prior in (4096, 8190):
@@ -108,6 +126,7 @@ class ReceiverExecutionScopeQueryTests(ReceiverExecutionScopeFixture, unittest.T
             self.assertLessEqual(read.used.records, 4096)
             self.assertLessEqual(read.used.accounted_bytes, 16 * 1024 * 1024)
 
+    @with_reachable_record_limit
     def test_shared_exhausted_record_or_byte_allowance_refuses_before_candidate_transport(self):
         module = self.require_scopes()
         self.admit()
@@ -125,6 +144,7 @@ class ReceiverExecutionScopeQueryTests(ReceiverExecutionScopeFixture, unittest.T
                 self.assertEqual(recording.calls, [])
                 self.assertEqual(read.used, used)
 
+    @with_reachable_record_limit
     def test_shared_full_shortened_prefix_refuses_before_duplicate_request_deduplication(self):
         module = self.require_scopes()
         self.seed_fanout(groups=1, nodes=2, copies=1)

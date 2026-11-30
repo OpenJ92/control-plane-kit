@@ -14,6 +14,7 @@ from control_plane_kit_operations.configuration_preparation import (
 )
 from control_plane_kit_operations._configuration_preparation import _OrdinarySuffixBudget as Budget
 from control_plane_kit_operations.postgres import configuration_acceptance_store as acceptance
+from tests.configuration_record_limit_fixture import with_reachable_record_limit
 
 
 class ConfigurationAcceptancePreflightTests(unittest.TestCase):
@@ -57,6 +58,7 @@ class ConfigurationAcceptancePreflightTests(unittest.TestCase):
         over_future = Budget(future.settled.plus(one), future.peak.plus(one))
         self.assertEqual(self.exercise(snapshot=exact.plus(one), future=over_future, refuses=True), [])
 
+    @with_reachable_record_limit
     def test_cold_consumer_record_and_byte_edges_use_actual_envelope(self):
         for field, limit, refusal in (("records", 8192, "record-limit"), ("value_octets", 40 * 1024 * 1024, "byte-limit")):
             with self.subTest(dimension=field):
@@ -70,6 +72,7 @@ class ConfigurationAcceptancePreflightTests(unittest.TestCase):
                 self.assertEqual(len(denied), 2, "consumer peak refusal must precede publication gates")
                 self.assertEqual(denied[-1][1], refusal)
 
+    @with_reachable_record_limit
     def test_publication_record_and_byte_edges_include_prior_command_work(self):
         for field, limit, refusal in (("records", 8192, "record-limit"), ("value_octets", 40 * 1024 * 1024, "byte-limit")):
             with self.subTest(dimension=field):

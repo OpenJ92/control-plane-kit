@@ -15,6 +15,7 @@ from control_plane_kit_operations.runtime_effects import (
 from control_plane_kit_operations.workflows import InvalidOperationCommand
 from tests.configuration_cleanup_read_ceilings_fixture import ConfigurationCleanupReadCeilingsFixture
 from tests.test_runtime_effect_translation import _context
+from tests.configuration_record_limit_fixture import with_reachable_record_limit
 
 
 class PostgresConfigurationCleanupReadCeilingsTests(ConfigurationCleanupReadCeilingsFixture, unittest.TestCase):
@@ -318,6 +319,7 @@ class PostgresConfigurationCleanupReadCeilingsTests(ConfigurationCleanupReadCeil
                                 uow.stores.execution._receiver_execution_material(prefix.request.identity, guard)
         self.assertEqual(self.ceiling_truth(), before)
 
+    @with_reachable_record_limit
     def test_capture_refuses_stale_request_and_keeps_prelude_and_failed_reservations(self):
         self.prepare_ceiling_premise()
         before = self.ceiling_truth()

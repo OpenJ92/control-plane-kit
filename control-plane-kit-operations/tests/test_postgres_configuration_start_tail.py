@@ -18,6 +18,7 @@ from control_plane_kit_operations.postgres import PostgresUnitOfWork
 from tests.configuration_cleanup_phase_read_bounds_fixture import _PhaseConnection, _components
 from tests.configuration_preparation_fixture import ConfigurationPreparationFixture
 from tests.test_postgres_configuration_installation_capacity import installation_widths
+from tests.configuration_record_limit_fixture import with_reachable_record_limit
 
 
 class PostgresConfigurationStartTailTests(ConfigurationPreparationFixture, unittest.TestCase):
@@ -132,6 +133,7 @@ class PostgresConfigurationStartTailTests(ConfigurationPreparationFixture, unitt
         self.assertEqual(ids.calls, [])
         self.assertEqual(self.complete_start_snapshot(), before)
 
+    @with_reachable_record_limit
     def test_prior_records_plus_settled_tail_fit_but_peak_refuses_before_clock_and_ids(self):
         self._prior_pressure("records")
 

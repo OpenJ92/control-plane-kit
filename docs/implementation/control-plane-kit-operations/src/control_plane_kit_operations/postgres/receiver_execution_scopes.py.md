@@ -16,7 +16,7 @@ same command ledger; a fresh storage instance does not reset accounting.
 ## #1993 shared record policy
 
 When candidate discovery joins a configuration command, its remaining-record
-calculation consumes `MAX_CONFIGURATION_EVIDENCE_RECORDS` (8192) from the
+calculation consumes `MAX_CONFIGURATION_EVIDENCE_RECORDS` (100,000,000) from the
 existing capacity owner. This is distinct from the unchanged native
 `MAX_CANDIDATE_ROWS = 4096` and the unrelated 4096-byte row reservation estimate.
 The query still intersects native cardinality, remaining transport bytes and

@@ -286,8 +286,9 @@ class PostgresConfigurationCleanupHistoryTests(ConfigurationCleanupExecutionFixt
             accounting = _ACCOUNTING.get()
             self.assertIsNotNone(accounting)
             before = accounting.used
-            accounting.used = before.plus(ConfigurationEvidenceFootprint(8192 - before.records, 0, 0, 0))
-            self.assertEqual(accounting.used.value_octets, before.value_octets)
+            accounting.used = before.plus(ConfigurationEvidenceFootprint(0, before.remaining_bytes, 0, 0))
+            self.assertEqual(accounting.used.records, before.records)
+            self.assertEqual(accounting.used.remaining_bytes, 0)
             self.assertEqual(accounting.used.statements, before.statements)
             return RuntimeEffectResult.succeeded(request.effect_id)
 

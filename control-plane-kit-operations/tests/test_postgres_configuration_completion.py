@@ -31,6 +31,7 @@ from tests.configuration_preparation_fixture import ConfigurationPreparationFixt
 from tests.execution_lease_recovery_fixture import Sequence
 from tests import test_postgres_effect_attempt_start_concurrency as concurrency
 from tests.test_postgres_effect_attempt_start_eligibility_rollback import _CommitFailureConnection
+from tests.configuration_record_limit_fixture import with_reachable_record_limit
 
 
 RELATION = "cpk_configuration_invocation_completions"
@@ -376,7 +377,7 @@ class PostgresConfigurationCompletionTests(ConfigurationPreparationFixture, unit
             self.assertGreater(accounting.used.records, 0)
             # Preserved capacity refusal after real original proof. This can
             # refuse at observation and alone does not prove ledger continuity.
-            accounting.used = ConfigurationEvidenceFootprint(8191, 0, 0, 0)
+            accounting.used = ConfigurationEvidenceFootprint(0, 40 * 1024 * 1024, 0, 0)
             injected.append(accounting)
             return result
         ids = Sequence("must-not-be-used")
@@ -506,6 +507,7 @@ class PostgresConfigurationCompletionTests(ConfigurationPreparationFixture, unit
         self.assertEqual(retained, folded.outcome_record)
         install_schema(self.connection)
 
+    @with_reachable_record_limit
     def test_verification_completion_reserves_its_full_tail_before_ids(self):
         from control_plane_kit_operations.postgres.configuration_evidence import _EvidenceRead
         command, started = self.verification_fold()
