@@ -300,7 +300,9 @@ class PostgresRuntimeInvocationCarriageTests(_PreparedRuntimeCarriageFixture, un
 
         def revoke_after_second(_):
             if len(self.adapter.calls) == 2:
-                self.revoke_operate()
+                self.permissions().revoke(operations.RevokeWorkspacePermissions(self.admin_context,
+                    "workspace-a", self.worker, (PolicyScope.SECRET_PROVIDER_USE,), 2,
+                    IdempotencyKey("revoke-third-secret")))
 
         self.adapter.after_preparation = revoke_after_second
         result = asyncio.run(owner.execute_managed(command))
