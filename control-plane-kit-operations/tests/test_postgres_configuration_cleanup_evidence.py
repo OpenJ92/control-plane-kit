@@ -22,7 +22,6 @@ from tests.configuration_cleanup_postgres_fixture import (
 from tests.receiver_authoring_context_fixture import ContextObserver
 from tests.test_postgres_configuration_evidence import _ObservedConnection
 from tests.configuration_transfer_fixture import historical_transfer_prefix
-from tests.configuration_record_limit_fixture import with_reachable_record_limit
 
 
 class PostgresConfigurationCleanupEvidenceTests(ConfigurationCleanupPostgresFixture, unittest.TestCase):
@@ -254,7 +253,6 @@ class PostgresConfigurationCleanupEvidenceTests(ConfigurationCleanupPostgresFixt
         self.assertEqual(len(rows), len(self.refs) + len(new_refs))
         self.assertTrue(all(not row["blockers"] for row in rows))
 
-    @with_reachable_record_limit
     def test_shared_reads_charge_actual_transport_once_and_never_reset_global_budget(self):
         observed = dict(rows=0, bytes=0, largest_cell=0, statements=0)
         seen = []

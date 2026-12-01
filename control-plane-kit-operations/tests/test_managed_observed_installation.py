@@ -60,7 +60,6 @@ from tests.test_postgres_secret_installation_admission import ProofReadObserver
 from tests import test_managed_application_chain as chain
 from tests import test_managed_configuration_update_execution as content
 from tests.test_postgres_configuration_transfer_producer_receiver import ProfiledRecordingRuntime
-from tests.configuration_record_limit_fixture import with_reachable_record_limit
 
 
 KEY = "configuration_installation_receipt"
@@ -276,7 +275,6 @@ class ManagedObservedInstallationTests(unittest.IsolatedAsyncioTestCase):
             self.assertIs(folded.attempt.state.status, EffectAttemptStatus.UNCERTAIN)
             self.assertEqual(fixture.publication_snapshot(), publication)
 
-    @with_reachable_record_limit
     async def test_retained_observation_revalidates_original_plan_with_bounded_reads_and_replay(self):
         async with self.started() as fixture:
             publication = fixture.publication_snapshot()

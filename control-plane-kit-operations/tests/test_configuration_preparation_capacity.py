@@ -71,17 +71,12 @@ class ConfigurationPreparationCapacityTests(unittest.TestCase):
         value, decision = module.ConfigurationEvidenceFootprint, module.ConfigurationCapacityDecision
         cases = (
             (value(8192, 0, 0, 0), decision.WITHIN_LIMITS),
-            (value(8193, 0, 0, 0), decision.WITHIN_LIMITS),
-            # Each record accounts for 128 bytes even with no other evidence.
-            (value(327_680, 0, 0, 0), decision.WITHIN_LIMITS),
-            (value(327_681, 0, 0, 0), decision.BYTE_LIMIT),
-            (value(100_000_000, 0, 0, 0), decision.BYTE_LIMIT),
-            (value(100_000_001, 0, 0, 0), decision.RECORD_LIMIT),
+            (value(8193, 0, 0, 0), decision.RECORD_LIMIT),
             # Nonzero overhead is 560; literal octet values straddle 40 MiB.
             (value(2, 41_942_479, 3, 1), decision.WITHIN_LIMITS),
             (value(2, 41_942_480, 3, 1), decision.WITHIN_LIMITS),
             (value(2, 41_942_481, 3, 1), decision.BYTE_LIMIT),
-            (value(100_000_001, 41_943_041, 0, 0), decision.RECORD_LIMIT),
+            (value(8193, 41_943_041, 0, 0), decision.RECORD_LIMIT),
         )
         self.assertEqual(value(2, 41_942_480, 3, 1).accounted_bytes, 41_943_040)
         for footprint, expected in cases:
@@ -131,7 +126,7 @@ class ConfigurationPreparationCapacityTests(unittest.TestCase):
     def test_preflight_validates_shapes_before_reporting_claim_or_byte_capacity(self):
         module = self.language()
         value = module.ConfigurationEvidenceFootprint
-        arguments = dict(current=value(100_000_001, 41_943_041, 0, 0), reserved_future=value(0, 0, 0, 0),
+        arguments = dict(current=value(8193, 41_943_041, 0, 0), reserved_future=value(0, 0, 0, 0),
             existing_claim_keys=(self.key(0),), proposed_claim_key=self.key(1), existing_total_claims=1)
         for changes in (
                 {"existing_claim_keys": (self.key(0), self.key(0)), "existing_total_claims": 2},

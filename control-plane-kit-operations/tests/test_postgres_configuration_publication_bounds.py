@@ -41,7 +41,6 @@ from tests.receiver_canonical_acceptance_fixture import ReceiverCanonicalAccepta
 from tests import test_postgres_configuration_acceptance as zero_fixture
 from tests import test_postgres_configuration_carry as carry_fixture
 from tests.test_postgres_configuration_evidence import _ObservedConnection, _ObservedRows
-from tests.configuration_record_limit_fixture import with_reachable_record_limit
 
 
 def _difference(after, before):
@@ -957,7 +956,6 @@ class PostgresConfigurationPublicationBudgetTests(unittest.TestCase):
 
         self.synthetic_gates(exercise)
 
-    @with_reachable_record_limit
     def test_future_native_peak_record_and_byte_edges_use_fresh_budget(self):
         def exercise(store, prepared, preflight, budgets, prior):
             snapshot, future, publication = budgets
@@ -978,7 +976,6 @@ class PostgresConfigurationPublicationBudgetTests(unittest.TestCase):
 
         self.synthetic_gates(exercise)
 
-    @with_reachable_record_limit
     def test_publication_peak_edges_include_all_prior_work(self):
         def exercise(store, prepared, preflight, budgets, prior):
             snapshot, future, publication = budgets

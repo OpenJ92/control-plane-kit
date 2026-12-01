@@ -18,7 +18,7 @@ from control_plane_kit_core.runtime_effects import RuntimeEffectKind
 from control_plane_kit_operations.records import OperationsRecordError
 
 # Shared cumulative transport allowance, independent of native collection caps.
-MAX_CONFIGURATION_EVIDENCE_RECORDS = 100_000_000
+MAX_CONFIGURATION_EVIDENCE_RECORDS = 8192
 MAX_CONFIGURATION_EVIDENCE_BYTES = 40 * 1024 * 1024
 
 

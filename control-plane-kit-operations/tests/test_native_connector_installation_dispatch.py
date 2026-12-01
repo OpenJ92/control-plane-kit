@@ -214,7 +214,7 @@ class NativeConnectorInstallationDispatchTests(CurrentConnectorInstallationFixtu
         read = ConfigurationAcceptanceStore.read_current_connector_installation
         exit_unit = PostgresUnitOfWork.__exit__
         reads, exits = [], []
-        charged = ConfigurationEvidenceFootprint(0, 40 * 1024 * 1024, 0, 0)
+        charged = ConfigurationEvidenceFootprint(8192, 0, 0, 0)
         interruption = RuntimeError("injected proof read interruption")
 
         def observe(store, *args, **kwargs):
@@ -247,7 +247,7 @@ class NativeConnectorInstallationDispatchTests(CurrentConnectorInstallationFixtu
                 from control_plane_kit_operations.coordinator import ExecutionCommandPreparationFailure
                 with self.assertRaises(ExecutionCommandPreparationFailure) as caught:
                     await self.execute_to_native(starts)
-                self.assertEqual(caught.exception.category, "evidence-byte-limit")
+                self.assertEqual(caught.exception.category, "evidence-record-limit")
                 self.assertEqual(caught.exception.diagnostic_status, "recorded")
                 result = None
         self.assertEqual(len(reads), 1, "native dispatch must acquire a fresh installation proof")

@@ -10,7 +10,6 @@ from control_plane_kit_operations.workflows import IdempotencyKey
 from control_plane_kit_operations.workspaces import CreateWorkspace, WorkspaceCommandService
 from tests import test_postgres_configuration_acceptance_membership as membership_fixture
 from tests.test_postgres_configuration_evidence import _ObservedConnection as TransportObservedConnection
-from tests.configuration_record_limit_fixture import with_reachable_record_limit
 
 
 class PostgresConfigurationCurrentReadTests(unittest.TestCase):
@@ -217,7 +216,6 @@ class PostgresConfigurationCurrentReadTests(unittest.TestCase):
         self.assertEqual(self.base.retained_snapshot(), before)
         self.assertEqual(self.fixture.protective_claims(), self.fixture.claims)
 
-    @with_reachable_record_limit
     def test_nested_reads_charge_actual_queries_to_one_budget_without_reset(self):
         from control_plane_kit_operations._configuration_preparation import _configuration_accounting
         self.fixture.advance()

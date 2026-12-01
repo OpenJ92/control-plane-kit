@@ -14,10 +14,6 @@ from control_plane_kit_operations.configuration_preparation import (
 )
 
 
-# Maximum relational identities reserved by a single PostgreSQL statement.
-_MAX_FETCH_IDENTITIES = 8192
-
-
 class _Capacity(ConfigurationEvidenceCapacityError):
     pass
 
@@ -116,8 +112,6 @@ class _EvidenceRead:
         if decision is not ConfigurationCapacityDecision.WITHIN_LIMITS:
             self.accounting.refused_limit = decision.value
             raise _Capacity
-        if reserve.records > _MAX_FETCH_IDENTITIES:
-            raise _Capacity
         if records == 0 and (params or not sql.startswith(("SAVEPOINT ", "RELEASE SAVEPOINT ", "ROLLBACK TO SAVEPOINT "))):
             raise _Unavailable
         # Keep the full reservation outstanding across execution/fetch. Failed
@@ -169,11 +163,7 @@ class _EvidenceRead:
         nominal = maximum if point else maximum + 1
         record_room = (MAX_CONFIGURATION_EVIDENCE_RECORDS - self.used.records) // identities
         byte_room = max(0, (self.used.remaining_bytes - 256) // (128 * identities + 28 * len(columns)))
-        command_room = min(record_room, byte_room)
-        fetch_room = _MAX_FETCH_IDENTITIES // identities
-        limit = min(nominal, command_room, fetch_room)
-        if fetch_room == 0:
-            raise _Capacity
+        limit = min(nominal, record_room, byte_room)
         if limit <= 0:
             self.accounting.refused_limit = "record-limit" if record_room <= byte_room else "byte-limit"
             raise _Capacity
@@ -181,8 +171,7 @@ class _EvidenceRead:
         lengths = self.query("SELECT " + ",".join("octet_length(" + value + ")" for value in expressions)
             + suffix, (*params, limit), records=limit, octets=limit * len(columns) * 12, cells=len(columns), identities=identities)
         if limit < nominal and len(lengths) == limit:
-            if command_room <= fetch_room:
-                self.accounting.refused_limit = "record-limit" if record_room <= byte_room else "byte-limit"
+            self.accounting.refused_limit = "record-limit" if record_room <= byte_room else "byte-limit"
             raise _Capacity
         if not point and len(lengths) > maximum:
             raise _Capacity
@@ -198,7 +187,7 @@ class _EvidenceRead:
             bounds.append(max(values, default=0))
         valid = " AND ".join(f"({expression} IS NULL OR octet_length({expression})<={bound})"
             for expression, bound in zip(expressions, bounds))
-        fetch_limit = limit if point else len(lengths) + 1
+        fetch_limit = maximum if point else len(lengths) + 1
         rows = self.query("SELECT " + ",".join(f"CASE WHEN {valid} THEN {expression} END"
             for expression in expressions) + f",({valid})" + suffix, (*params, fetch_limit),
             records=fetch_limit, octets=fetch_limit * (sum(bounds) + 1), cells=len(columns) + 1, identities=identities)

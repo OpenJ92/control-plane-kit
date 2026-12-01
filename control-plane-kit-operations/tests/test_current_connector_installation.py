@@ -23,7 +23,6 @@ from control_plane_kit_operations.runtime_adapter_registration import RuntimeAda
 from tests import test_managed_application_chain as chain
 from tests import test_managed_configuration_update_execution as content
 from tests import test_postgres_configuration_transfer_producer_receiver as recipient
-from tests.configuration_record_limit_fixture import with_reachable_record_limit
 
 
 class CurrentConnectorInstallationFixture(chain.ManagedApplicationFixture):
@@ -200,7 +199,6 @@ class CurrentConnectorInstallationTests(CurrentConnectorInstallationFixture):
                     self.connection.execute(statement, (original, *key))
                 self.assert_original(self.read_installation())
 
-    @with_reachable_record_limit
     async def test_nested_reads_share_capacity_and_fresh_read_recovers(self):
         await self.complete_initial()
         before = self.durable_snapshot(), self.effects()

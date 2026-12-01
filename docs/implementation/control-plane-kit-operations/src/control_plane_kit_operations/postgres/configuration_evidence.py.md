@@ -13,8 +13,12 @@ B1 source integration is implemented. The full owning Docker gate and independen
 
 ## #1993 shared record policy
 
-The length probe accounts for the remaining command-wide records and weighted
-bytes, the owner's query bound, and a separate 8,192-identity ceiling per
-PostgreSQL statement. Each joined identity counts toward that ceiling. A full
-shortened prefix cannot prove completeness. A per-query refusal can leave
-room for a later small read on the same ledger.
+The guarded length-probe allowance consumes the owner-defined
+`MAX_CONFIGURATION_EVIDENCE_RECORDS` (8192), matching the capacity predicate.
+It still subtracts prior cumulative records, divides by relational identity
+multiplicity and intersects the result with the footprint’s remaining byte allowance. The shared byte limit is now 40 MiB.
+Length/fetch reservations, failed-query charges and cache lifetimes are
+unchanged. Exact exhaustion refuses before SQL. Real PostgreSQL target tests
+exercise prior records above 4096 and the 8192 boundary; injected prior work is
+not evidence of a naturally large history. Focused owner validation passed at
+`1dacbc4a`; full validation is pending.
