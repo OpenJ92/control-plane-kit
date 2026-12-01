@@ -59,6 +59,30 @@ class RetainedReceiverReadBoundsTests(chain.ManagedApplicationFixture):
 
     conservative_suffix = conservative_suffix
 
+    async def test_runtime_evidence_reads_each_retained_receiver_once_per_guard(self):
+        from collections import Counter
+        from control_plane_kit_operations._configuration_preparation import _configuration_accounting
+
+        await self.prepare_content()
+        with self.unit_of_work() as uow, _configuration_accounting(self.update_run):
+            stores = uow.stores
+            guard = stores.graphs.lock_receiver_lifecycle("workspace-a")
+            request = stores.execution.get_request(stores.execution.get_run(self.update_run).admission.request_id)
+            # Current and Desired share the same accepted receiver IDs and
+            # origin graph. Both persisted membership sets must still be read.
+            for _ in range(2):
+                with mock.patch.object(stores.graphs, "receiver_introduction",
+                        wraps=stores.graphs.receiver_introduction) as origins, \
+                        mock.patch.object(stores.graphs, "receiver_bindings",
+                        wraps=stores.graphs.receiver_bindings) as bindings:
+                    receiver_lifecycle._validate_receiver_execution(stores, request, guard)
+                visited = Counter(call.args for call in origins.call_args_list)
+                memberships = Counter(call.args for call in bindings.call_args_list)
+                self.assertGreaterEqual(len(visited), 4)
+                self.assertGreaterEqual(len(memberships), 2)
+                self.assertEqual(set(visited.values()), {1})
+                self.assertEqual(set(memberships.values()), {1})
+
     async def test_four_receivers_complete_with_conservative_suffix(self):
         # Keep the original public positive law unchanged, enabling measurement
         # only after its real initial acceptance and update preparation.

@@ -295,6 +295,21 @@ class PostgresRuntimeInvocationCarriageTests(_PreparedRuntimeCarriageFixture, un
         self.assertEqual(len(self.adapter.calls), 1)
         self.assertEqual(self.assert_unfolded(command).disposition.value, "planned")
 
+    def test_runtime_evidence_revocation_after_two_returns_denies_third_and_final(self):
+        owner, command = self.composition()
+
+        def revoke_after_second(_):
+            if len(self.adapter.calls) == 2:
+                self.permissions().revoke(operations.RevokeWorkspacePermissions(self.admin_context,
+                    "workspace-a", self.worker, (PolicyScope.SECRET_PROVIDER_USE,), 2,
+                    IdempotencyKey("revoke-third-secret")))
+
+        self.adapter.after_preparation = revoke_after_second
+        result = asyncio.run(owner.execute_managed(command))
+        self.assertEqual((result.status.value, result.effects_attempted), ("authorization-denied", 1))
+        self.assertEqual(len(self.adapter.calls), 2)
+        self.assertEqual(self.assert_unfolded(command).disposition.value, "planned")
+
     def test_swallowed_preparation_denial_cannot_fabricate_success(self):
         owner, command = self.composition()
         self.adapter.after_preparation = lambda port: self.revoke_operate()

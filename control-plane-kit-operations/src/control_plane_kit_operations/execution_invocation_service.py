@@ -98,8 +98,8 @@ def _require_postgres_window(binding, timestamp):
 
 
 @contextmanager
-def _capture_outcome_limit():
-    # Only a refusal in this transaction can explain this acknowledgement.
+def _capture_invocation_limit():
+    # Only a refusal in this transaction can explain this admission or acknowledgement.
     # The UoW exits outside this scope, so a rollback error supersedes it.
     from control_plane_kit_operations._configuration_preparation import _ACCOUNTING
     accounting = _ACCOUNTING.get()
@@ -459,7 +459,7 @@ class ExecutionInvocationService:
             _require(outcome is not Outcome.PENDING)
             reference = bound.context.receipt
             _require(permit.record.command == reference)
-            with self._unit_of_work_factory() as uow, _capture_outcome_limit():
+            with self._unit_of_work_factory() as uow, _capture_invocation_limit():
                 stores = uow.stores
                 stores.execution.lock_command_idempotency(reference.run_id, reference.idempotency_key)
                 stores.execution.command_receipt_for_idempotency(reference.run_id,
@@ -791,7 +791,7 @@ class ExecutionInvocationService:
             _require(kind in ((Kind.SECRET_RESOLUTION, Kind.ORDINARY_VERIFICATION_ACQUISITION,
                 Kind.ORDINARY_VERIFICATION_CHECK) if ordinary else (Kind.SECRET_RESOLUTION, Kind.PREPARED_RUNTIME_DISPATCH)))
             _require(ordinary or check is None)
-            with self._unit_of_work_factory() as uow:
+            with self._unit_of_work_factory() as uow, _capture_invocation_limit():
                 stores, reference = uow.stores, bound.context.receipt
                 stores.execution.lock_command_idempotency(reference.run_id, reference.idempotency_key)
                 if ordinary:

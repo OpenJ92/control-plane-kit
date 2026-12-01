@@ -287,6 +287,29 @@ class PostgresHttpSampleInvocationTests(_HttpSampleFixture, unittest.TestCase):
         self.assertEqual(rows, (port.marker,))
         self.assertEqual(port.marker.disposition.value, "planned")
 
+    def test_runtime_evidence_admission_reports_its_own_limit_without_admitting(self):
+        from control_plane_kit_operations._configuration_preparation import _configuration_accounting
+        from control_plane_kit_operations.configuration_preparation import (
+            ConfigurationEvidenceFootprint, MAX_CONFIGURATION_EVIDENCE_BYTES, MAX_CONFIGURATION_EVIDENCE_RECORDS,
+        )
+        from control_plane_kit_operations.execution_invocations import ExecutionInvocationEvidenceLimit
+
+        _, port = self.sample_port(acquire=False)
+        for limit, records, octets in (("record-limit", MAX_CONFIGURATION_EVIDENCE_RECORDS, 0),
+                                       ("byte-limit", 0, MAX_CONFIGURATION_EVIDENCE_BYTES)):
+            with self.subTest(limit=limit), _configuration_accounting("run-a") as accounting:
+                accounting.used = ConfigurationEvidenceFootprint(records, octets, 0, 0)
+                with self.assertRaises(ExecutionInvocationEvidenceLimit) as error:
+                    port.admit("ordinary-verification-acquisition")
+                self.assertEqual(error.exception.limit, limit)
+                self.assertIsNone(accounting.refused_limit)
+        with _configuration_accounting("run-a") as accounting:
+            accounting.refused_limit = "record-limit"
+            with self.assertRaises(operations.ExecutionInvocationConflict) as error:
+                port.admit("invalid-kind")
+            self.assertNotIsInstance(error.exception, ExecutionInvocationEvidenceLimit)
+        self.assertEqual(port.admit("ordinary-verification-acquisition").record.disposition.value, "admitted")
+
     def test_outcome_refusals_name_the_limit_and_preserve_pending(self):
         from control_plane_kit_operations._configuration_preparation import _configuration_accounting
         from control_plane_kit_operations.configuration_preparation import (
