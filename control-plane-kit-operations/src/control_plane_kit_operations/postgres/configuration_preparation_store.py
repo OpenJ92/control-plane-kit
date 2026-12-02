@@ -11,7 +11,7 @@ from control_plane_kit_operations.configuration_preparation import (
 )
 from control_plane_kit_operations._configuration_protection import _ProtectiveConfigurationAllocation
 from control_plane_kit_operations.records import OperationsRecordError
-from .configuration_evidence import _Capacity, _EvidenceRead, _Unavailable, _COMPOSED_READ
+from .configuration_evidence import _MissingAcceptance, _Capacity, _EvidenceRead, _Unavailable, _COMPOSED_READ
 from .configuration_source import read_source
 
 
@@ -1071,7 +1071,23 @@ class ConfigurationPreparationStore:
                     birth.run_id.value, birth.activity_id, birth.attempt, claim.birth_artifact_id, read.refs[key][9])
                 # Every neighbor must have its own original accepted successful
                 # use. Unaccepted/uncertain work cannot become reuse permission.
-                context = acceptance._original_use(read, row, claim.source)
+                try:
+                    context = acceptance._original_use(read, row, claim.source)
+                except _MissingAcceptance:
+                    from control_plane_kit_operations.effect_attempt_start import OutstandingConfigurationClaim
+                    from control_plane_kit_operations.execution_invocations import (
+                        ExecutionInvocationConflict, ExecutionInvocationKind,
+                    )
+                    try:
+                        marker = stores.execution.original_final_invocation(
+                            claim.identity, original_event_id=claim.source.original_event_id,
+                            request_fingerprint=claim.source.request_fingerprint,
+                            kind=ExecutionInvocationKind.PREPARED_RUNTIME_DISPATCH,
+                        )
+                    except ExecutionInvocationConflict:
+                        raise _Unavailable from None
+                    disposition = marker.disposition.value if marker is not None else "unknown"
+                    raise OutstandingConfigurationClaim(ref.workspace_id, claim.identity, disposition) from None
                 acceptance._prove_use(read, row, *context)
         return tuple(allocations)
 

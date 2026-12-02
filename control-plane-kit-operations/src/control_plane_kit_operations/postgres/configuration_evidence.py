@@ -22,6 +22,10 @@ class _Unavailable(ValueError):
     pass
 
 
+class _MissingAcceptance(_Unavailable):
+    """No acceptance header exists at the exact original revision."""
+
+
 _COMPOSED_READ = ContextVar("cpk_configuration_composed_read", default=None)
 
 

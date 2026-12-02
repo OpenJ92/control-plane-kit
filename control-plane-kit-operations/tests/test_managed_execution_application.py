@@ -3,12 +3,14 @@
 import unittest
 from dataclasses import replace
 
-from control_plane_kit_core.operations import ControlPlaneServiceRole
+from control_plane_kit_core.operations import ControlPlaneServiceRole, EffectAttemptIdentity, RunId
 from control_plane_kit_core.policies import PolicyScope
 from control_plane_kit_operations.cpk_server import (
     CpkServerApplicationError, CpkServerExecutionService,
     CpkServerOperationsApplication, CpkServerUnsupportedService,
 )
+from control_plane_kit_operations.coordinator import ExecutionConfigurationClaimConflict
+from control_plane_kit_operations.effect_attempt_start import OutstandingConfigurationClaim
 from tests.test_cpk_server_adapters import (
     DescriptorResult, RouteRequest, foreign_worker_principal, worker_principal,
 )
@@ -27,8 +29,8 @@ class AwaitedExecutionRecorder:
 
 
 class ManagedExecutionApplicationTests(unittest.IsolatedAsyncioTestCase):
-    def application(self):
-        recorder = AwaitedExecutionRecorder()
+    def application(self, recorder=None):
+        recorder = recorder or AwaitedExecutionRecorder()
         services = {role: CpkServerUnsupportedService(role) for role in ControlPlaneServiceRole}
         services[ControlPlaneServiceRole.EXECUTION] = CpkServerExecutionService(recorder)
         application = CpkServerOperationsApplication(services)
@@ -63,6 +65,34 @@ class ManagedExecutionApplicationTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(command.execution.fence.generation, 7)
                 self.assertEqual(command.execution.max_effects, 3)
                 self.assertNotIn("forged:scope", tuple(scope.value for scope in command.context.granted_scopes))
+
+    async def test_claim_conflict_identifies_the_owner_only_for_workspace_readers(self):
+        for surface in ("http", "mcp"):
+            for workspace, scopes, visible in (
+                ("workspace-a", tuple(PolicyScope), True),
+                ("workspace-a", (PolicyScope.EXECUTION_OPERATE,), False),
+                ("workspace-b", tuple(PolicyScope), False),
+            ):
+                with self.subTest(surface=surface, workspace=workspace, visible=visible):
+                    claim = OutstandingConfigurationClaim(workspace,
+                        EffectAttemptIdentity(RunId("run-predecessor"), "replace-image", 1), "planned")
+
+                    class BlockedExecution:
+                        async def execute_managed(self, command):
+                            raise ExecutionConfigurationClaimConflict(claim)
+
+                    application, _ = self.application(BlockedExecution())
+                    request = replace(self.request(surface), principal=worker_principal(scopes=scopes))
+                    with self.assertRaises(CpkServerApplicationError) as caught:
+                        await self.invoke(application, request)
+                    error = caught.exception.descriptor()["error"]
+                    self.assertEqual(error["status"], 409)
+                    self.assertEqual(error.get("diagnostic"), {
+                        "reason": "outstanding-configuration-claim",
+                        "blocking_run_id": "run-predecessor", "blocking_activity_id": "replace-image",
+                        "attempt": 1, "dispatch_disposition": "planned",
+                        "next_action": "inspect-blocking-run",
+                    } if visible else None)
 
     async def test_foreign_workspace_and_payload_scopes_never_reach_execution(self):
         for principal in (foreign_worker_principal(), worker_principal(scopes=(PolicyScope.NODE_CONTROL_READ,))):
