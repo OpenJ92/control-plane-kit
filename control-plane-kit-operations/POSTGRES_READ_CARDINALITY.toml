@@ -1,6 +1,14 @@
 version = 1
 
 [[read]]
+module = "control_plane_kit_operations.postgres.competing_execution"
+selector = "validate_retirement_evidence"
+category = "exact-verifier"
+sql = "Verify the original run's planned dispatch with one aggregate. For the exact later run, read at most three events plus two per permitted observation in ordinal order, including the overflow witness, and return one aggregate checking attempts, outcomes, invocation results, claims and origins."
+consumer_kind = "production"
+consumer = "CompetingExecutionRetirementService.retire validates the observation history before fencing the later request"
+
+[[read]]
 module = "control_plane_kit_operations.postgres.secret_provider_store"
 selector = "SecretUseAuthorizationStore.for_three_correlations"
 category = "fixed-cardinality"
