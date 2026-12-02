@@ -719,7 +719,7 @@ class ManagedSelectedUpdateExecutionTests(LifecycleLockFixture, chain.ManagedApp
         from control_plane_kit_operations.execution_invocations import ExecutionInvocationKind
         from control_plane_kit_operations.prepared_runtime_invocations import handoff_dispatch_command_key
 
-        marker, receipt, permissions, successor = await self.approve_interrupted_handoff()
+        marker, receipt, permissions, successor = await self.approve_interrupted_handoff(worker_execution=True)
         self.runtime.before_dispatch = None
         with self.unit_of_work() as uow:
             prefix = uow.stores.execution.events_for_run(marker.command.run_id)
@@ -774,8 +774,10 @@ class ManagedSelectedUpdateExecutionTests(LifecycleLockFixture, chain.ManagedApp
             self.assertEqual((dispatch.invocation_id, dispatch.outcome.value), (marker.invocation_id, "returned"))
             self.assertEqual(uow.stores.workspaces.get(marker.workspace_id).current_graph_id, self.before_update.current_graph_id)
         self.assertEqual(len(self.runtime.calls), len(self.origin_calls) + 1)
+        from control_plane_kit_operations.postgres.schema import install_schema
+        install_schema(self.connection)
 
-    async def approve_interrupted_handoff(self):
+    async def approve_interrupted_handoff(self, *, worker_execution=False):
         import asyncio
         from time import monotonic
         from uuid import uuid4
@@ -825,6 +827,9 @@ class ManagedSelectedUpdateExecutionTests(LifecycleLockFixture, chain.ManagedApp
         inputs = dict(run_id=marker.command.run_id, activity_id=marker.activity_id, attempt=marker.attempt,
             dispatch_id=marker.invocation_id, next_worker=successor, proposal_fingerprint=proposal["proposal_fingerprint"],
             idempotency_key="handoff-approval-b")
+        if worker_execution:
+            receipt = owner.approve(context, **inputs)
+            return marker, receipt, permissions, successor
         with self.assertRaises(ValueError):
             owner.approve(context, **dict(inputs, proposal_fingerprint="f" * 64))
         permissions.revoke(operations.RevokeWorkspacePermissions(self.admin_context, marker.workspace_id, approver,

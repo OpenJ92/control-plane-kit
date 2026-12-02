@@ -36,6 +36,13 @@ the approved material versions and request the original dispatch slot. An
 already admitted slot calls for provider observation. Its owner may already
 have sent the command to Docker.
 
+After transfer, keep the handoff receipt and original dispatch ID. If the
+successor loses its reply, use those IDs to inspect the execution history and
+the original permit. A second proposal can report that the original worker
+changed. That message alone cannot establish whether Docker received the call.
+One handoff assigns one successor generation. If that successor also loses
+its lease, a third worker needs a separate recovery decision.
+
 The Operations entry points are `read.prepared-replacement-handoff`,
 `command.prepared-replacement-handoff.approve`, and
 `command.prepared-replacement-handoff.execute`. Installing process adapters

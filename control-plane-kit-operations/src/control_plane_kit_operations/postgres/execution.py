@@ -2161,8 +2161,9 @@ def _require_invocation_owners(store, record, *, fresh=False, receipt_identity_r
                 original_command = original_marker.command if original_marker is not None else (
                     None if origin is None else origin.command)
                 if original_command is not None and original_command != record.command:
-                    if not _require_handoff_resolution_owner(store, record, parent, request, attempt,
-                            intent, original_marker, authorized):
+                    if (original_marker is None or intent.intent.retained_image_predecessor is None
+                            or not _require_handoff_resolution_owner(store, record, parent, request, attempt,
+                                intent, original_marker, authorized)):
                         from .runtime_observation_source import original_observation_source
                         from control_plane_kit_operations.runtime_secret_uses import OperationalSecretUse
                         _, _, observation_profile, _ = original_observation_source(store._connection, intent,

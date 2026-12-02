@@ -1,7 +1,7 @@
 """Command-owned semantic admission; capability IO belongs to the caller."""
 
 from dataclasses import dataclass, field, replace
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from datetime import datetime, timezone
 import hashlib
 from typing import Protocol
@@ -170,6 +170,13 @@ class _BoundHandoffInvocations(_BoundRuntimeInvocations):
     handoff_id: str = field(kw_only=True)
     material_requested_at: str = field(kw_only=True)
     resolution_grants: tuple = field(default=(), kw_only=True)
+
+
+def _handoff_read(uow, bound):
+    if type(bound) is _BoundHandoffInvocations:
+        from .postgres.configuration_evidence import _joined_read
+        return _joined_read(uow.stores.connection)
+    return nullcontext()
 
 
 @dataclass(frozen=True, slots=True, repr=False)
@@ -470,7 +477,7 @@ class ExecutionInvocationService:
             if type(bound) is _BoundHandoffInvocations and permit.record.kind is Kind.PREPARED_RUNTIME_DISPATCH:
                 reference = bound.marker.command
             _require(permit.record.command == reference)
-            with self._unit_of_work_factory() as uow, _capture_invocation_limit():
+            with self._unit_of_work_factory() as uow, _capture_invocation_limit(), _handoff_read(uow, bound):
                 stores = uow.stores
                 stores.execution.lock_command_idempotency(reference.run_id, reference.idempotency_key)
                 stores.execution.command_receipt_for_idempotency(reference.run_id,
@@ -587,10 +594,11 @@ class ExecutionInvocationService:
         return bound
 
     def bind_handoff(self, *, command_context, start, attempt, dispatch_id, handoff_id):
+        from .postgres.configuration_evidence import _joined_read
         from .prepared_replacement_handoff import verify_handoff_target
         started = ExistingAttempt(attempt)
         try:
-            with self._unit_of_work_factory() as uow:
+            with self._unit_of_work_factory() as uow, _joined_read(uow.stores.connection):
                 stores = uow.stores
                 marker, runtime, profile = self._runtime_material(stores, command_context, start, started,
                     handoff_id=handoff_id)
@@ -627,6 +635,7 @@ class ExecutionInvocationService:
             raise ExecutionInvocationConflict() from None
 
     def require_handoff_fold(self, stores, bound, command, attempt):
+        from control_plane_kit_core.operations.execution import EffectResultKind
         from .effect_outcome_evidence import ExecutionEffectOutcome
         _require(type(bound) is _BoundHandoffInvocations and bound.service is self
             and type(command.outcome) is ExecutionEffectOutcome and command.fence == bound.start.fence
@@ -636,6 +645,10 @@ class ExecutionInvocationService:
         marker, _, _, _ = self._runtime_history(stores, bound, Kind.PREPARED_RUNTIME_DISPATCH, None)
         _require(marker.disposition is Disposition.ADMITTED and marker.outcome is not None
             and marker.outcome is not Outcome.PENDING)
+        if marker.outcome is Outcome.UNKNOWN:
+            _require(command.outcome.result.kind is EffectResultKind.UNCERTAIN)
+        if marker.outcome is Outcome.FAILED:
+            _require(command.outcome.result.kind in (EffectResultKind.FAILED, EffectResultKind.UNCERTAIN))
         return marker
 
     def _successor_material(self, stores, bound):
@@ -710,7 +723,7 @@ class ExecutionInvocationService:
         marker, failed = None, False
         try:
             _require(type(bound) in (_BoundRuntimeInvocations, _BoundHandoffInvocations) and bound.service is self)
-            with self._unit_of_work_factory() as uow:
+            with self._unit_of_work_factory() as uow, _handoff_read(uow, bound):
                 reference = bound.context.receipt
                 uow.stores.execution.lock_command_idempotency(reference.run_id, reference.idempotency_key)
                 marker, _, _, _ = self._runtime_history(uow.stores, bound, Kind.PREPARED_RUNTIME_DISPATCH, None)
@@ -905,7 +918,7 @@ class ExecutionInvocationService:
             _require(kind in ((Kind.SECRET_RESOLUTION, Kind.ORDINARY_VERIFICATION_ACQUISITION,
                 Kind.ORDINARY_VERIFICATION_CHECK) if ordinary else (Kind.SECRET_RESOLUTION, Kind.PREPARED_RUNTIME_DISPATCH)))
             _require(ordinary or check is None)
-            with self._unit_of_work_factory() as uow, _capture_invocation_limit():
+            with self._unit_of_work_factory() as uow, _capture_invocation_limit(), _handoff_read(uow, bound):
                 stores, reference = uow.stores, bound.context.receipt
                 original = bound.marker.command
                 stores.execution.lock_command_idempotency(original.run_id, original.idempotency_key)

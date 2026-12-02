@@ -1166,6 +1166,7 @@ class ExecutionCoordinator:
                               original_dispatch_id: str, handoff_id: str) -> ExecutionCoordinatorResult:
         """Continue only the named pending replacement, under its linked successor."""
         from ._configuration_preparation import _configuration_accounting
+        from .postgres.configuration_evidence import _joined_read
         from .prepared_replacement_handoff_approval import load_handoff
         from .prepared_runtime_invocations import handoff_dispatch_command_key, require_handoff_worker
 
@@ -1175,7 +1176,7 @@ class ExecutionCoordinator:
                 or execution.max_effects != 1 or execution.idempotency_key.value != handoff_dispatch_command_key(handoff_id)):
             raise ExecutionCoordinatorDenied("linked replacement requires one authorized worker command")
         with _configuration_accounting(execution.run_id, active=True):
-            with self._unit_of_work_factory() as uow:
+            with self._unit_of_work_factory() as uow, _joined_read(uow.stores.connection):
                 stores = uow.stores
                 link = load_handoff(stores, original_dispatch_id)
                 if link is None or link["handoff_id"] != handoff_id or link["run_id"] != execution.run_id:
@@ -1205,7 +1206,7 @@ class ExecutionCoordinator:
             replay = self._admit_command(execution, provenance, linked_handoff=handoff_id)
             if replay is not None:
                 return replay
-            with self._unit_of_work_factory() as uow:
+            with self._unit_of_work_factory() as uow, _joined_read(uow.stores.connection):
                 stores = uow.stores
                 request, run = _locked_request_and_run(stores, execution)
                 (plan, base, desired), events, read = stores.configuration_preparation._snapshot(request, run)

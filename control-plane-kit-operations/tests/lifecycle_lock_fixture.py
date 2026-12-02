@@ -3,7 +3,7 @@
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from dataclasses import replace
-from queue import Queue
+from queue import Empty, Queue
 import threading
 import time
 
@@ -65,16 +65,24 @@ class LifecycleLockFixture:
                 pids.put(connection.info.backend_pid)
             return Connection(connection, pids, selected, held) if held or connection_query is not None else connection
 
+        def selected_pid(pids, command):
+            try:
+                return pids.get(timeout=5)
+            except Empty:
+                if command.done():
+                    command.result()  # Preserve a service/connection failure before the first lock.
+                raise
+
         with ThreadPoolExecutor(max_workers=2) as pool:
             first = pool.submit(leader, lambda: PostgresUnitOfWork(lambda: connect(leader_pids, leader_selected, True)))
             try:
-                first_pid = leader_pids.get(timeout=5)
+                first_pid = selected_pid(leader_pids, first)
                 if not reached.wait(5):
                     if first.done():
                         first.result()
                     self.fail("leader never reached the selected real lock")
                 second = pool.submit(follower, lambda: PostgresUnitOfWork(lambda: connect(follower_pids, follower_selected)))
-                second_pid = follower_pids.get(timeout=5)
+                second_pid = selected_pid(follower_pids, second)
                 deadline = time.monotonic() + 5
                 while first_pid not in self.connection.execute(
                     "SELECT pg_blocking_pids(%s)", (second_pid,)
