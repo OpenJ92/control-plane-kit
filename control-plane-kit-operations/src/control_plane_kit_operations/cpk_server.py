@@ -1602,7 +1602,6 @@ class CpkServerApprovalService:
     def handle(self, request: CpkServerRouteRequest) -> Mapping[str, object]:
         context = _trusted_context(request)
         if request.route_id == "command.prepared-replacement-handoff.approve":
-            from psycopg import Error as DatabaseError
             from control_plane_kit_operations.workspace_permissions import WorkspacePermissionDenied
             from control_plane_kit_operations.execution_invocations import ExecutionInvocationControlError
             from control_plane_kit_operations.lifecycle import RunLifecycleError
@@ -1616,21 +1615,26 @@ class CpkServerApprovalService:
                 raise CpkServerApplicationError(400, "invalid replacement handoff approval")
             try:
                 successor = _administration_identity(payload["next_worker_identity"])
-                result = self._handoff.approve(context, run_id=_text(payload, "run_id"),
+                prepared = dict(run_id=_text(payload, "run_id"),
                     activity_id=_text(payload, "activity_id"), attempt=_positive_int(payload, "attempt", default=0),
                     dispatch_id=_text(payload, "dispatch_id"), next_worker=successor,
                     proposal_fingerprint=_text(payload, "proposal_fingerprint"),
                     idempotency_key=_text(payload, "idempotency_key"))
+            except ValueError:
+                raise CpkServerApplicationError(400, "invalid replacement handoff approval") from None
+            try:
+                result = self._handoff.approve(context, **prepared)
                 return {key: value for key, value in result.items()
                         if key not in ("original_command_key", "idempotency_key")}
             except WorkspacePermissionDenied:
-                raise CpkServerApplicationError(403, "workspace approval permission required") from None
+                failure = (403, "workspace approval permission required")
             except KeyError:
-                raise CpkServerApplicationError(404, "replacement not found") from None
+                failure = (404, "replacement not found")
             except (ValueError, RunLifecycleError, ExecutionInvocationControlError):
-                raise CpkServerApplicationError(409, "replacement handoff approval refused") from None
-            except (DatabaseError, OSError):
-                raise CpkServerApplicationError(503, "handoff approval outcome unavailable; check with the same approval key") from None
+                failure = (409, "replacement handoff approval refused")
+            except Exception:
+                failure = (503, "handoff approval outcome unavailable; check with the same approval key")
+            raise CpkServerApplicationError(*failure)
         if request.route_id == "command.approval.request":
             payload = _arguments(request)
             result = self._service.execute(

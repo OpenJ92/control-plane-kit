@@ -653,6 +653,35 @@ class RunIdentityAdapterContractTests(unittest.TestCase):
 
 
 class CpkServerOperationsAdapterTests(unittest.TestCase):
+    def test_handoff_unavailable_outcome_preserves_replay_guidance(self):
+        from unittest.mock import Mock
+
+        handoff = Mock()
+        service = CpkServerApprovalService(RecordingService(), handoff=handoff)
+        request = RouteRequest(
+            surface="mcp", route_id="command.prepared-replacement-handoff.approve",
+            service_role=ControlPlaneServiceRole.APPROVAL,
+            path_parameters={"workspace_id": "workspace-a"},
+            payload={"run_id": "run-a", "activity_id": "activity-a", "attempt": 1,
+                     "dispatch_id": "dispatch-a", "proposal_fingerprint": "a" * 64,
+                     "idempotency_key": "approval-a",
+                     "next_worker_identity": worker_principal().identity.descriptor()},
+        )
+        for fault in (psycopg.OperationalError, OSError, RuntimeError):
+            handoff.approve.side_effect = fault("private connection diagnostics")
+            with self.subTest(fault=fault), self.assertRaises(CpkServerApplicationError) as raised:
+                service.handle(request)
+            self.assertEqual(raised.exception.status, 503)
+            self.assertIn("same approval key", raised.exception.message)
+            self.assertNotIn("private", raised.exception.message)
+            self.assertIsNone(raised.exception.__context__)
+        handoff.approve.reset_mock()
+        invalid = replace(request, payload={**request.payload, "attempt": "invalid"})
+        with self.assertRaises(CpkServerApplicationError) as raised:
+            service.handle(invalid)
+        self.assertEqual(raised.exception.status, 400)
+        handoff.approve.assert_not_called()
+
     def test_http_sample_intent_maps_both_operations_routes_and_rejects_malformed_presence(self):
         from control_plane_kit_operations import planning
         intent = getattr(planning, "HttpVerificationPlanningIntent", None)

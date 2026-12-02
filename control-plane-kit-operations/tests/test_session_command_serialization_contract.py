@@ -35,6 +35,7 @@ EXPECTED_COMMANDS = {
     "claim-run",
     "transition-run",
     "record-recovery-decision",
+    "approve-prepared-replacement-handoff",
     "retry-failed-activity-run",
     "begin-compensation",
     "advance-current-graph",
@@ -107,6 +108,11 @@ class SessionCommandSerializationContractTests(unittest.TestCase):
                     self.assertLess(session, observation)
                     self.assertLess(observation, event_ordinal)
                 ordinal = calls.index("next_action_ordinal")
+                if item["command"] == "approve-prepared-replacement-handoff":
+                    self.assertLess(session, calls.index("observe_request_lease_for_update"))
+                    self.assertLess(calls.index("observe_request_lease_for_update"),
+                                    calls.index("_rotate_request_claim"))
+                    self.assertLess(calls.index("_rotate_request_claim"), ordinal)
                 self.assertLess(identity, session)
                 self.assertLess(session, ordinal)
                 if item["command"] in {
