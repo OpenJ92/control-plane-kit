@@ -408,6 +408,53 @@ class ManagedSelectedUpdateExecutionTests(chain.ManagedApplicationFixture):
         self.assertEqual({binding.source.identity.activity_id for binding in configuration.bindings},
             {update.activity_id.value})
 
+    async def test_interrupted_retained_replacement_keeps_its_original_planned_dispatch(self):
+        from control_plane_kit_core.operations import EffectAttemptIdentity
+        from control_plane_kit_core.runtime_effect_observation import (
+            runtime_effect_intent_for_request, runtime_effect_intent_fingerprint,
+        )
+        from control_plane_kit_operations.execution_invocations import ExecutionInvocationConflict, ExecutionInvocationKind
+
+        self.configure_retained_access(qualified_original=True)
+        await self.prepare_content()
+        incarnation = self.runtime.containers["api"]
+        interrupted = []
+
+        def interrupt_before_permit(request):
+            self.assertIs(type(request.operation), ReconcileNode)
+            predecessor = request.retained_image_predecessor
+            self.assertEqual(predecessor.current_realization_fingerprint, incarnation)
+            identity = EffectAttemptIdentity(request.source.run_id, request.activity_id.value, 1)
+            with self.unit_of_work() as uow:
+                marker = uow.stores.execution.original_final_invocation(
+                    identity, original_event_id=request.effect_id,
+                    request_fingerprint=runtime_effect_intent_fingerprint(runtime_effect_intent_for_request(request)),
+                    kind=ExecutionInvocationKind.PREPARED_RUNTIME_DISPATCH)
+                invocations = uow.stores.execution.command_invocations(marker.command).items
+            self.assertEqual(marker.disposition.value, "planned")
+            self.assertIsNone(marker.outcome)
+            returned = [entry for entry in invocations if entry.kind is ExecutionInvocationKind.SECRET_RESOLUTION]
+            self.assertTrue(returned)
+            self.assertTrue(all(entry.outcome.value == "returned" for entry in returned))
+            interrupted.append(marker)
+            raise ExecutionInvocationConflict()
+
+        self.runtime.before_dispatch = interrupt_before_permit
+        with self.assertRaises(ExecutionInvocationConflict):
+            await self.execute_content()
+        marker, = interrupted
+        with self.unit_of_work() as uow:
+            self.assertEqual(uow.stores.execution.command_invocation(marker.command, marker.invocation_id), marker)
+            self.assertEqual(uow.stores.workspaces.get("workspace-a").current_graph_id,
+                             self.before_update.current_graph_id)
+        claims = self.connection.execute(
+            "SELECT artifact_id FROM cpk_configuration_claims WHERE run_id=%s AND activity_id=%s "
+            "AND attempt=%s AND protective ORDER BY artifact_id",
+            (marker.command.run_id, marker.activity_id, marker.attempt)).fetchall()
+        self.assertTrue(claims)
+        self.assertEqual(tuple(self.runtime.calls), self.origin_calls)
+        self.assertEqual(self.runtime.containers["api"], incarnation)
+
     async def test_retained_access_replacement_requires_original_runtime_registration_proof(self):
         from control_plane_kit_operations.coordinator import ExecutionCommandPreparationFailure
         self.configure_retained_access(qualified_original=False)

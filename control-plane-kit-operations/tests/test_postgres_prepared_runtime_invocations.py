@@ -26,6 +26,8 @@ from tests.postgres_effect_attempt_reconciliation_fixture import UnitOfWorkLedge
 
 
 class _PreparedRuntimeInvocationFixture(CurrentEffectPermissionFixture):
+    runtime_lease_seconds = 600
+
     def reset_start_truth(self, *, compensation=False, plan=None, desired=None, base=None, product_document=None,
             runtime_authority=None):
         self.assertFalse(compensation)
@@ -53,7 +55,8 @@ class _PreparedRuntimeInvocationFixture(CurrentEffectPermissionFixture):
             uow.commit()
         authority = self.authority()
         opened = engine.lifecycle_with_ids("run-a", "prepared-open", "prepared-claim").execute(
-            ClaimAndOpenActivityRun("request-a", authority, ExecutionLeaseDuration(600), IdempotencyKey("prepared-claim")))
+            ClaimAndOpenActivityRun("request-a", authority, ExecutionLeaseDuration(self.runtime_lease_seconds),
+                                    IdempotencyKey("prepared-claim")))
         self.runtime_fence = ExecutionLeaseFence(opened.request.claim.worker_id, opened.request.claim.generation)
         engine.lifecycle_with_ids("prepared-run-start", "prepared-run-action").execute(
             StartActivityRun("run-a", authority, self.runtime_fence, IdempotencyKey("prepared-run-start")))
@@ -473,6 +476,73 @@ class PostgresPreparedRuntimeAdmissionTests(_PreparedRuntimeInvocationFixture, u
         port.record_outcome(permit, "returned")
         return service.inspect_runtime_dispatch(port)
 
+    def _race_original_dispatch_and_ordinary_takeover(self, *, takeover_first):
+        """#2139 negative control before introducing a linked handoff."""
+        from uuid import uuid4
+        from control_plane_kit_core.operations.lifecycle import RecoveryScope
+        from control_plane_kit_operations.execution_lease_recovery import (
+            RecoveryAuthority, TakeOverExpiredExecutionClaim,
+        )
+        from control_plane_kit_operations.execution_lease_recovery_interpreter import ExecutionLeaseRecoveryCommandService
+        from control_plane_kit_operations.lifecycle import RunLifecycleConflict
+
+        attempt = self.started.attempt.state.identity
+        marker = self.service.inspect_runtime_dispatch(self.port)
+        self.assertEqual(marker.disposition.value, "planned")
+        command = TakeOverExpiredExecutionClaim(
+            self.start.request_id, attempt.run_id, self.start.fence,
+            RecoveryAuthority("operator-a", "operator-recovery", (RecoveryScope.TAKE_OVER_CLAIM,)),
+            "worker-b", ExecutionLeaseDuration(600), IdempotencyKey("takeover-by-b"),
+        )
+
+        def takeover(factory):
+            return ExecutionLeaseRecoveryCommandService(factory, id_factory=lambda: uuid4().hex).execute(command)
+
+        def lifecycle_lock(query, parameters):
+            return "pg_advisory_xact_lock" in query and parameters == ("receiver-lifecycle:workspace-a",)
+
+        contenders = (takeover, self.admit_final_with_factory) if takeover_first else (
+            self.admit_final_with_factory, takeover)
+        first, second = self.opposing_commands(*contenders, lifecycle_lock, connection_query=lifecycle_lock)
+        takeover_result, dispatch_result = (first, second) if takeover_first else (second, first)
+        with self.assertRaisesRegex(RunLifecycleConflict, "retained run status rejects recovery"):
+            takeover_result.result()
+        self.assertEqual(dispatch_result.result().invocation_id, marker.invocation_id)
+        self.assertEqual(self.calls, [("prepared-runtime-dispatch", None)])
+        self.assertEqual(self.service.inspect_runtime_dispatch(self.port).outcome.value, "returned")
+        with self.unit_of_work() as uow:
+            self.assertEqual(uow.stores.execution.get_request(self.start.request_id).claim.fence, self.start.fence)
+            self.assertEqual(uow.stores.effect_attempts.get(attempt), self.started.attempt)
+
+    def test_ordinary_takeover_first_cannot_displace_pending_dispatch(self):
+        self._race_original_dispatch_and_ordinary_takeover(takeover_first=True)
+
+    def test_original_dispatch_first_cannot_be_repeated_by_ordinary_takeover(self):
+        self._race_original_dispatch_and_ordinary_takeover(takeover_first=False)
+
+    def test_second_authorized_worker_cannot_reuse_the_original_dispatch_receipt(self):
+        from control_plane_kit_core.identity import AuthenticatedPrincipal
+        from control_plane_kit_operations.execution_invocations import ExecutionInvocationConflict
+
+        successor = replace(self.worker, subject_id="worker-b")
+        self.admin_policy = replace(self.admin_policy,
+            known_identities=(*self.admin_policy.known_identities, successor))
+        self.permissions().grant(operations.GrantWorkspacePermissions(
+            self.admin_context, "workspace-a", successor, self.original.granted_scopes, 0,
+            IdempotencyKey("grant-successor")))
+        context = operations.WorkspaceContextResolver(self.unit_of_work, installation_id="installation-a").resolve(
+            AuthenticatedPrincipal(successor), "workspace-a")
+        self.assertEqual(context.granted_scopes, self.original.granted_scopes)
+        marker = self.service.inspect_runtime_dispatch(self.port)
+        self.assertEqual(marker.disposition.value, "planned")
+        with self.assertRaises(ExecutionInvocationConflict):
+            self.service.bind_runtime(command_context=replace(self.bound, original=context),
+                start=replace(self.start, authority=replace(self.start.authority, worker_id=successor.subject_id),
+                    fence=ExecutionLeaseFence(successor.subject_id, self.start.fence.generation + 1)),
+                started=self.started)
+        self.assertEqual(self.service.inspect_runtime_dispatch(self.port), marker)
+        self.assertEqual(self.calls, [])
+
     def test_revoke_wins_the_real_final_admission_lock(self):
         first, second = self.opposing_commands(lambda factory: self.revoke(factory),
             self.admit_final_with_factory, self.permission_lock, connection_query=self.permission_lock)
@@ -489,3 +559,43 @@ class PostgresPreparedRuntimeAdmissionTests(_PreparedRuntimeInvocationFixture, u
         self.assertEqual(second.result().receipt.revision, 3)
         self.assertEqual(len(self.calls), 1)
         self.assertEqual(self.service.inspect_runtime_dispatch(self.port).outcome.value, "returned")
+
+
+class PostgresPendingHandoffBoundaryTests(_PreparedRuntimeInvocationFixture, unittest.TestCase):
+    runtime_lease_seconds = 30
+
+    def test_expired_original_and_authorized_takeover_leave_the_planned_attempt_pending(self):
+        from time import monotonic, sleep
+        from uuid import uuid4
+        from control_plane_kit_core.operations.lifecycle import RecoveryScope
+        from control_plane_kit_operations.execution_lease_recovery import RecoveryAuthority, TakeOverExpiredExecutionClaim
+        from control_plane_kit_operations.execution_lease_recovery_interpreter import ExecutionLeaseRecoveryCommandService
+        from control_plane_kit_operations.lifecycle import RunLifecycleConflict
+
+        context, start, started = self.admitted()
+        service = operations.ExecutionInvocationService(self.unit_of_work, permission_policy=self.policy(), clock=self.clock)
+        port = service.bind_runtime(command_context=context, start=start, started=started)
+        marker = service.inspect_runtime_dispatch(port)
+        self.assertEqual(marker.disposition.value, "planned")
+        deadline = monotonic() + self.runtime_lease_seconds + 5
+        while True:
+            with self.unit_of_work() as uow:
+                observation = uow.stores.execution.observe_request_lease_for_update(start.request_id)
+            if observation.expired:
+                break
+            self.assertLess(monotonic(), deadline, "the PostgreSQL clock never observed lease expiry")
+            sleep(0.25)
+        self.assertEqual(observation.request.claim.fence, start.fence)
+        handoff = TakeOverExpiredExecutionClaim(
+            start.request_id, started.attempt.state.identity.run_id, start.fence,
+            RecoveryAuthority("operator-a", "operator-recovery", (RecoveryScope.TAKE_OVER_CLAIM,)),
+            "worker-b", ExecutionLeaseDuration(600), IdempotencyKey("expired-handoff-b"))
+        recovery = ExecutionLeaseRecoveryCommandService(self.unit_of_work, id_factory=lambda: uuid4().hex)
+        with self.assertRaisesRegex(RunLifecycleConflict, "retained run status rejects recovery"):
+            recovery.execute(handoff)
+        with self.assertRaises(operations.ExecutionInvocationConflict):
+            port.admit("prepared-runtime-dispatch")
+        self.assertEqual(service.inspect_runtime_dispatch(port), marker)
+        with self.unit_of_work() as uow:
+            self.assertEqual(uow.stores.execution.get_request(start.request_id).claim.fence, start.fence)
+            self.assertEqual(uow.stores.effect_attempts.get(started.attempt.state.identity), started.attempt)
