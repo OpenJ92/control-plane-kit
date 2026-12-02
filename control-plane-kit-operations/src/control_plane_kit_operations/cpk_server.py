@@ -304,6 +304,19 @@ class CpkServerApplicationError(RuntimeError):
         }
 
 
+class CpkServerHandoffConflict(CpkServerApplicationError):
+    def __init__(self, refusal):
+        super().__init__(409, str(refusal))
+        self._competitor = refusal.competing_kind, refusal.competing_id
+
+    def descriptor(self):
+        result = super().descriptor()
+        kind, identity = self._competitor
+        if kind is not None:
+            result["error"]["competing_record"] = {"kind": kind, "id": identity}
+        return result
+
+
 class CpkServerAdvancementFailure(CpkServerApplicationError):
     """A closed owner diagnostic within the existing authenticated error boundary."""
 
@@ -438,6 +451,7 @@ _ROUTE_AUTHORIZATION_POLICIES: dict[str, RouteAuthorizationPolicy] = {
     "read.ingress-authority-detail": RouteAuthorizationPolicy(
         required_scopes=(PolicyScope.INGRESS_AUTHORITY_READ,)
     ),
+    "read.prepared-replacement-handoff": _WORKSPACE_READ,
     "read.products": _WORKSPACE_READ,
     "read.product-detail": _WORKSPACE_READ,
     "read.product-topology-preview": _WORKSPACE_READ,
@@ -535,6 +549,10 @@ _ROUTE_AUTHORIZATION_POLICIES: dict[str, RouteAuthorizationPolicy] = {
     "command.approval.request": RouteAuthorizationPolicy(
         required_scopes=(PolicyScope.PLAN_REQUEST,)
     ),
+    "command.prepared-replacement-handoff.approve": RouteAuthorizationPolicy(
+        any_scopes=(PolicyScope.PLAN_APPROVE, PolicyScope.PLAN_APPROVE_DESTRUCTIVE),
+        principal_kinds=(PrincipalKind.OPERATOR,),
+    ),
     "command.approval.decide": RouteAuthorizationPolicy(
         any_scopes=(
             PolicyScope.PLAN_APPROVE,
@@ -546,6 +564,7 @@ _ROUTE_AUTHORIZATION_POLICIES: dict[str, RouteAuthorizationPolicy] = {
     ),
     "command.run.claim": _WORKER_OPERATION,
     "command.run.start": _WORKER_OPERATION,
+    "command.prepared-replacement-handoff.execute": _WORKER_OPERATION,
     "command.deployment.execute": _WORKER_OPERATION,
     "command.deployment.reobserve-connector": _WORKER_OPERATION,
     "command.graph.advance-current": _WORKER_OPERATION,
@@ -708,6 +727,34 @@ class CpkServerReadService:
         self._clock = clock
 
     def handle(self, request: CpkServerRouteRequest) -> Mapping[str, object]:
+        if request.route_id == "read.prepared-replacement-handoff":
+            from control_plane_kit_operations.prepared_replacement_handoff import HandoffIneligible, inspect_handoff
+            from control_plane_kit_operations.execution_invocations import ExecutionInvocationControlError
+            from control_plane_kit_operations.lifecycle import RunLifecycleError
+
+            context = _trusted_context(request)
+            values = _arguments(request)
+            fields = {"run_id", "activity_id", "attempt", "dispatch_id", "next_worker_id"}
+            http_frame = request.surface == "http" and set(request.path_parameters) == {"workspace_id"}
+            mcp_frame = request.surface == "mcp" and not request.path_parameters
+            if (not (http_frame or mcp_frame) or set(values) != fields | {"workspace_id"}
+                    or context.workspace_id != values["workspace_id"]
+                    or type(values["attempt"]) is not int or not 1 <= values["attempt"] <= 2147483647
+                    or any(type(values[key]) is not str or not 1 <= len(values[key]) <= 200
+                           for key in fields - {"attempt"})
+                    or set(request.path_parameters) & set(request.payload)):
+                raise CpkServerApplicationError(400, "invalid handoff query")
+            try:
+                with self._unit_of_work_factory() as uow:
+                    uow.stores.connection.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
+                    result = inspect_handoff(uow.stores, **values)
+                return {key: value for key, value in result.items() if key != "original_command_key"}
+            except HandoffIneligible as error:
+                raise CpkServerHandoffConflict(error) from None
+            except KeyError:
+                raise CpkServerApplicationError(404, "replacement not found") from None
+            except (ValueError, RunLifecycleError, ExecutionInvocationControlError):
+                raise CpkServerApplicationError(409, "replacement handoff unavailable") from None
         if request.route_id == "read.workspaces":
             _inventory_operator(request.principal)
             if (type(request) is not _AdmittedRouteRequest or not request.dynamic_admission
@@ -1548,11 +1595,42 @@ def _handle_delegation_signing_key_command(
 
 
 class CpkServerApprovalService:
-    def __init__(self, service: ApprovalCommandService) -> None:
+    def __init__(self, service: ApprovalCommandService, *, handoff=None) -> None:
         self._service = service
+        self._handoff = handoff
 
     def handle(self, request: CpkServerRouteRequest) -> Mapping[str, object]:
         context = _trusted_context(request)
+        if request.route_id == "command.prepared-replacement-handoff.approve":
+            from psycopg import Error as DatabaseError
+            from control_plane_kit_operations.workspace_permissions import WorkspacePermissionDenied
+            from control_plane_kit_operations.execution_invocations import ExecutionInvocationControlError
+            from control_plane_kit_operations.lifecycle import RunLifecycleError
+
+            if self._handoff is None:
+                raise _service_not_configured(request)
+            payload = _arguments(request)
+            required = {"workspace_id", "run_id", "activity_id", "attempt", "dispatch_id",
+                        "proposal_fingerprint", "idempotency_key", "next_worker_identity"}
+            if set(payload) != required or set(request.path_parameters) & set(request.payload):
+                raise CpkServerApplicationError(400, "invalid replacement handoff approval")
+            try:
+                successor = _administration_identity(payload["next_worker_identity"])
+                result = self._handoff.approve(context, run_id=_text(payload, "run_id"),
+                    activity_id=_text(payload, "activity_id"), attempt=_positive_int(payload, "attempt", default=0),
+                    dispatch_id=_text(payload, "dispatch_id"), next_worker=successor,
+                    proposal_fingerprint=_text(payload, "proposal_fingerprint"),
+                    idempotency_key=_text(payload, "idempotency_key"))
+                return {key: value for key, value in result.items()
+                        if key not in ("original_command_key", "idempotency_key")}
+            except WorkspacePermissionDenied:
+                raise CpkServerApplicationError(403, "workspace approval permission required") from None
+            except KeyError:
+                raise CpkServerApplicationError(404, "replacement not found") from None
+            except (ValueError, RunLifecycleError, ExecutionInvocationControlError):
+                raise CpkServerApplicationError(409, "replacement handoff approval refused") from None
+            except (DatabaseError, OSError):
+                raise CpkServerApplicationError(503, "handoff approval outcome unavailable; check with the same approval key") from None
         if request.route_id == "command.approval.request":
             payload = _arguments(request)
             result = self._service.execute(
@@ -1747,6 +1825,32 @@ class CpkServerExecutionService:
         self._secret_material_provision = secret_material_provision
 
     async def handle_async(self, request: CpkServerRouteRequest) -> Mapping[str, object]:
+        if request.route_id == "command.prepared-replacement-handoff.execute":
+            from control_plane_kit_operations.prepared_runtime_invocations import handoff_dispatch_command_key
+
+            context = _trusted_context(request)
+            payload = _arguments(request)
+            if (set(payload) != {"workspace_id", "run_id", "claim_generation", "dispatch_id", "handoff_id"}
+                    or set(request.path_parameters) & set(request.payload)):
+                raise CpkServerApplicationError(400, "invalid replacement handoff command")
+            handoff_id = _text(payload, "handoff_id")
+            dispatch_id = _text(payload, "dispatch_id")
+            if (len(dispatch_id) != 64 or any(ch not in "0123456789abcdef" for ch in dispatch_id)
+                    or handoff_id != "prepared-handoff:" + dispatch_id):
+                raise CpkServerApplicationError(400, "invalid handoff identity")
+            command = ExecuteActivityRun(run_id=_text(payload, "run_id"), authority=_worker_authority(context),
+                fence=ExecutionLeaseFence(context.actor_id, _claim_generation(payload)),
+                idempotency_key=IdempotencyKey(handoff_dispatch_command_key(handoff_id)), max_effects=1)
+            from control_plane_kit_operations.coordinator import ExecutionCoordinatorConflict, ExecutionCoordinatorDenied
+            from control_plane_kit_operations.execution_invocations import ExecutionInvocationControlError
+            try:
+                result = await self._service.execute_handoff(ExecuteManagedActivityRun(command, context),
+                    original_dispatch_id=dispatch_id, handoff_id=handoff_id)
+            except ExecutionCoordinatorDenied:
+                raise CpkServerApplicationError(403, "worker permission denied for linked replacement") from None
+            except (ExecutionCoordinatorConflict, ExecutionInvocationControlError, ValueError):
+                raise CpkServerApplicationError(409, "linked replacement could not proceed") from None
+            return result.descriptor()
         if request.route_id not in ("command.deployment.execute", "command.deployment.reobserve-connector"):
             return self.handle(request)
         context = _trusted_context(request)
@@ -2520,6 +2624,7 @@ def cpk_server_services(
     clock: Callable[[], object] | None = None,
 ) -> Mapping[ControlPlaneServiceRole, CpkServerApplicationService]:
     """Return the complete service map required by cpk-server composition."""
+    from control_plane_kit_operations.prepared_replacement_handoff_approval import PreparedReplacementHandoffApprovalService
 
     unsupported = {
         role: CpkServerUnsupportedService(role)
@@ -2554,7 +2659,8 @@ def cpk_server_services(
             desired_graphs=desired_graphs,
             deployment_program=deployment_program,
         ),
-        ControlPlaneServiceRole.APPROVAL: CpkServerApprovalService(approval),
+        ControlPlaneServiceRole.APPROVAL: CpkServerApprovalService(approval,
+            handoff=PreparedReplacementHandoffApprovalService(unit_of_work_factory, installation_id=None)),
         ControlPlaneServiceRole.ADMISSION: CpkServerAdmissionService(admission),
         ControlPlaneServiceRole.LIFECYCLE: CpkServerLifecycleService(
             lifecycle,

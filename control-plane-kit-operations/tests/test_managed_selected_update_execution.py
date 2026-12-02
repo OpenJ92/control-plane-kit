@@ -15,13 +15,14 @@ from control_plane_kit_operations.cpk_server import CpkServerApplicationError
 from control_plane_kit_operations.graph_authoring import SecretVersionMetadata
 from control_plane_kit_operations.plan_derivation import PlanDerivationProfile
 from tests import test_managed_application_chain as chain
+from tests.lifecycle_lock_fixture import LifecycleLockFixture
 from tests.secret_selection_authoring_fixture import admit_selection_reference
 from tests.test_managed_configuration_update_admission import APPLICATION
 from tests.test_managed_configuration_update_execution import ManagedConfigurationUpdateExecutionTests
 from tests.test_managed_selected_update_admission import DELIVERY
 
 
-class ManagedSelectedUpdateExecutionTests(chain.ManagedApplicationFixture):
+class ManagedSelectedUpdateExecutionTests(LifecycleLockFixture, chain.ManagedApplicationFixture):
     application_artifacts = (APPLICATION,)
     application_deliveries = (DELIVERY,)
     complete_initial = chain.ManagedUpdateExecutionTests.complete_initial
@@ -408,7 +409,7 @@ class ManagedSelectedUpdateExecutionTests(chain.ManagedApplicationFixture):
         self.assertEqual({binding.source.identity.activity_id for binding in configuration.bindings},
             {update.activity_id.value})
 
-    async def interrupt_retained_replacement(self, *, lease_seconds=1800):
+    async def interrupt_retained_replacement(self, *, lease_seconds=1800, after_admission=False, capture_port=None):
         from control_plane_kit_core.operations import EffectAttemptIdentity
         from control_plane_kit_core.runtime_effect_observation import (
             runtime_effect_intent_for_request, runtime_effect_intent_fingerprint,
@@ -420,7 +421,7 @@ class ManagedSelectedUpdateExecutionTests(chain.ManagedApplicationFixture):
         incarnation = self.runtime.containers["api"]
         interrupted = []
 
-        def interrupt_before_permit(request):
+        def interrupt_at_permit(request):
             self.assertIs(type(request.operation), ReconcileNode)
             predecessor = request.retained_image_predecessor
             self.assertEqual(predecessor.current_realization_fingerprint, incarnation)
@@ -431,15 +432,22 @@ class ManagedSelectedUpdateExecutionTests(chain.ManagedApplicationFixture):
                     request_fingerprint=runtime_effect_intent_fingerprint(runtime_effect_intent_for_request(request)),
                     kind=ExecutionInvocationKind.PREPARED_RUNTIME_DISPATCH)
                 invocations = uow.stores.execution.command_invocations(marker.command).items
-            self.assertEqual(marker.disposition.value, "planned")
-            self.assertIsNone(marker.outcome)
+            if after_admission:
+                self.assertEqual((marker.disposition.value, marker.outcome.value), ("admitted", "pending"))
+            else:
+                self.assertEqual(marker.disposition.value, "planned")
+                self.assertIsNone(marker.outcome)
             returned = [entry for entry in invocations if entry.kind is ExecutionInvocationKind.SECRET_RESOLUTION]
             self.assertTrue(returned)
             self.assertTrue(all(entry.outcome.value == "returned" for entry in returned))
             interrupted.append(marker)
             raise ExecutionInvocationConflict()
 
-        self.runtime.before_dispatch = interrupt_before_permit
+        self.runtime.capture_original_port = capture_port
+        if after_admission:
+            self.runtime.after_dispatch_admission = interrupt_at_permit
+        else:
+            self.runtime.before_dispatch = interrupt_at_permit
         with self.assertRaises(ExecutionInvocationConflict):
             await self.execute_content()
         marker, = interrupted
@@ -459,6 +467,80 @@ class ManagedSelectedUpdateExecutionTests(chain.ManagedApplicationFixture):
 
     async def test_interrupted_retained_replacement_keeps_its_original_planned_dispatch(self):
         await self.interrupt_retained_replacement()
+
+    async def assert_handoff_refusal(self, marker, reason, *, competing_record=None):
+        from control_plane_kit_core.policies import PolicyScope
+        from tests.test_cpk_server_adapters import operator_principal
+
+        before = self.durable_snapshot(), self.effects(), self.rows("cpk_operation_actions")
+        with self.assertRaises(CpkServerApplicationError) as refused:
+            await self.invoke("read.prepared-replacement-handoff", ControlPlaneServiceRole.READS,
+                path={"workspace_id": marker.workspace_id}, payload={"run_id": marker.command.run_id,
+                    "activity_id": marker.activity_id, "attempt": marker.attempt,
+                    "dispatch_id": marker.invocation_id, "next_worker_id": "worker-b"},
+                principal=operator_principal(scopes=(PolicyScope.INSTANCE_WORKSPACE_READ,)))
+        self.assertEqual(refused.exception.status, 409)
+        self.assertIn(reason, refused.exception.message)
+        self.assertEqual(refused.exception.descriptor()["error"].get("competing_record"), competing_record)
+        self.assertEqual((self.durable_snapshot(), self.effects(), self.rows("cpk_operation_actions")), before)
+        with self.unit_of_work() as uow:
+            self.assertEqual(uow.stores.execution.command_invocation(marker.command, marker.invocation_id), marker)
+
+    async def test_linked_handoff_refuses_a_separately_approved_plan_on_identical_pins(self):
+        from control_plane_kit_core.policies import PolicyScope
+        from tests.test_cpk_server_adapters import operator_principal
+
+        marker = await self.interrupt_retained_replacement()
+        workspace = {"workspace_id": marker.workspace_id}
+        session = await self.invoke("command.operation-session.start", ControlPlaneServiceRole.LIFECYCLE,
+            path=workspace, payload={"title": "Second approval on the same target", "idempotency_key": "second-session"})
+        plan = await self.invoke("command.deployment.plan", ControlPlaneServiceRole.PLANNING,
+            path=workspace, payload={"session_id": session["session_id"], "idempotency_key": "second-plan",
+                "expected_current_graph_id": self.record.base_graph_id,
+                "expected_desired_graph_id": self.record.desired_graph_id,
+                "expected_current_realized_projection_id": self.record.base_realized_projection_id,
+                "expected_desired_realized_projection_id": self.record.desired_realized_projection_id,
+                "expected_desired_graph_revision": self.record.desired_graph_revision})
+        self.assertNotEqual(plan["plan_id"], self.record.plan_id)
+        self.assertNotEqual(session["session_id"], self.record.session_id)
+        with self.unit_of_work() as uow:
+            second = uow.stores.activity_history.get_plan(plan["plan_id"])
+            for field in ("base_graph_id", "desired_graph_id", "base_realized_projection_id",
+                          "desired_realized_projection_id", "desired_graph_revision"):
+                self.assertEqual(getattr(second, field), getattr(self.record, field))
+        path = {**workspace, "plan_id": plan["plan_id"]}
+        approval = await self.invoke("command.approval.request", ControlPlaneServiceRole.APPROVAL,
+            path=path, payload={"session_id": session["session_id"], "idempotency_key": "second-request"})
+        requests = self.rows("cpk_execution_requests")
+        await self.invoke("command.approval.decide", ControlPlaneServiceRole.APPROVAL,
+            path={**workspace, "approval_id": approval["request_id"]}, payload={"session_id": session["session_id"],
+                "decision": "approved", "idempotency_key": "second-approval"},
+            principal=operator_principal(subject_id="manager-a", scopes=(PolicyScope.PLAN_APPROVE,)))
+        self.assertEqual(self.rows("cpk_execution_requests"), requests)
+        await self.assert_handoff_refusal(marker, "competing",
+            competing_record={"kind": "approval", "id": approval["request_id"]})
+        admission = await self.invoke("command.deployment.admit", ControlPlaneServiceRole.ADMISSION,
+            path=path, payload={"session_id": session["session_id"], "approval_request_id": approval["request_id"],
+                                "readiness": [], "idempotency_key": "second-admit"})
+        await self.assert_handoff_refusal(marker, "competing",
+            competing_record={"kind": "request", "id": admission["execution_request_id"]})
+
+    async def test_linked_handoff_requires_observation_after_admission_without_provider_call(self):
+        import asyncio
+        from time import monotonic
+
+        marker = await self.interrupt_retained_replacement(lease_seconds=180, after_admission=True)
+        with self.unit_of_work() as uow:
+            run = uow.stores.execution.get_run(marker.command.run_id)
+        deadline = monotonic() + 185
+        while True:
+            with self.unit_of_work() as uow:
+                observed = uow.stores.execution.observe_request_lease_for_update(run.admission.request_id)
+            if observed.expired:
+                break
+            self.assertLess(monotonic(), deadline)
+            await asyncio.sleep(0.5)
+        await self.assert_handoff_refusal(marker, "observation required")
 
     async def test_expired_pending_replacement_offers_an_inspectable_handoff_for_worker_b(self):
         import asyncio
@@ -626,3 +708,238 @@ class ManagedSelectedUpdateExecutionTests(chain.ManagedApplicationFixture):
         with self.unit_of_work() as uow:
             self.assertEqual(uow.stores.workspaces.get("workspace-a").current_graph_id,
                 self.before_update.current_graph_id)
+
+    async def test_linked_handoff_approval_rotates_once_and_preserves_dispatch(self):
+        await self.approve_interrupted_handoff()
+
+    async def test_linked_successor_dispatches_one_replacement_and_records_its_own_reads(self):
+        from control_plane_kit_core.identity import AuthenticatedPrincipal, WorkspaceGrant
+        from control_plane_kit_core.policies import PolicyScope
+        from control_plane_kit_operations import GrantWorkspacePermissions, IdempotencyKey
+        from control_plane_kit_operations.execution_invocations import ExecutionInvocationKind
+        from control_plane_kit_operations.prepared_runtime_invocations import handoff_dispatch_command_key
+
+        marker, receipt, permissions, successor = await self.approve_interrupted_handoff()
+        self.runtime.before_dispatch = None
+        with self.unit_of_work() as uow:
+            prefix = uow.stores.execution.events_for_run(marker.command.run_id)
+        scopes = (PolicyScope.EXECUTION_OPERATE, PolicyScope.SECRET_PROVIDER_USE)
+        def principal(scopes):
+            return AuthenticatedPrincipal(successor, (WorkspaceGrant(marker.workspace_id, scopes),))
+        async def execute(scopes):
+            from control_plane_kit_operations.workspace_permissions import WorkspaceContextResolver
+            app = self.application(permission_policy=self.policy, runtime_registration=chain.RuntimeAdapterRegistration(
+                self.runtime, exact_version_execute_with_authority=True, invocation_profile="cpk.semantic-invocations.v1"))
+            app = replace(app, authority_mode="dynamic", workspace_context_resolver=
+                WorkspaceContextResolver(self.unit_of_work, installation_id=self.installation))
+            return await self.invoke("command.prepared-replacement-handoff.execute", ControlPlaneServiceRole.EXECUTION,
+                path={"workspace_id": marker.workspace_id, "run_id": marker.command.run_id},
+                payload={"claim_generation": receipt["next_generation"], "dispatch_id": marker.invocation_id,
+                    "handoff_id": receipt["handoff_id"]}, principal=principal(scopes), app=app)
+        with self.assertRaises(CpkServerApplicationError) as denied:
+            await execute((PolicyScope.EXECUTION_OPERATE,))
+        self.assertEqual(denied.exception.status, 403)
+        self.assertEqual(tuple(self.runtime.calls), self.origin_calls)
+        permissions.grant(GrantWorkspacePermissions(self.admin_context, marker.workspace_id, successor,
+            scopes, 1, IdempotencyKey("grant-worker-b-resolve")))
+        result = await execute(scopes)
+        self.assertEqual(len(self.runtime.calls), len(self.origin_calls) + 1)
+        self.assertEqual(self.runtime.calls[-1].effect_id, marker.original_event_id)
+        self.assertEqual(await execute(scopes), result)
+        with self.unit_of_work() as uow:
+            from control_plane_kit_core.operations import EffectAttemptIdentity, EffectAttemptStatus, RunId
+            from control_plane_kit_operations.effect_permissions import ExecutionCommandReference
+            history = uow.stores.execution.events_for_run(marker.command.run_id)
+            self.assertEqual(tuple(history[:len(prefix)]), tuple(prefix))
+            identity = EffectAttemptIdentity(RunId(marker.command.run_id), marker.activity_id, marker.attempt)
+            completed = uow.stores.effect_attempts.get(identity)
+            self.assertIs(completed.state.status, EffectAttemptStatus.SUCCEEDED)
+            self.assertEqual(completed.original_start_event.event_id, marker.original_event_id)
+            self.assertEqual(tuple(event for event in history[len(prefix):] if event.activity_id == marker.activity_id),
+                (completed.latest_transition_event,))
+            successor_command = uow.stores.execution.command_receipt_for_idempotency(marker.command.run_id,
+                handoff_dispatch_command_key(receipt["handoff_id"]))
+            ref = ExecutionCommandReference(marker.command.run_id, successor_command.idempotency_key,
+                successor_command.intent_fingerprint)
+            later = uow.stores.execution.command_invocations(ref).items
+            original = uow.stores.execution.command_invocations(marker.command).items
+            self.assertTrue(later)
+            self.assertTrue(all(record.kind is ExecutionInvocationKind.SECRET_RESOLUTION
+                and record.outcome.value == "returned" for record in later))
+            self.assertTrue(all(uow.stores.secret_use_authorizations.get(marker.workspace_id, record.authorization_id)
+                .actor_subject == successor.subject_id for record in later))
+            self.assertTrue(set(record.authorization_id for record in later).isdisjoint(
+                record.authorization_id for record in original))
+            dispatch, = (record for record in original if record.kind is ExecutionInvocationKind.PREPARED_RUNTIME_DISPATCH)
+            self.assertEqual((dispatch.invocation_id, dispatch.outcome.value), (marker.invocation_id, "returned"))
+            self.assertEqual(uow.stores.workspaces.get(marker.workspace_id).current_graph_id, self.before_update.current_graph_id)
+        self.assertEqual(len(self.runtime.calls), len(self.origin_calls) + 1)
+
+    async def approve_interrupted_handoff(self):
+        import asyncio
+        from time import monotonic
+        from uuid import uuid4
+        import control_plane_kit_operations as operations
+        from control_plane_kit_core.identity import AuthenticatedPrincipal, PrincipalKind
+        from control_plane_kit_core.policies import PolicyScope
+        from control_plane_kit_operations import prepared_runtime_invocations
+        from importlib.util import find_spec
+
+        self.assertIsNotNone(find_spec(prepared_runtime_invocations.__package__
+            + ".prepared_replacement_handoff_approval"), "missing approval for the linked handoff")
+        from control_plane_kit_operations.prepared_replacement_handoff import inspect_handoff
+        from control_plane_kit_operations.prepared_replacement_handoff_approval import (
+            PreparedReplacementHandoffApprovalService, load_handoff,
+        )
+        old_ports = []
+        marker = await self.interrupt_retained_replacement(lease_seconds=180, capture_port=old_ports.append)
+        original_port, = old_ports
+        self.runtime.capture_original_port = None
+        successor = replace(self.worker.identity, subject_id="worker-b")
+        approver = replace(self.worker.identity, subject_id="supervisor", kind=PrincipalKind.OPERATOR)
+        policy = replace(self.admin_policy, known_identities=(*self.admin_policy.known_identities, successor, approver))
+        permissions = operations.WorkspacePermissionCommandService(self.unit_of_work,
+            administration_policy=policy, clock=chain.now, id_factory=lambda: uuid4().hex)
+        for identity, scope in ((successor, PolicyScope.EXECUTION_OPERATE), (approver, PolicyScope.PLAN_APPROVE)):
+            permissions.grant(operations.GrantWorkspacePermissions(self.admin_context, marker.workspace_id,
+                identity, (scope,), 0, operations.IdempotencyKey("grant-" + identity.subject_id)))
+        context = operations.WorkspaceContextResolver(self.unit_of_work, installation_id=self.installation).resolve(
+            AuthenticatedPrincipal(approver), marker.workspace_id)
+        with self.unit_of_work() as uow:
+            run = uow.stores.execution.get_run(marker.command.run_id)
+            original_receipt = uow.stores.execution.command_receipt_for_idempotency(
+                marker.command.run_id, marker.command.idempotency_key)
+        deadline = monotonic() + 185
+        while True:
+            with self.unit_of_work() as uow:
+                observation = uow.stores.execution.observe_request_lease_for_update(run.admission.request_id)
+            if observation.expired:
+                break
+            self.assertLess(monotonic(), deadline)
+            await asyncio.sleep(0.5)
+        with self.unit_of_work() as uow:
+            proposal = inspect_handoff(uow.stores, marker.workspace_id, marker.command.run_id,
+                marker.activity_id, marker.attempt, marker.invocation_id, successor.subject_id)
+        self.assert_handoff_refuses_rebound_material(marker, successor, proposal)
+        owner = PreparedReplacementHandoffApprovalService(self.unit_of_work, installation_id=self.installation)
+        inputs = dict(run_id=marker.command.run_id, activity_id=marker.activity_id, attempt=marker.attempt,
+            dispatch_id=marker.invocation_id, next_worker=successor, proposal_fingerprint=proposal["proposal_fingerprint"],
+            idempotency_key="handoff-approval-b")
+        with self.assertRaises(ValueError):
+            owner.approve(context, **dict(inputs, proposal_fingerprint="f" * 64))
+        permissions.revoke(operations.RevokeWorkspacePermissions(self.admin_context, marker.workspace_id, approver,
+            (PolicyScope.PLAN_APPROVE,), 1, operations.IdempotencyKey("revoke-approval")))
+        with self.assertRaises(ValueError):
+            owner.approve(context, **inputs)
+        with self.unit_of_work() as uow:
+            self.assertIsNone(load_handoff(uow.stores, marker.invocation_id))
+            self.assertEqual(uow.stores.execution.get_request(run.admission.request_id).claim, observation.request.claim)
+        permissions.grant(operations.GrantWorkspacePermissions(self.admin_context, marker.workspace_id, approver,
+            (PolicyScope.PLAN_APPROVE,), 2, operations.IdempotencyKey("restore-approval")))
+        from control_plane_kit_operations.postgres import PostgresUnitOfWork
+        from tests.test_postgres_effect_attempt_fold_rollback import _CommitFailureConnection
+        from tests.test_postgres_health_effect_start_rollback import _CommitThenRaiseConnection
+
+        def faulted_owner(connection_type, connect_db=None):
+            def connect():
+                return connection_type((connect_db or self.tracker._connect)(), RuntimeError("handoff commit fault"))
+            return PreparedReplacementHandoffApprovalService(lambda: PostgresUnitOfWork(connect),
+                installation_id=self.installation)
+
+        with self.assertRaisesRegex(RuntimeError, "handoff commit fault"):
+            faulted_owner(_CommitFailureConnection).approve(context, **inputs)
+        with self.unit_of_work() as uow:
+            self.assertIsNone(load_handoff(uow.stores, marker.invocation_id))
+            self.assertEqual(uow.stores.execution.get_request(run.admission.request_id).claim, observation.request.claim)
+        # Park the real approval after it locks the original dispatch. PostgreSQL
+        # must see A waiting on that same lock before B commits and loses its reply.
+        self.database_url = self.tracker.database_url
+        old_factory = self.unit_of_work
+        owner_a = operations.ExecutionInvocationService(lambda: old_factory(), permission_policy=self.policy, clock=chain.now)
+        port = owner_a.bind_runtime(command_context=original_port.context, start=original_port.start,
+                                    started=original_port.started)
+        def approve_then_lose_ack(factory):
+            faulted_owner(_CommitThenRaiseConnection, factory()._connection_factory).approve(context, **inputs)
+        def old_final_permit(factory):
+            nonlocal old_factory
+            old_factory = factory
+            return port.admit("prepared-runtime-dispatch")
+        def original_lock(sql, params):
+            return ("pg_advisory_xact_lock" in sql and
+                    params == (f"execution-command:{marker.command.run_id}:{marker.command.idempotency_key}",))
+        approved, old = self.opposing_commands(approve_then_lose_ack, old_final_permit,
+            original_lock, connection_query=original_lock)
+        with self.assertRaisesRegex(RuntimeError, "handoff commit fault"):
+            approved.result()
+        from control_plane_kit_operations.execution_invocations import ExecutionInvocationConflict
+        with self.assertRaises(ExecutionInvocationConflict):
+            old.result()
+        # Replay through the normal configured application, without an admin HTTP
+        # service. The scoped operator still needs its authoritative workspace grant.
+        receipt = await self.invoke("command.prepared-replacement-handoff.approve", ControlPlaneServiceRole.APPROVAL,
+            path={"workspace_id": marker.workspace_id}, principal=context.principal, surface="mcp",
+            payload={key: value for key, value in dict(inputs, next_worker_identity=successor.descriptor()).items()
+                     if key != "next_worker"})
+        self.assertEqual(owner.approve(context, **inputs), receipt)
+        wrong_installation = PreparedReplacementHandoffApprovalService(self.unit_of_work, installation_id="unrelated")
+        with self.assertRaises(operations.WorkspacePermissionDenied):
+            wrong_installation.approve(context, **inputs)
+        with self.assertRaises(ValueError):
+            owner.approve(context, **dict(inputs, idempotency_key="competing-handoff"))
+        with self.unit_of_work() as uow:
+            self.assertEqual(load_handoff(uow.stores, marker.invocation_id), receipt)
+            self.assertEqual(uow.stores.execution.command_invocation(marker.command, marker.invocation_id), marker)
+            self.assertEqual(uow.stores.execution.command_receipt_for_idempotency(
+                marker.command.run_id, marker.command.idempotency_key), original_receipt)
+            claim = uow.stores.execution.get_request(run.admission.request_id).claim
+        self.assertEqual((claim.worker_id, claim.generation), (successor.subject_id, original_receipt.claim_generation + 1))
+        self.assertEqual(receipt["next_worker_identity"], successor.descriptor())
+        self.assertNotIn("original_command_key", receipt)
+        self.assertNotIn("idempotency_key", receipt)
+        self.assertEqual(tuple(self.runtime.calls), self.origin_calls)
+        from control_plane_kit_operations.postgres.schema import install_schema
+        install_schema(self.connection)
+        return marker, receipt, permissions, successor
+
+    def assert_handoff_refuses_rebound_material(self, marker, successor, proposal):
+        from control_plane_kit_core.operations import EffectAttemptIdentity, RunId
+        from control_plane_kit_core.policies import PolicyScope
+        from control_plane_kit_core.secrets import SecretProviderEndpointReference
+        from control_plane_kit_operations.prepared_replacement_handoff import (
+            inspect_handoff, verify_handoff_material_bindings,
+        )
+        from control_plane_kit_operations.prepared_runtime_invocations import prepared_runtime_invocation_profile
+        from control_plane_kit_operations.secret_providers import RegisterSecretProviderCommand, RegisterSecretReferenceCommand
+
+        provider, reference = self.consumer_provider, self.consumer_reference
+        identity = EffectAttemptIdentity(RunId(marker.command.run_id), marker.activity_id, marker.attempt)
+        with self.unit_of_work() as uow:
+            stores = uow.stores
+            intent = stores.effect_attempt_intents.get(identity).intent
+            runtime = stores.runtime_authorities.get_registration(marker.workspace_id,
+                intent.authority_ref, marker.runtime_registration_id)
+            profile = prepared_runtime_invocation_profile(intent, original_event_id=marker.original_event_id,
+                runtime_authority=runtime)
+            verify_handoff_material_bindings(stores, marker, profile, proposal, lock=True)
+            # Rotate only the binding. The graph, reference name and selected
+            # version still name the same values accepted by the original worker.
+            common = dict(workspace_id=marker.workspace_id, admitted_by="operator-a", admitted_at=chain.now(),
+                          actor_scopes=(PolicyScope.SECRET_PROVIDER_REGISTER,))
+            changed = stores.secret_providers.register(RegisterSecretProviderCommand(**common,
+                provider_id=provider.provider_id, provider_kind=provider.provider_kind,
+                display_name=provider.display_name, endpoint_reference=SecretProviderEndpointReference("replacement-backend"),
+                credential_reference=provider.credential_reference, allowed_reference_prefixes=provider.allowed_reference_prefixes,
+                allowed_intents=provider.allowed_intents, supersedes_registration_id=provider.registration_id).candidate())
+            rebound = stores.secret_references.register(RegisterSecretReferenceCommand(**common,
+                reference=reference.reference, allowed_intents=reference.allowed_intents,
+                provider_registration_id=changed.registration_id, supersedes_registration_id=reference.registration_id).candidate())
+            self.assertNotEqual(changed.registration_id, provider.registration_id)
+            self.assertNotEqual(rebound.registration_id, reference.registration_id)
+            self.assertEqual(rebound.reference, reference.reference)
+            with self.assertRaisesRegex(ValueError, "original material registration changed"):
+                inspect_handoff(stores, marker.workspace_id, marker.command.run_id, marker.activity_id,
+                                marker.attempt, marker.invocation_id, successor.subject_id)
+            with self.assertRaisesRegex(ValueError, "selected material registration changed"):
+                verify_handoff_material_bindings(stores, marker, profile, proposal, lock=True)
+            # No commit, so the following dispatch/replay uses the original binding.
+        self.assertEqual(tuple(self.runtime.calls), self.origin_calls)

@@ -127,6 +127,13 @@ class EffectAttemptFoldService:
             raise InvalidOperationCommand("effect attempt fold command is invalid")
         return _execute_fold(self, command, None)
 
+    def execute_handoff(self, command, bound):
+        """Fold the external result against the historical attempt under B's fence."""
+        from .execution_invocation_service import _BoundHandoffInvocations
+        if not _valid_fold_command(command) or type(bound) is not _BoundHandoffInvocations:
+            raise InvalidOperationCommand("linked replacement fold is invalid")
+        return _execute_fold(self, command, None, handoff=bound)
+
     def execute_observed(
         self,
         command: GuardedObservedEffectFold,
@@ -232,13 +239,13 @@ class EffectAttemptFoldService:
         return result
 
 
-def _execute_fold(self, command, guarded, health=None, signing_authority=None):
+def _execute_fold(self, command, guarded, health=None, signing_authority=None, handoff=None):
     if type(command) is FoldNativeConnectionObservation or health is not None:
-        return _execute_fold_once(self, command, guarded, health, signing_authority)
+        return _execute_fold_once(self, command, guarded, health, signing_authority, handoff)
     from control_plane_kit_operations._configuration_preparation import _configuration_accounting
     try:
         with _configuration_accounting(command.transition.identity.run_id.value, join=True, active=False) as accounting:
-            return _execute_fold_once(self, command, guarded, health, signing_authority)
+            return _execute_fold_once(self, command, guarded, health, signing_authority, handoff)
     except (KeyError, ValueError, TypeError, AttributeError):
         if not accounting.active:
             raise
@@ -252,6 +259,7 @@ def _execute_fold_once(
     guarded: GuardedObservedEffectFold | None,
     health: GuardedHealthEffectFold | None = None,
     signing_authority: HealthSigningAuthorityReloadService | None = None,
+    handoff=None,
 ) -> EffectAttemptFoldResult:
     if PolicyScope.EXECUTION_OPERATE not in command.authority.scopes:
         raise EffectAttemptFoldDenied("scope execution:operate is missing")
@@ -261,6 +269,10 @@ def _execute_fold_once(
 
     with self._unit_of_work_factory() as unit_of_work, ExitStack() as evidence_contexts:
         stores = unit_of_work.stores
+        if handoff is not None:
+            # Same serialization order as approval and final admission.
+            for ref in (handoff.marker.command, handoff.context.receipt):
+                stores.execution.lock_command_idempotency(ref.run_id, ref.idempotency_key)
         health_prefix = None
         health_locator = None
         configuration_locator = None
@@ -359,7 +371,10 @@ def _execute_fold_once(
         _require_request_run(command, request, run, attempt)
         if guarded is None and type(command.outcome) is ObservedEffectOutcome:
             raise EffectAttemptFoldConflict(_REPLAY_ERROR)
-        _require_transition_authority(command, fence, attempt, guarded is not None)
+        if handoff is None:
+            _require_transition_authority(command, fence, attempt, guarded is not None)
+        else:
+            handoff.service.require_handoff_fold(stores, handoff, command, attempt)
         next_state = _fold(command, attempt)
         if next_state == attempt.state:
             replay_error = None
@@ -505,7 +520,8 @@ def _execute_fold_once(
                 else:
                     completion_prepared = stores.configuration_completions._prepare(
                         stores, configuration_guard, intent_record, attempt, command.outcome,
-                        unit_of_work=unit_of_work, prefix=configuration_prefix, request=request, fence=fence)
+                        unit_of_work=unit_of_work, prefix=configuration_prefix, request=request, fence=fence,
+                        handoff=handoff)
             event_ordinal = stores.execution.next_event_ordinal(run.run_id)
             result = self._plan_result(
                 command,

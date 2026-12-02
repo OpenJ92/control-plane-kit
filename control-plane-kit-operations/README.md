@@ -18,6 +18,30 @@ limit. A lookup must fit both budgets when it participates in a command.
 The package is pre-alpha. Its durable boundaries and tests are substantial, but
 recovery, fencing, and executable-program hardening remain active roadmap work.
 
+### Continuing a pending managed image replacement
+
+A workspace reader can request a handoff proposal for the original run, activity,
+attempt, prepared Docker dispatch ID, and intended successor worker. Operations
+checks the expired lease against PostgreSQL time, the saved plan and graph pins,
+the retained predecessor, protected configuration, active registrations, and the
+worker's workspace permission. A newer workspace approval or execution request
+can stop the handoff even when its graph pins match.
+
+An operator with the original plan's approval scope can approve that exact
+proposal. Operations records the original and successor generations together and
+advances the lease in the same transaction. Repeating the approval with the
+same identity and request key retrieves the decision after a lost reply.
+The successor authenticates as itself and uses its current permissions to resolve
+the approved material versions and request the original dispatch slot. An
+already admitted slot calls for provider observation. Its owner may already
+have sent the command to Docker.
+
+The Operations entry points are `read.prepared-replacement-handoff`,
+`command.prepared-replacement-handoff.approve`, and
+`command.prepared-replacement-handoff.execute`. Installing process adapters
+that expose those operations is a separate release step.
+
+
 ## Operator Program
 
 Operations owns the durable spine:

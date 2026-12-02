@@ -415,9 +415,13 @@ class _TwoIngressRuntime(ProfiledRecordingRuntime):
         grant, = request.secret_resolution_grants
         permit = invocations.admit("secret-resolution", authorization_id=grant.authorization_id)
         invocations.record_outcome(permit, "returned")
+        if (capture := getattr(self, "capture_original_port", None)) is not None:
+            capture(invocations)
         if (before_dispatch := getattr(self, "before_dispatch", None)) is not None:
             before_dispatch(request)
         final = invocations.admit("prepared-runtime-dispatch")
+        if (after_admission := getattr(self, "after_dispatch_admission", None)) is not None:
+            after_admission(request)
         result = super().execute_with_authority(request, authority)
         invocations.record_outcome(final, "returned")
         return result

@@ -495,6 +495,9 @@ class ApprovalCommandService:
                 located = _approval_plan(history, located_request.subject.plan_id)
                 _validate_plan_subject(history, located_request, plan=located)
                 cleanup_workspace = _cleanup_lock(unit_of_work, located, command.session_id)
+                if cleanup_workspace is None:
+                    session_owner = history.get_session(command.session_id)
+                    unit_of_work.stores.graphs.lock_receiver_lifecycle(session_owner.workspace_id)
             session = _session_for_update(history, command.session_id)
             _require_open(session)
             try:

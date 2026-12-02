@@ -339,6 +339,16 @@ class PostgresExecutionStore:
         _require_invocation_owners(self, record)
         return record
 
+    def prepared_dispatch_command_key(self, workspace_id, run_id, activity_id, attempt, dispatch_id):
+        """Resolve the immutable parent lock key without adopting a caller-selected key."""
+        row = self._connection.execute(
+            "SELECT command_key FROM cpk_execution_command_invocations WHERE invocation_id=%s "
+            "AND workspace_id=%s AND run_id=%s AND activity_id=%s AND attempt=%s "
+            "AND kind='prepared-runtime-dispatch'",
+            (dispatch_id, workspace_id, run_id, activity_id, attempt),
+        ).fetchone()
+        return None if row is None else row[0]
+
     def command_invocation_for_slot(self, command: ExecutionCommandReference, *,
             activity_id, kind, authorization_id=None, check_target=None):
         """Non-locking exact unique-slot lookup; no new admission or repair."""
@@ -1939,6 +1949,60 @@ class _VerificationFamily:
             raise ExecutionInvocationConflict(record.invocation_id)
 
 
+def _require_handoff_resolution_owner(store, record, parent, request, attempt, intent, marker, grant):
+    """Validate B's immutable grant family without requiring current registrations."""
+    from control_plane_kit_core.runtime_effect_observation import runtime_effect_request_for_intent
+    from control_plane_kit_operations.execution_leases import ExecutionLeaseFence
+    from control_plane_kit_operations.prepared_replacement_handoff import _material_fingerprint
+    from control_plane_kit_operations.prepared_replacement_handoff_approval import load_handoff
+    from control_plane_kit_operations.prepared_runtime_invocations import (
+        handoff_dispatch_command_key, prepared_runtime_invocation_profile, require_handoff_worker,
+    )
+    from control_plane_kit_operations.runtime_secret_uses import secret_authorization_command
+    from control_plane_kit_operations.secret_providers import AuthorizedSecretVersionUse, validate_authorized_secret_use
+    from .configuration_evidence import _active_read
+    from .stores import PostgresStoreBundle
+
+    if (marker is None or intent.intent.retained_image_predecessor is None
+            or record.command.idempotency_key != handoff_dispatch_command_key("prepared-handoff:" + marker.invocation_id)):
+        return False
+    stores = PostgresStoreBundle(store._connection)
+    link = load_handoff(stores, marker.invocation_id)
+    require_handoff_worker(link, handoff_id="prepared-handoff:" + marker.invocation_id,
+        marker=marker, request_id=request.identity.request_id, plan_id=parent.initial_run.plan_id,
+        original_fence=attempt.state.fence, next_fence=ExecutionLeaseFence(parent.worker_id, parent.claim_generation),
+        subject=parent.managed_intent.actor, command_key=record.command.idempotency_key)
+    read = _active_read(store._connection)
+    key = ("handoff-resolution-family", marker.invocation_id, record.command.intent_fingerprint,
+        link["material_registration_fingerprint"])
+    members = None if read is None else read.sources.get(key)
+    if members is None:
+        authority = stores.runtime_authorities.get_registration(record.workspace_id, intent.intent.authority_ref,
+            marker.runtime_registration_id)
+        profile = prepared_runtime_invocation_profile(intent.intent,
+            original_event_id=record.original_event_id, runtime_authority=authority)
+        effect = runtime_effect_request_for_intent(intent.intent, effect_id=record.original_event_id)
+        bindings = []
+        ids = []
+        for selection in profile.required_uses:
+            command = secret_authorization_command(effect, selection, actor_subject=parent.worker_id,
+                requested_at=parent.admitted_at, actor_scopes=(), session_id=request.identity.session_id)
+            committed = stores.secret_use_authorizations.for_correlation(record.workspace_id, command.correlation_id)
+            validate_authorized_secret_use(committed)
+            if type(committed) is not AuthorizedSecretVersionUse or committed.selection != selection:
+                raise ExecutionInvocationConflict(record.invocation_id)
+            bindings.append((committed.selection, committed.reference_registration_id, committed.provider_registration_id))
+            ids.append(committed.authorization_id)
+        if _material_fingerprint(bindings) != link["material_registration_fingerprint"]:
+            raise ExecutionInvocationConflict(record.invocation_id)
+        members = frozenset(ids)
+        if read is not None:
+            read.sources[key] = members
+    if grant.authorization_id not in members:
+        raise ExecutionInvocationConflict(record.invocation_id)
+    return True
+
+
 def _require_invocation_owners(store, record, *, fresh=False, receipt_identity_reader=None, family=None):
     """Check immutable joins; semantic permission remains with the admitting owner."""
     from control_plane_kit_core.operations import EffectAttemptIdentity
@@ -2097,13 +2161,15 @@ def _require_invocation_owners(store, record, *, fresh=False, receipt_identity_r
                 original_command = original_marker.command if original_marker is not None else (
                     None if origin is None else origin.command)
                 if original_command is not None and original_command != record.command:
-                    from .runtime_observation_source import original_observation_source
-                    from control_plane_kit_operations.runtime_secret_uses import OperationalSecretUse
-                    _, _, observation_profile, _ = original_observation_source(store._connection, intent,
-                        receipt_identity_reader=receipt_identity_reader)
-                    if (OperationalSecretUse(authorized.reference, authorized.intent) not in observation_profile.required_uses
-                            or authorized.probe_id is not None):
-                        raise ExecutionInvocationConflict(record.invocation_id)
+                    if not _require_handoff_resolution_owner(store, record, parent, request, attempt,
+                            intent, original_marker, authorized):
+                        from .runtime_observation_source import original_observation_source
+                        from control_plane_kit_operations.runtime_secret_uses import OperationalSecretUse
+                        _, _, observation_profile, _ = original_observation_source(store._connection, intent,
+                            receipt_identity_reader=receipt_identity_reader)
+                        if (OperationalSecretUse(authorized.reference, authorized.intent) not in observation_profile.required_uses
+                                or authorized.probe_id is not None):
+                            raise ExecutionInvocationConflict(record.invocation_id)
             linked = record.original_event_id is not None and authorized.effect_id == record.original_event_id
             if not linked and authorized.effect_id is None and record.attempt is not None:
                 # Signed health uses its existing operation identity, not the

@@ -755,6 +755,16 @@ class SecretProviderRegistrationService:
             return revoked
 
 
+def secret_version_resolution_grant_for(authorized, *, provider):
+    """Project the exact authorized version and its registered provider into an IO grant."""
+    if (type(authorized) is not AuthorizedSecretVersionUse or type(provider) is not RegisteredSecretProvider
+            or authorized.workspace_id != provider.workspace_id or authorized.provider_registration_id != provider.registration_id):
+        raise SecretProviderRegistrationError("version authorization provider changed")
+    return SecretVersionResolutionGrant(endpoint_reference=provider.endpoint_reference,
+        credential_reference=provider.credential_reference,
+        **{item.name: getattr(authorized, item.name) for item in fields(authorized) if item.name != "requested_at"})
+
+
 class SecretUseAuthorizationService:
     """Authorize one admitted use without crossing the provider IO boundary."""
 
@@ -769,9 +779,7 @@ class SecretUseAuthorizationService:
         validate_canonical_utc_timestamp(command.requested_at)
         with self._unit_of_work_factory() as unit:
             authorized, provider = authorize_secret_version_use_in_unit_of_work(unit, command)
-            grant = SecretVersionResolutionGrant(endpoint_reference=provider.endpoint_reference,
-                credential_reference=provider.credential_reference,
-                **{item.name: getattr(authorized, item.name) for item in fields(authorized) if item.name != "requested_at"})
+            grant = secret_version_resolution_grant_for(authorized, provider=provider)
             unit.commit()
             return grant
 
