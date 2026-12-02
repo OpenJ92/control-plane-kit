@@ -196,6 +196,22 @@
       "session_rule": "requires OPEN after lock; immutable request linkage may locate the session before locking"
     },
     {
+      "command": "retire-competing-execution",
+      "service": "CompetingExecutionRetirementService.retire",
+      "writer": "competing_execution_retirement.py:CompetingExecutionRetirementService.retire",
+      "source": "competing_execution_retirement.py",
+      "roles": ["command-identity", "session-lifecycle", "workspace-graph", "dependent-truth", "action-ordinal"],
+      "session_rule": "serialize the later session action identity and receiver lifecycle, lock both requests and runs in recovery order, then recheck the sessions, workspace target, approvals, leased workers and service evidence. Fresh retirement abandons the later fence and appends the linked decision atomically. Exact replay requires current authority."
+    },
+    {
+      "command": "approve-prepared-replacement-handoff",
+      "service": "PreparedReplacementHandoffApprovalService.approve",
+      "writer": "prepared_replacement_handoff_approval.py:PreparedReplacementHandoffApprovalService.approve",
+      "source": "prepared_replacement_handoff_approval.py",
+      "roles": ["command-identity", "session-lifecycle", "dependent-truth", "action-ordinal"],
+      "session_rule": "serializes the original and successor command keys, session action key and receiver lifecycle before locking the request, run and session, as in lease recovery. Fresh approval requires OPEN under lock, rechecks the approved target and observes the database lease before rotating it and appending one action. Exact replay checks current approval permission and returns the committed receipt."
+    },
+    {
       "command": "retry-failed-activity-run",
       "service": "ActivityRunRetryCommandService.execute",
       "writer": "activity_run_retry_interpreter.py:ActivityRunRetryCommandService.execute",

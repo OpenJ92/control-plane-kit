@@ -500,6 +500,7 @@ def operator_read_http_routes() -> tuple[HttpApiRouteContract, ...]:
                 "/workspaces/{workspace_id}/runtime-authority-deliveries/{authority_ref}",
                 "RuntimeAuthorityDeliveryDetailReadResponse",
             ),
+            ("read.prepared-replacement-handoff", "/workspaces/{workspace_id}/prepared-replacement-handoffs/preview", "PreparedReplacementHandoffProposal"),
             ("read.products", "/workspaces/{workspace_id}/products", "RegisteredProductsReadResponse"),
             ("read.product-detail", "/workspaces/{workspace_id}/products/{descriptor_sha256}", "RegisteredProductDetailReadResponse"),
             ("read.product-topology-preview", "/workspaces/{workspace_id}/topology-authoring/preview", "ProductTopologyPreviewResponse"),
@@ -950,6 +951,24 @@ def operator_command_http_routes() -> tuple[HttpApiRouteContract, ...]:
                 "ApprovalDecisionResponse",
             ),
             (
+                "command.prepared-replacement-handoff.approve",
+                "/workspaces/{workspace_id}/prepared-replacement-handoffs/approve",
+                ControlPlaneServiceRole.APPROVAL, HttpAuthScope.APPROVAL_DECIDE, HttpOperationSafety.COMMAND,
+                "ApprovePreparedReplacementHandoff", "PreparedReplacementHandoffReceipt",
+            ),
+            (
+                "command.prepared-replacement-handoff.retire-competitor",
+                "/workspaces/{workspace_id}/prepared-replacement-handoffs/retire-competitor",
+                ControlPlaneServiceRole.APPROVAL, HttpAuthScope.APPROVAL_DECIDE, HttpOperationSafety.COMMAND,
+                "RetireCompetingExecutionApproval", "CompetingExecutionRetirementReceipt",
+            ),
+            (
+                "command.prepared-replacement-handoff.execute",
+                "/workspaces/{workspace_id}/runs/{run_id}/prepared-replacement-handoffs/execute",
+                ControlPlaneServiceRole.EXECUTION, HttpAuthScope.EXECUTION_RUN, HttpOperationSafety.COMMAND,
+                "ExecutePreparedReplacementHandoff", "ExecutionRunResponse",
+            ),
+            (
                 "command.deployment.admit",
                 "/workspaces/{workspace_id}/plans/{plan_id}/admission",
                 ControlPlaneServiceRole.ADMISSION,
@@ -1023,12 +1042,13 @@ def _read_route(
 ) -> HttpApiRouteContract:
     return HttpApiRouteContract(
         route_id=route_id,
-        method=HttpMethod.POST if route_id == "read.product-topology-preview" else HttpMethod.GET,
+        method=HttpMethod.POST if route_id in ("read.product-topology-preview", "read.prepared-replacement-handoff") else HttpMethod.GET,
         path_template=path_template,
         service_role=ControlPlaneServiceRole.READS,
         auth_scope=HttpAuthScope.READ,
         safety=HttpOperationSafety.READ_ONLY,
-        request_schema=HttpSchemaRef("ProductTopologyPreviewRequest", max_bytes=1048576)
+        request_schema=HttpSchemaRef("PreparedReplacementHandoffQuery", max_bytes=4096)
+        if route_id == "read.prepared-replacement-handoff" else HttpSchemaRef("ProductTopologyPreviewRequest", max_bytes=1048576)
         if route_id == "read.product-topology-preview" else HttpSchemaRef("WorkspaceInventoryReadRequest", max_bytes=16384)
         if route_id == "read.workspaces" else HttpSchemaRef("ReceiverAuthoringContextReadRequest", max_bytes=16384)
         if route_id == "read.receiver-authoring-context" else HttpSchemaRef("EmptyRequest", max_bytes=1024),

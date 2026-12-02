@@ -31,6 +31,27 @@ class HttpApiContractTests(unittest.TestCase):
         ))
         self.assertEqual(HttpApiRouteContract.from_descriptor(route.descriptor()), route)
 
+    def test_prepared_replacement_handoff_has_separate_approval_and_worker_routes(self) -> None:
+        routes = HttpApiContract(operator_command_http_routes())
+        expectations = (
+            ("approve", "/workspaces/{workspace_id}/prepared-replacement-handoffs/approve",
+             ControlPlaneServiceRole.APPROVAL, HttpAuthScope.APPROVAL_DECIDE,
+             "ApprovePreparedReplacementHandoff", "PreparedReplacementHandoffReceipt"),
+            ("execute", "/workspaces/{workspace_id}/runs/{run_id}/prepared-replacement-handoffs/execute",
+             ControlPlaneServiceRole.EXECUTION, HttpAuthScope.EXECUTION_RUN,
+             "ExecutePreparedReplacementHandoff", "ExecutionRunResponse"),
+        )
+        for verb, path, role, scope, request, response in expectations:
+            with self.subTest(verb=verb):
+                route = routes.route("command.prepared-replacement-handoff." + verb)
+                self.assertEqual(route, HttpApiRouteContract(
+                    route_id="command.prepared-replacement-handoff." + verb,
+                    method=HttpMethod.POST, path_template=path, service_role=role,
+                    auth_scope=scope, safety=HttpOperationSafety.COMMAND,
+                    request_schema=HttpSchemaRef(request), response_schema=HttpSchemaRef(response),
+                ))
+                self.assertEqual(HttpApiRouteContract.from_descriptor(route.descriptor()), route)
+
     def test_operator_read_routes_preserve_frozen_route_inventory(self) -> None:
         contract = HttpApiContract(tuple(route for route in operator_read_http_routes()
             if route.service_role is ControlPlaneServiceRole.READS))
@@ -67,6 +88,7 @@ class HttpApiContractTests(unittest.TestCase):
                 ("GET", "/workspaces/{workspace_id}/overview"),
                 ("GET", "/workspaces/{workspace_id}/plans/{plan_id}"),
                 ("GET", "/workspaces/{workspace_id}/plans/{plan_id}/runs"),
+                ("POST", "/workspaces/{workspace_id}/prepared-replacement-handoffs/preview"),
                 ("GET", "/workspaces/{workspace_id}/products"),
                 ("GET", "/workspaces/{workspace_id}/products/{descriptor_sha256}"),
                 ("GET", "/workspaces/{workspace_id}/receiver-authoring-context"),
@@ -196,6 +218,7 @@ class HttpApiContractTests(unittest.TestCase):
                 "/workspaces/{workspace_id}/permissions/inspect",
                 "/workspaces/{workspace_id}/plans/{plan_id}",
                 "/workspaces/{workspace_id}/plans/{plan_id}/runs",
+                "/workspaces/{workspace_id}/prepared-replacement-handoffs/preview",
                 "/workspaces/{workspace_id}/products",
                 "/workspaces/{workspace_id}/products/{descriptor_sha256}",
                 "/workspaces/{workspace_id}/receiver-authoring-context",

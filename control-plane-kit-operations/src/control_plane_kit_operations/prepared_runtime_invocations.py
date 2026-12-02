@@ -122,3 +122,37 @@ def prepared_runtime_reconciliation_target_fingerprint(*, original_invocation_id
         original_invocation_id=original_invocation_id, original_target_fingerprint=original_target_fingerprint,
         original_request_fingerprint=original_request_fingerprint, runtime_registration_id=runtime_registration_id)
     return hashlib.sha256(rfc8785.dumps(target)).hexdigest()
+
+
+def require_handoff_version_pins(profile):
+    from control_plane_kit_core.secret_selections import SecretVersionSelection
+    if any(type(use) is not SecretVersionSelection for use in profile.required_uses):
+        raise ValueError("successor material requires an exact selected version")
+
+
+def handoff_dispatch_command_key(handoff_id):
+    """One successor execution command per approved handoff, across client retries."""
+    match = re.fullmatch(r"prepared-handoff:([0-9a-f]{64})", handoff_id)
+    if match is None:
+        raise ValueError("invalid replacement handoff identity")
+    return "handoff-" + match.group(1)
+
+
+def require_handoff_worker(link, *, handoff_id, marker, request_id, plan_id,
+                           original_fence, next_fence, subject, command_key):
+    """Join the authenticated successor to an immutable original invocation."""
+    expected = dict(handoff_id=handoff_id, original_dispatch_id=marker.invocation_id,
+        original_command_key_digest=hashlib.sha256(marker.command.idempotency_key.encode("utf-8")).hexdigest(),
+        original_command_fingerprint=marker.command.intent_fingerprint, original_request_fingerprint=marker.request_fingerprint,
+        target_fingerprint=marker.target_fingerprint, workspace_id=marker.workspace_id,
+        request_id=request_id, plan_id=plan_id, run_id=marker.command.run_id, activity_id=marker.activity_id,
+        attempt=marker.attempt, original_worker_id=original_fence.worker_id,
+        original_generation=original_fence.generation, next_worker_id=next_fence.worker_id,
+        next_generation=next_fence.generation, next_worker_identity=subject.descriptor())
+    if (type(link) is not dict or any(link.get(key) != value for key, value in expected.items())
+            or next_fence.generation != original_fence.generation + 1
+            or handoff_id != "prepared-handoff:" + marker.invocation_id
+            or next_fence.worker_id == original_fence.worker_id or subject.subject_id != next_fence.worker_id
+            or subject.kind.value != "worker" or command_key != handoff_dispatch_command_key(handoff_id)
+            or command_key == marker.command.idempotency_key):
+        raise ValueError("successor does not own this approved handoff")

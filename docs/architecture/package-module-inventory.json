@@ -2,6 +2,134 @@
   "generated_from": "historical pre-extraction aggregate source snapshot; retained as architecture evidence and not current package ownership guidance",
   "modules": [
     {
+      "module": "control_plane_kit_operations.postgres.competing_execution",
+      "destination": "control_plane_kit_operations.postgres.competing_execution",
+      "source": "control-plane-kit-operations/src/control_plane_kit_operations/postgres/competing_execution.py",
+      "owner": "operation",
+      "role": "durable-control-plane-operation",
+      "semantic_roles": [
+        "persistence",
+        "validation"
+      ],
+      "movement": "remain",
+      "migration_prerequisites": [],
+      "canonical_public_exports": [
+        "validate_retirement_evidence"
+      ],
+      "internal_dependencies": [],
+      "known_package_consumers": [
+        "control_plane_kit_operations.competing_execution_retirement"
+      ],
+      "optional_external_dependencies": [],
+      "protecting_tests": [
+        "tests/test_managed_selected_update_execution.py"
+      ],
+      "motivation": "Verify the original dispatch remains planned and the later run contains only completed management observations."
+    },
+    {
+      "module": "control_plane_kit_operations.competing_execution_retirement",
+      "destination": "control_plane_kit_operations.competing_execution_retirement",
+      "source": "control-plane-kit-operations/src/control_plane_kit_operations/competing_execution_retirement.py",
+      "owner": "operation",
+      "role": "durable-control-plane-operation",
+      "semantic_roles": [
+        "authorization",
+        "validation",
+        "persistence"
+      ],
+      "movement": "remain",
+      "migration_prerequisites": [],
+      "canonical_public_exports": [
+        "CompetingExecutionRetirementService",
+        "load_retirement"
+      ],
+      "internal_dependencies": [
+        "control_plane_kit_core.approval_subjects",
+        "control_plane_kit_core.identity",
+        "control_plane_kit_core.operations.lifecycle",
+        "control_plane_kit_core.planning.management_observations",
+        "control_plane_kit_core.policies",
+        "control_plane_kit_operations._execution_lease_recovery_support",
+        "control_plane_kit_operations.competing_execution_retirement",
+        "control_plane_kit_operations.plan_derivation",
+        "control_plane_kit_operations.postgres.competing_execution",
+        "control_plane_kit_operations.postgres.temporal",
+        "control_plane_kit_operations.records",
+        "control_plane_kit_operations.workspace_permissions"
+      ],
+      "known_package_consumers": [
+        "control_plane_kit_operations.admission",
+        "control_plane_kit_operations.cpk_server",
+        "control_plane_kit_operations.prepared_replacement_handoff"
+      ],
+      "optional_external_dependencies": [],
+      "protecting_tests": [
+        "tests/test_managed_selected_update_execution.py"
+      ],
+      "motivation": "Record the approved choice between two exact execution histories and fence the later request and approval."
+    },
+    {
+      "module": "control_plane_kit_operations.prepared_replacement_handoff",
+      "destination": "control_plane_kit_operations.prepared_replacement_handoff",
+      "source": "control-plane-kit-operations/src/control_plane_kit_operations/prepared_replacement_handoff.py",
+      "owner": "operation",
+      "role": "durable-control-plane-operation",
+      "semantic_roles": [
+        "validation",
+        "authorization"
+      ],
+      "movement": "remain",
+      "migration_prerequisites": [],
+      "canonical_public_exports": [
+        "inspect_handoff",
+        "verify_handoff_target",
+        "verify_handoff_material_bindings"
+      ],
+      "internal_dependencies": [
+        "control_plane_kit_core.configuration_invocation",
+        "control_plane_kit_core.identity",
+        "control_plane_kit_core.operations",
+        "control_plane_kit_core.operations.lifecycle",
+        "control_plane_kit_core.planning.activity_plan",
+        "control_plane_kit_core.policies",
+        "control_plane_kit_core.runtime_effect_observation",
+        "control_plane_kit_operations._execution_lease_recovery_support",
+        "control_plane_kit_operations.effect_attempt_start_interpreter",
+        "control_plane_kit_operations.execution_invocations",
+        "control_plane_kit_operations.postgres.configuration_evidence",
+        "control_plane_kit_operations.postgres.configuration_preparation_store",
+        "control_plane_kit_operations.prepared_runtime_invocations",
+        "control_plane_kit_operations.records",
+        "control_plane_kit_operations.runtime_authorities",
+        "control_plane_kit_operations.runtime_secret_uses",
+        "control_plane_kit_operations.secret_providers"
+      ],
+      "known_package_consumers": [
+        "control_plane_kit_operations.cpk_server",
+        "control_plane_kit_operations.prepared_replacement_handoff_approval",
+        "control_plane_kit_operations.execution_invocation_service"
+      ],
+      "optional_external_dependencies": [],
+      "protecting_tests": [
+        "tests/test_managed_selected_update_execution.py"
+      ],
+      "motivation": "Inspect the original pending dispatch and bind the worker handoff to current graph, runtime and material identities."
+    },
+    {
+      "module": "control_plane_kit_operations.prepared_replacement_handoff_approval",
+      "destination": "control_plane_kit_operations.prepared_replacement_handoff_approval",
+      "source": "control-plane-kit-operations/src/control_plane_kit_operations/prepared_replacement_handoff_approval.py",
+      "owner": "operation", "role": "durable-control-plane-operation",
+      "semantic_roles": ["persistence", "validation", "authorization"],
+      "movement": "remain", "migration_prerequisites": [],
+      "canonical_public_exports": ["PreparedReplacementHandoffApprovalService", "load_handoff"],
+      "internal_dependencies": ["control_plane_kit_core.identity", "control_plane_kit_core.operations.lifecycle", "control_plane_kit_core.policies", "control_plane_kit_operations._execution_lease_recovery_support", "control_plane_kit_operations.execution_leases", "control_plane_kit_operations.prepared_replacement_handoff", "control_plane_kit_operations.prepared_runtime_invocations", "control_plane_kit_operations.records", "control_plane_kit_operations.workspace_permissions"],
+      "known_package_consumers": ["control_plane_kit_operations.cpk_server", "control_plane_kit_operations.execution_invocation_service"],
+      "optional_external_dependencies": [],
+      "protecting_tests": ["tests/test_managed_selected_update_execution.py"],
+      "motivation": "Record one separately approved transfer of a pending replacement to an exact successor while preserving its original receipt."
+    },
+    {
       "module": "control_plane_kit_operations.postgres.command_diagnostic_upgrade",
       "destination": "control_plane_kit_operations.postgres.command_diagnostic_upgrade",
       "source": "control-plane-kit-operations/src/control_plane_kit_operations/postgres/command_diagnostic_upgrade.py",

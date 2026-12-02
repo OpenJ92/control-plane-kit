@@ -111,7 +111,7 @@ class ConfigurationCompletionStore:
         return _record(identity, row[3], row[4], completion, outcome, attempt)
 
     def _prepare(self, stores, guard, original, attempt, outcome, *, unit_of_work=None,
-                 prefix=None, request=None, fence=None):
+                 prefix=None, request=None, fence=None, handoff=None):
         # Ordinary unprofiled/recovery behavior remains with its existing owner.
         # Only a present completion assertion enters D1's fresh-fold protocol.
         if type(outcome) is not ExecutionEffectOutcome:
@@ -144,9 +144,20 @@ class ConfigurationCompletionStore:
                 or request.identity.request_id != intent.source.request_id
                 or stores.execution.get_request(request.identity.request_id) != request
                 or stores.effect_attempt_intents.get(original.identity) != original
-                or attempt.state.status is not EffectAttemptStatus.STARTED or attempt.state.fence != fence
+                or attempt.state.status is not EffectAttemptStatus.STARTED
                 or stores.effect_attempts.get(original.identity) != attempt):
             raise OperationsRecordError(_ERROR)
+        if attempt.state.fence != fence:
+            from control_plane_kit_operations.execution_invocation_service import _BoundHandoffInvocations
+            if (type(handoff) is not _BoundHandoffInvocations or handoff.started.attempt != attempt
+                    or handoff.start.fence != request.claim.fence or handoff.start.intent != original.intent):
+                raise OperationsRecordError(_ERROR)
+            # This store runs in the same transaction as the fold. Rejoin the
+            # two independently owned fences here before issuing any proof.
+            marker, _, _, _ = handoff.service._runtime_history(stores, handoff,
+                handoff.marker.kind, None)
+            if marker.disposition.value != "admitted" or marker.outcome.value == "pending":
+                raise OperationsRecordError(_ERROR)
         read = _active_read(self._connection)
         if read is None:
             raise OperationsRecordError(_ERROR)
@@ -207,7 +218,7 @@ class ConfigurationCompletionStore:
             raise OperationsRecordError(_ERROR)
         EffectAttemptOutcomeRecord.__post_init__(outcome_record)
         expected = fold_effect_attempt(prepared.attempt.state, effect_outcome_transition(prepared.outcome),
-            fence=prepared.fence)
+            fence=prepared.attempt.state.fence)
         if outcome_record.attempt.state != expected:
             raise OperationsRecordError(_ERROR)
         record = _record(prepared.original.identity, outcome_record.workspace_id,
@@ -237,13 +248,14 @@ class ConfigurationCompletionStore:
               AND o.original_event_id=a.original_event_id AND o.original_event_ordinal=a.original_event_ordinal
               AND o.direct_event_id=a.latest_event_id AND o.direct_event_ordinal=a.latest_event_ordinal
               AND q.request_id=%s AND q.workspace_id=o.workspace_id AND q.status='claimed'
-              AND q.claim_worker_id=a.fence_worker_id AND q.claim_generation=a.fence_generation
+              AND q.claim_worker_id=%s AND q.claim_generation=%s
               AND r.status='running'
             LIMIT 1
             """, (*_key(record.identity), record.request_fingerprint, record.outcome_fingerprint,
-                terminal.state.status.value, prepared.fence.worker_id, prepared.fence.generation,
+                terminal.state.status.value, terminal.state.fence.worker_id, terminal.state.fence.generation,
                 record.original_event_id, record.original_event_ordinal, record.direct_event_id,
-                record.direct_event_ordinal, record.workspace_id, prepared.request.identity.request_id),
+                record.direct_event_ordinal, record.workspace_id, prepared.request.identity.request_id,
+                prepared.fence.worker_id, prepared.fence.generation),
             records=1, octets=1, cells=1, identities=4)
         if persisted != [(1,)]:
             raise OperationsRecordError(_ERROR)

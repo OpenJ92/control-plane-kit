@@ -653,6 +653,65 @@ class RunIdentityAdapterContractTests(unittest.TestCase):
 
 
 class CpkServerOperationsAdapterTests(unittest.TestCase):
+    def test_retirement_accepts_only_exact_bindings_and_redacts_uncertain_reply(self):
+        from unittest.mock import Mock
+
+        retirement = Mock()
+        retirement.retire.return_value = {"status": "retired"}
+        service = CpkServerApprovalService(RecordingService(), retirement=retirement)
+        original = {name: f"original-{name}" for name in ("request_id", "run_id", "plan_id", "approval_request_id")}
+        later = {name: f"later-{name}" for name in original}
+        request = RouteRequest(
+            surface="mcp", route_id="command.prepared-replacement-handoff.retire-competitor",
+            service_role=ControlPlaneServiceRole.APPROVAL,
+            path_parameters={"workspace_id": "workspace-a"},
+            payload={"original": original, "later": later, "idempotency_key": "retirement-a"},
+        )
+        self.assertEqual(service.handle(request), {"status": "retired"})
+        self.assertEqual(retirement.retire.call_args.kwargs, dict(request.payload))
+        self.assertEqual(retirement.retire.call_args.args[0].workspace_id, "workspace-a")
+        for patch in ({"later": {}}, {"original": {**original, "actor_id": "spoof"}},
+                      {"workspace_id": "other"}, {"later": {**later, "plan_id": None}}):
+            with self.subTest(patch=patch), self.assertRaises(CpkServerApplicationError) as raised:
+                service.handle(replace(request, payload={**request.payload, **patch}))
+            self.assertEqual(raised.exception.status, 400)
+        self.assertEqual(retirement.retire.call_count, 1)
+        retirement.retire.side_effect = OSError("private storage failure")
+        with self.assertRaises(CpkServerApplicationError) as raised:
+            service.handle(request)
+        self.assertEqual(raised.exception.status, 503)
+        self.assertIn("same retirement key", raised.exception.message)
+        self.assertIsNone(raised.exception.__context__)
+
+    def test_handoff_unavailable_outcome_preserves_replay_guidance(self):
+        from unittest.mock import Mock
+
+        handoff = Mock()
+        service = CpkServerApprovalService(RecordingService(), handoff=handoff)
+        request = RouteRequest(
+            surface="mcp", route_id="command.prepared-replacement-handoff.approve",
+            service_role=ControlPlaneServiceRole.APPROVAL,
+            path_parameters={"workspace_id": "workspace-a"},
+            payload={"run_id": "run-a", "activity_id": "activity-a", "attempt": 1,
+                     "dispatch_id": "dispatch-a", "proposal_fingerprint": "a" * 64,
+                     "idempotency_key": "approval-a",
+                     "next_worker_identity": worker_principal().identity.descriptor()},
+        )
+        for fault in (psycopg.OperationalError, OSError, RuntimeError):
+            handoff.approve.side_effect = fault("private connection diagnostics")
+            with self.subTest(fault=fault), self.assertRaises(CpkServerApplicationError) as raised:
+                service.handle(request)
+            self.assertEqual(raised.exception.status, 503)
+            self.assertIn("same approval key", raised.exception.message)
+            self.assertNotIn("private", raised.exception.message)
+            self.assertIsNone(raised.exception.__context__)
+        handoff.approve.reset_mock()
+        invalid = replace(request, payload={**request.payload, "attempt": "invalid"})
+        with self.assertRaises(CpkServerApplicationError) as raised:
+            service.handle(invalid)
+        self.assertEqual(raised.exception.status, 400)
+        handoff.approve.assert_not_called()
+
     def test_http_sample_intent_maps_both_operations_routes_and_rejects_malformed_presence(self):
         from control_plane_kit_operations import planning
         intent = getattr(planning, "HttpVerificationPlanningIntent", None)

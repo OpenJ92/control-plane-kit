@@ -292,6 +292,21 @@ class CommandParityContractTests(unittest.TestCase):
                     ApprovalPolicy.NOT_REQUIRED,
                 ),
                 (
+                    "prepared-replacement-handoff.approve", "command.prepared-replacement-handoff.approve",
+                    "approve_prepared_replacement_handoff", ControlPlaneServiceRole.APPROVAL,
+                    CommandIdempotencyPolicy.REQUIRED, ApprovalPolicy.DECIDES_APPROVAL,
+                ),
+                (
+                    "prepared-replacement-handoff.execute", "command.prepared-replacement-handoff.execute",
+                    "execute_prepared_replacement_handoff", ControlPlaneServiceRole.EXECUTION,
+                    CommandIdempotencyPolicy.REQUIRED, ApprovalPolicy.REQUIRES_CURRENT_APPROVAL,
+                ),
+                (
+                    "prepared-replacement-handoff.retire-competitor", "command.prepared-replacement-handoff.retire-competitor",
+                    "retire_competing_execution_approval", ControlPlaneServiceRole.APPROVAL,
+                    CommandIdempotencyPolicy.REQUIRED, ApprovalPolicy.DECIDES_APPROVAL,
+                ),
+                (
                     "product-descriptor.import",
                     "command.product.import",
                     "import_product_descriptor",

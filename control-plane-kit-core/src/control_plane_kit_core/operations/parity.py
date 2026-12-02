@@ -1072,6 +1072,7 @@ _OPERATOR_READ_PROJECTIONS = (
     ),
     ("read.products", "read.products", "list_registered_products", "RegisteredProductsReadResponse"),
     ("read.product-detail", "read.product-detail", "get_registered_product", "RegisteredProductDetailReadResponse"),
+    ("read.prepared-replacement-handoff", "read.prepared-replacement-handoff", "preview_prepared_replacement_handoff", "PreparedReplacementHandoffProposal"),
     ("read.product-topology-preview", "read.product-topology-preview", "preview_product_topology", "ProductTopologyPreviewResponse"),
     (
         "read.secret-providers",
@@ -1408,6 +1409,21 @@ _OPERATOR_COMMANDS = (
         "PrepareDeploymentProgramRequest",
         "DeploymentPreparationResponse",
         ApprovalPolicy.SUBMITS_FOR_APPROVAL,
+    ),
+    (
+        "prepared-replacement-handoff.approve", "command.prepared-replacement-handoff.approve",
+        "approve_prepared_replacement_handoff", ControlPlaneServiceRole.APPROVAL,
+        "ApprovePreparedReplacementHandoff", "PreparedReplacementHandoffReceipt", ApprovalPolicy.DECIDES_APPROVAL,
+    ),
+    (
+        "prepared-replacement-handoff.execute", "command.prepared-replacement-handoff.execute",
+        "execute_prepared_replacement_handoff", ControlPlaneServiceRole.EXECUTION,
+        "ExecutePreparedReplacementHandoff", "ExecutionRunResponse", ApprovalPolicy.REQUIRES_CURRENT_APPROVAL,
+    ),
+    (
+        "prepared-replacement-handoff.retire-competitor", "command.prepared-replacement-handoff.retire-competitor",
+        "retire_competing_execution_approval", ControlPlaneServiceRole.APPROVAL,
+        "RetireCompetingExecutionApproval", "CompetingExecutionRetirementReceipt", ApprovalPolicy.DECIDES_APPROVAL,
     ),
     (
         "approval.decide",

@@ -304,6 +304,29 @@ class PostgresActivityHistoryStore:
             self._connection.execute(query, values)
         return record
 
+    def prepared_handoff_action(self, action_id: str) -> OperationActionRecord | None:
+        """Read at most the single dispatch-linked receipt; reject oversized evidence."""
+        from .configuration_evidence import _active_read
+        if (read := _active_read(self._connection)) is not None:
+            names = ("action_id", "session_id", "ordinal", "action_type", "actor_id",
+                     "payload", "created_at", "idempotency_key", "intent_fingerprint")
+            columns = tuple((name, "json" if name == "payload" else "int" if name == "ordinal"
+                else "time" if name == "created_at" else "text", 16384 if name == "payload" else 2048)
+                for name in names)
+            rows = read.bounded_rows("cpk_operation_actions", columns, "action_id=%s", (action_id,))
+            return None if not rows else _action_record(rows[0])
+        row = self._connection.execute(
+            "SELECT action_id, session_id, ordinal, action_type, actor_id, "
+            "CASE WHEN octet_length(payload::text) <= 16384 THEN payload END, "
+            "created_at, idempotency_key, intent_fingerprint FROM cpk_operation_actions WHERE action_id=%s",
+            (action_id,),
+        ).fetchone()
+        if row is None:
+            return None
+        if row[5] is None:
+            raise OperationsRecordError("replacement handoff receipt is oversized")
+        return _action_record(row)
+
     def action_for_idempotency(
         self,
         session_id: str,

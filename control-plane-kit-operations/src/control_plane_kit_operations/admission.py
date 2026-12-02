@@ -282,11 +282,15 @@ class ExecutionAdmissionCommandService:
                 )
             if plan.session_id != command.session_id:
                 raise ExecutionAdmissionConflict("plan belongs to another session")
+            from control_plane_kit_operations.plan_derivation import PlanDerivationProfile
+            if plan.derivation_profile is PlanDerivationProfile.RETAINED_IMAGE_DECLARED_CHECKS_V1:
+                from control_plane_kit_operations.competing_execution_retirement import load_retirement
+                if load_retirement(stores, approval.request_id) is not None:
+                    raise ExecutionAdmissionConflict("execution authority for this approval was retired")
             if plan.status is not ActivityPlanStatus.PLANNED:
                 raise ExecutionAdmissionConflict(
                     "only planned activity plans may be admitted"
                 )
-            from control_plane_kit_operations.plan_derivation import PlanDerivationProfile
             from control_plane_kit_operations.http_sample_execution import requires_http_sample_execution
             if requires_http_sample_execution(plan):
                 from control_plane_kit_operations.runtime_adapter_registration import require_http_sample_execution_support

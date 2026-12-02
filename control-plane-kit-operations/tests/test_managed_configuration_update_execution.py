@@ -28,7 +28,7 @@ class ManagedConfigurationUpdateExecutionTests(chain.ManagedApplicationFixture):
             for value in node.configuration_artifacts
         )))
 
-    async def prepare_content(self, *, prepare_only=False):
+    async def prepare_content(self, *, prepare_only=False, lease_seconds=1800):
         # Image subclasses select the new profile; content retains the exact V1 law.
         expected_profile = (self.expected_derivation_profile()
             if hasattr(self, "expected_derivation_profile") else PlanDerivationProfile.MANAGED_UPDATE_V1)
@@ -84,7 +84,7 @@ class ManagedConfigurationUpdateExecutionTests(chain.ManagedApplicationFixture):
                 "idempotency_key": "admit-content"})
         claimed = await self.invoke("command.run.claim", ControlPlaneServiceRole.LIFECYCLE,
             path={"workspace_id": "workspace-a", "run_id": admitted["execution_request_id"]},
-            principal=self.worker, payload={"lease_duration_seconds": 1800, "idempotency_key": "claim-content"})
+            principal=self.worker, payload={"lease_duration_seconds": lease_seconds, "idempotency_key": "claim-content"})
         self.update_run, self.update_generation = claimed["run_id"], claimed["claim_generation"]
         await self.invoke("command.run.start", ControlPlaneServiceRole.EXECUTION,
             path={"workspace_id": "workspace-a", "run_id": self.update_run}, principal=self.worker,

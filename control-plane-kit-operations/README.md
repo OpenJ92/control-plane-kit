@@ -18,6 +18,52 @@ limit. A lookup must fit both budgets when it participates in a command.
 The package is pre-alpha. Its durable boundaries and tests are substantial, but
 recovery, fencing, and executable-program hardening remain active roadmap work.
 
+### Continuing a pending managed image replacement
+
+A workspace reader can request a handoff proposal for the original run, activity,
+attempt, prepared Docker dispatch ID, and intended successor worker. Operations
+checks the expired lease against PostgreSQL time, the saved plan and graph pins,
+the retained predecessor, protected configuration, active registrations, and the
+worker's workspace permission. A newer workspace approval or execution request
+can stop the handoff even when its graph pins match.
+
+If two approved executions target the same replacement, an operator can use
+`command.prepared-replacement-handoff.retire-competitor`. Supply the workspace
+in the route, an idempotency key, and two bindings named `original` and `later`.
+Each binding has `plan_id`, `approval_request_id`, `request_id` and `run_id`.
+The operator needs current approval authority for both plans. Both worker
+leases must have expired, the original dispatch must still be planned, and
+the later run's effects must be fully accounted for as completed observations.
+
+The receipt records which request the operator kept and which approval can no
+longer authorize execution. The later request becomes `abandoned`. Its run can
+still display `running` as the last state recorded by the worker. Use the
+request disposition and retirement receipt to interpret that history. Repeating
+the command with the same key and identity retrieves the receipt. Request a
+fresh handoff proposal for the original activity before approving a successor.
+
+An operator with the original plan's approval scope can approve that exact
+proposal. Operations records the original and successor generations together and
+advances the lease in the same transaction. Repeating the approval with the
+same identity and request key retrieves the decision after a lost reply.
+The successor authenticates as itself and uses its current permissions to resolve
+the approved material versions and request the original dispatch slot. An
+already admitted slot calls for provider observation. Its owner may already
+have sent the command to Docker.
+
+After transfer, keep the handoff receipt and original dispatch ID. If the
+successor loses its reply, use those IDs to inspect the execution history and
+the original permit. A second proposal can report that the original worker
+changed. That message alone cannot establish whether Docker received the call.
+One handoff assigns one successor generation. If that successor also loses
+its lease, a third worker needs a separate recovery decision.
+
+The Operations entry points are `read.prepared-replacement-handoff`,
+`command.prepared-replacement-handoff.approve`, and
+`command.prepared-replacement-handoff.execute`. Installing process adapters
+that expose those operations is a separate release step.
+
+
 ## Operator Program
 
 Operations owns the durable spine:

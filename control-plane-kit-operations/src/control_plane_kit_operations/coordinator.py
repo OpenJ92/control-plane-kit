@@ -139,7 +139,7 @@ from control_plane_kit_core.node_health_read_results import NodeHealthReadOutcom
 from control_plane_kit_core.receiver_health_read_results import ReceiverHealthReadResult
 from control_plane_kit_operations.health_effect_attempt_start import StartHealthEffectAttempt
 from control_plane_kit_operations.execution_invocation_service import (
-    BoundExecutionInvocations, ExecutionInvocationService, _BoundOrdinaryVerificationInvocations,
+    BoundExecutionInvocations, ExecutionInvocationService, _BoundOrdinaryVerificationInvocations, _BoundHandoffInvocations,
 )
 from control_plane_kit_operations.execution_invocations import (
     ExecutionInvocationControlError, ExecutionInvocationDenied, ExecutionInvocationPlanned,
@@ -861,6 +861,12 @@ class RuntimeInterpreterDispatcher:
             if type(invocations) is _BoundOrdinaryVerificationInvocations:
                 request, invocations = invocations.service.authorize_ordinary_verification(
                     invocations, request, self.secret_use_authorizer)
+            elif type(invocations) is _BoundHandoffInvocations:
+                original = runtime_effect_request_for_intent(invocations.start.intent,
+                    effect_id=invocations.marker.original_event_id, secret_resolution_grants=())
+                if request != original:
+                    raise ExecutionInvocationConflict()
+                request = replace(request, secret_resolution_grants=invocations.resolution_grants)
             else:
                 request = self._authorize_secret_resolutions(
                     context, request, authority=authority,
@@ -1155,6 +1161,98 @@ class ExecutionCoordinator:
                     phase="execution-invocation", preparation_exit_acknowledged=True)
             status = self._record_preparation_failure(command.execution, self._managed_provenance(command), failure)
         raise ExecutionCommandPreparationFailure(failure.category, diagnostic_status=status, phase=failure.phase)
+
+    async def execute_handoff(self, command: ExecuteManagedActivityRun, *,
+                              original_dispatch_id: str, handoff_id: str) -> ExecutionCoordinatorResult:
+        """Continue only the named pending replacement, under its linked successor."""
+        from ._configuration_preparation import _configuration_accounting
+        from .postgres.configuration_evidence import _joined_read
+        from .prepared_replacement_handoff_approval import load_handoff
+        from .prepared_runtime_invocations import handoff_dispatch_command_key, require_handoff_worker
+
+        provenance = self._managed_provenance(command)
+        execution = command.execution
+        if (type(command) is not ExecuteManagedActivityRun or type(self._permission_policy) is not CurrentWorkspaceEffectPolicy
+                or execution.max_effects != 1 or execution.idempotency_key.value != handoff_dispatch_command_key(handoff_id)):
+            raise ExecutionCoordinatorDenied("linked replacement requires one authorized worker command")
+        with _configuration_accounting(execution.run_id, active=True):
+            with self._unit_of_work_factory() as uow, _joined_read(uow.stores.connection):
+                stores = uow.stores
+                link = load_handoff(stores, original_dispatch_id)
+                if link is None or link["handoff_id"] != handoff_id or link["run_id"] != execution.run_id:
+                    raise ExecutionCoordinatorDenied("linked replacement approval is unavailable")
+                request, run = _locked_request_and_run(stores, execution)
+                identity = EffectAttemptIdentity(RunId(run.run_id), link["activity_id"], link["attempt"])
+                attempt = stores.effect_attempts.get(identity)
+                original = stores.effect_attempt_intents.get(identity)
+                marker = stores.execution.original_final_invocation(identity,
+                    original_event_id=attempt.original_start_event.event_id,
+                    request_fingerprint=attempt.state.request_fingerprint,
+                    kind=ExecutionInvocationKind.PREPARED_RUNTIME_DISPATCH)
+                if marker is None or marker.invocation_id != original_dispatch_id:
+                    raise ExecutionCoordinatorConflict("original dispatch is unavailable")
+                require_handoff_worker(link, handoff_id=handoff_id, marker=marker, request_id=request.identity.request_id,
+                    plan_id=run.plan_id, original_fence=attempt.state.fence, next_fence=execution.fence,
+                    subject=command.context.principal.identity, command_key=execution.idempotency_key.value)
+                authority = stores.runtime_authorities.get_registration(marker.workspace_id,
+                    original.intent.authority_ref, marker.runtime_registration_id)
+                profile = prepared_runtime_invocation_profile(original.intent, original_event_id=marker.original_event_id,
+                    runtime_authority=authority)
+                scopes = ((PolicyScope.EXECUTION_OPERATE, PolicyScope.SECRET_PROVIDER_USE) if profile.required_uses
+                    else (PolicyScope.EXECUTION_OPERATE,))
+                decision = self._permission_policy.evaluate_in_unit_of_work(uow, command.context, required_scopes=scopes)
+                if not decision.allowed:
+                    raise ExecutionCoordinatorDenied("current worker authorization is required")
+            replay = self._admit_command(execution, provenance, linked_handoff=handoff_id)
+            if replay is not None:
+                return replay
+            with self._unit_of_work_factory() as uow, _joined_read(uow.stores.connection):
+                stores = uow.stores
+                request, run = _locked_request_and_run(stores, execution)
+                (plan, base, desired), events, read = stores.configuration_preparation._snapshot(request, run)
+                activity = plan.plan.activity(original.intent.activity_id)
+                projection = project_activity_journal(plan.plan, activity_journal_events(events))
+                schedule = derive_schedule(plan.plan, projection.state)
+                if (projection.uncertain or schedule.failed or tuple(item.activity_id for item in schedule.running)
+                        != (activity.activity_id,) or original.intent.retained_image_predecessor is None
+                        or attempt.state.status is not EffectAttemptStatus.STARTED or attempt.state.recovery_decision is not None
+                        or not self._runtime_profile_ready(original.intent)):
+                    raise ExecutionCoordinatorConflict("original replacement is not available for continuation")
+                material = stores.configuration_preparation._material(stores, request, run, activity, read)
+                fresh, _ = stores.configuration_preparation._proposal(stores, identity, material, activity, read)
+                if fresh != original.intent:
+                    raise ExecutionCoordinatorConflict("replacement material differs from the approved original")
+                realization = ActivityRealizationContext(activity, request, run, plan, base, desired,
+                    registered_products=material.registered_products, authority=execution.authority, fence=execution.fence,
+                    intent_event=attempt.original_start_event, image_pull_authorities=material.image_pull_authorities,
+                    runtime_authorities=material.runtime_authorities, runtime_authority_deliveries=material.runtime_authority_deliveries,
+                    ingress_authorities=material.ingress_authorities, ingress_resources=material.ingress_resources,
+                    generated_ingress_secrets=material.generated_ingress_secrets)
+            reference = ExecutionCommandReference(execution.run_id, execution.idempotency_key.value,
+                _execution_command_fingerprint(execution, provenance))
+            transition = EffectAttemptTransition(EffectAttemptTransitionKind.STARTED, identity,
+                request_fingerprint=original.request_fingerprint)
+            start = StartEffectAttempt(request.identity.request_id, transition, original.intent,
+                execution.authority, execution.fence)
+            bound = self._invocation_service.bind_handoff(command_context=EffectCommandContext(command.context, reference),
+                start=start, attempt=attempt, dispatch_id=original_dispatch_id, handoff_id=handoff_id)
+            effect = runtime_effect_request_for_intent(original.intent,
+                effect_id=attempt.original_start_event.event_id, secret_resolution_grants=())
+            # The interpreter rechecks predecessor ownership and consumes the same
+            # marker. No database transaction spans its call to the external runtime.
+            result = self._adapter.execute_runtime(realization, effect, invocations=bound)
+            final = self._invocation_service.inspect_runtime_dispatch(bound)
+            if final.disposition is not ExecutionInvocationDisposition.ADMITTED or final.outcome in (
+                    None, ExecutionInvocationOutcome.PENDING):
+                raise ExecutionInvocationConflict(final.invocation_id)
+            result = _admit_runtime_result(effect, _admit_managed_installation_result(realization, effect, result))
+            outcome = ExecutionEffectOutcome(identity, original.request_fingerprint, result)
+            fold = FoldEffectAttempt(request.identity.request_id, effect_outcome_transition(outcome),
+                execution.authority, execution.fence, failure=effect_outcome_failure(outcome), outcome=outcome)
+            self._fold_service.execute_handoff(fold, bound)
+            observed = self._classify_current(self._load_context(execution), 1)
+            self._complete_command(execution, observed, provenance)
+            return observed
 
     def _record_preparation_failure(self, command, provenance, failure):
         if not failure.preparation_exit_acknowledged:
@@ -1748,6 +1846,7 @@ class ExecutionCoordinator:
         managed_intent: ManagedExecutionCommandIntent | None = None,
         *,
         admit: bool = True,
+        linked_handoff: str | None = None,
     ) -> ExecutionCoordinatorResult | None:
         fingerprint = _execution_command_fingerprint(command, managed_intent)
         with self._unit_of_work_factory() as unit_of_work:
@@ -1764,6 +1863,18 @@ class ExecutionCoordinator:
                 command.idempotency_key.value,
                 for_update=True,
             )
+            # Keep replay of historical ordinary receipts, including a matching
+            # legacy key. Newly issued handoff keys belong only to the linked action.
+            import re
+            dedicated = re.fullmatch(r"handoff-([0-9a-f]{64})", command.idempotency_key.value)
+            if dedicated is not None:
+                from .prepared_replacement_handoff_approval import load_handoff
+                link = load_handoff(stores, dedicated.group(1))
+                if ((linked_handoff is None and (link is not None or receipt is None))
+                        or (linked_handoff is not None and (link is None or link["handoff_id"] != linked_handoff))):
+                    raise ExecutionCoordinatorDenied("replacement handoff command belongs to its approved action")
+            elif linked_handoff is not None:
+                raise ExecutionCoordinatorDenied("replacement handoff command key is invalid")
             if receipt is not None:
                 if receipt.intent_fingerprint != fingerprint:
                     raise ExecutionCoordinatorConflict(

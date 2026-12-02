@@ -178,6 +178,7 @@ class AdapterParityContractTests(unittest.TestCase):
                     "list_plan_runs",
                     "PlanRunsReadResponse",
                 ),
+                ("read.prepared-replacement-handoff", "read.prepared-replacement-handoff", "preview_prepared_replacement_handoff", "PreparedReplacementHandoffProposal"),
                 ("read.product-detail", "read.product-detail", "get_registered_product", "RegisteredProductDetailReadResponse"),
                 ("read.product-topology-preview", "read.product-topology-preview", "preview_product_topology", "ProductTopologyPreviewResponse"),
                 ("read.products", "read.products", "list_registered_products", "RegisteredProductsReadResponse"),
