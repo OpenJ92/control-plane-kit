@@ -408,7 +408,7 @@ class ManagedSelectedUpdateExecutionTests(chain.ManagedApplicationFixture):
         self.assertEqual({binding.source.identity.activity_id for binding in configuration.bindings},
             {update.activity_id.value})
 
-    async def test_interrupted_retained_replacement_keeps_its_original_planned_dispatch(self):
+    async def interrupt_retained_replacement(self, *, lease_seconds=1800):
         from control_plane_kit_core.operations import EffectAttemptIdentity
         from control_plane_kit_core.runtime_effect_observation import (
             runtime_effect_intent_for_request, runtime_effect_intent_fingerprint,
@@ -416,7 +416,7 @@ class ManagedSelectedUpdateExecutionTests(chain.ManagedApplicationFixture):
         from control_plane_kit_operations.execution_invocations import ExecutionInvocationConflict, ExecutionInvocationKind
 
         self.configure_retained_access(qualified_original=True)
-        await self.prepare_content()
+        await self.prepare_content(lease_seconds=lease_seconds)
         incarnation = self.runtime.containers["api"]
         interrupted = []
 
@@ -454,6 +454,56 @@ class ManagedSelectedUpdateExecutionTests(chain.ManagedApplicationFixture):
         self.assertTrue(claims)
         self.assertEqual(tuple(self.runtime.calls), self.origin_calls)
         self.assertEqual(self.runtime.containers["api"], incarnation)
+
+        return marker
+
+    async def test_interrupted_retained_replacement_keeps_its_original_planned_dispatch(self):
+        await self.interrupt_retained_replacement()
+
+    async def test_expired_pending_replacement_offers_an_inspectable_handoff_for_worker_b(self):
+        import asyncio
+        from control_plane_kit_core.policies import PolicyScope
+        from time import monotonic
+        from control_plane_kit_core.identity import AuthenticatedPrincipal
+        from control_plane_kit_operations import GrantWorkspacePermissions, IdempotencyKey
+        from tests.test_cpk_server_adapters import operator_principal
+
+        marker = await self.interrupt_retained_replacement(lease_seconds=180)
+        successor = replace(self.worker.identity, subject_id="worker-b")
+        self.admin_policy = replace(self.admin_policy, known_identities=(*self.admin_policy.known_identities, successor))
+        from control_plane_kit_operations import WorkspacePermissionCommandService, WorkspaceContextResolver
+        from uuid import uuid4
+        permissions = WorkspacePermissionCommandService(self.unit_of_work, administration_policy=self.admin_policy,
+            clock=chain.now, id_factory=lambda: uuid4().hex)
+        permissions.grant(GrantWorkspacePermissions(self.admin_context, marker.workspace_id, successor,
+            (PolicyScope.EXECUTION_OPERATE,), 0, IdempotencyKey("grant-worker-b")))
+        resolved = WorkspaceContextResolver(self.unit_of_work, installation_id=self.installation).resolve(
+            AuthenticatedPrincipal(successor), marker.workspace_id)
+        self.assertIn(PolicyScope.EXECUTION_OPERATE, resolved.granted_scopes)
+        with self.unit_of_work() as uow:
+            run = uow.stores.execution.get_run(marker.command.run_id)
+        deadline = monotonic() + 185
+        while True:
+            with self.unit_of_work() as uow:
+                observed = uow.stores.execution.observe_request_lease_for_update(run.admission.request_id)
+            if observed.expired:
+                break
+            self.assertLess(monotonic(), deadline)
+            await asyncio.sleep(0.5)
+        self.assertEqual(observed.request.claim.fence.worker_id, self.worker.identity.subject_id)
+        before = self.durable_snapshot(), tuple(self.runtime.calls)
+        try:
+            proposal = await self.invoke("read.prepared-replacement-handoff",
+                ControlPlaneServiceRole.READS, path={"workspace_id": marker.workspace_id},
+                payload={"run_id": marker.command.run_id, "activity_id": marker.activity_id,
+                    "attempt": marker.attempt, "dispatch_id": marker.invocation_id, "next_worker_id": successor.subject_id},
+                principal=operator_principal(scopes=(PolicyScope.INSTANCE_WORKSPACE_READ,)))
+        except CpkServerApplicationError as error:
+            self.fail(f"eligible pending replacement has no handoff proposal: {error.status} {error.message}")
+        self.assertEqual(proposal["status"], "approval-required")
+        self.assertEqual(proposal["original_dispatch_id"], marker.invocation_id)
+        self.assertEqual(proposal["next_worker_id"], successor.subject_id)
+        self.assertEqual((self.durable_snapshot(), tuple(self.runtime.calls)), before)
 
     async def test_retained_access_replacement_requires_original_runtime_registration_proof(self):
         from control_plane_kit_operations.coordinator import ExecutionCommandPreparationFailure
