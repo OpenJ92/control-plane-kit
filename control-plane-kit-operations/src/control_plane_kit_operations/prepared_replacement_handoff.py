@@ -46,7 +46,7 @@ def _target(stores, read, workspace_id, run_id):
     latest = stores.execution.get_latest_run_for_request(request.identity.request_id)
     _require(session.workspace_id == workspace_id and session.status is OperationSessionStatus.OPEN
              and run.plan_id == plan.plan_id
-             and latest.run_id == run_id and run.status is ActivityRunStatus.RUNNING
+             and request.claim is not None and latest.run_id == run_id and run.status is ActivityRunStatus.RUNNING
              and plan.status is ActivityPlanStatus.PLANNED, "run or plan is no longer current")
     pins = (workspace.current_graph_id, workspace.current_realized_projection_id,
             workspace.desired_graph_id, workspace.desired_realized_projection_id, workspace.desired_graph_revision)
@@ -62,9 +62,24 @@ def _target(stores, read, workspace_id, run_id):
         "JOIN cpk_approval_decisions d ON d.request_id=a.request_id "
         "JOIN cpk_operation_sessions s ON s.session_id=a.session_id WHERE s.workspace_id=%s "
         "AND a.plan_id IS NOT NULL AND a.request_id<>%s AND d.decision='approved' AND d.decided_at >= %s) "
-        "AS competitors ORDER BY at DESC, kind DESC, id LIMIT 1",
+        "AS competitors ORDER BY at DESC, kind DESC, id LIMIT 2",
         (workspace_id, request.identity.request_id, request.requested_at, workspace_id,
-         approval.request_id, decision.decided_at), records=1, octets=208, cells=2)
+         approval.request_id, decision.decided_at), records=2, octets=416, cells=2)
+    # A retirement applies to exactly one competing approval. A separately
+    # admitted request or approval still blocks, including on identical pins.
+    if rows and rows[0][0] == "approval" and rows[0][1] is not None:
+        from control_plane_kit_operations.competing_execution_retirement import load_retirement
+        receipt = load_retirement(stores, rows[0][1])
+        expected = dict(run_id=run_id, request_id=request.identity.request_id,
+                        plan_id=plan.plan_id, approval_request_id=approval.request_id)
+        if (receipt is not None and receipt["workspace_id"] == workspace_id and receipt["original"] == expected
+                and receipt["original_decision_id"] == decision.decision_id):
+            retired = stores.execution.get_request(receipt["later"]["request_id"])
+            if (retired.status.value == "abandoned" and retired.claim is None
+                    and retired.identity.workspace_id == workspace_id and retired.identity.session_id == receipt["session_id"]
+                    and retired.approval_request_id == rows[0][1] and retired.approval_decision_id == receipt["later_decision_id"]
+                    and retired.identity.plan_id == receipt["later"]["plan_id"]):
+                rows = rows[1:]
     if rows:
         kind, competing_id = rows[0]
         raise HandoffIneligible("competing approval or request", competing_kind=kind, competing_id=competing_id)

@@ -196,6 +196,14 @@
       "session_rule": "requires OPEN after lock; immutable request linkage may locate the session before locking"
     },
     {
+      "command": "retire-competing-execution",
+      "service": "CompetingExecutionRetirementService.retire",
+      "writer": "competing_execution_retirement.py:CompetingExecutionRetirementService.retire",
+      "source": "competing_execution_retirement.py",
+      "roles": ["command-identity", "session-lifecycle", "workspace-graph", "dependent-truth", "action-ordinal"],
+      "session_rule": "serialize the later session action identity and receiver lifecycle, lock both requests and runs in recovery order, then recheck the sessions, workspace target, approvals, leased workers and service evidence. Fresh retirement abandons the later fence and appends the linked decision atomically. Exact replay requires current authority."
+    },
+    {
       "command": "approve-prepared-replacement-handoff",
       "service": "PreparedReplacementHandoffApprovalService.approve",
       "writer": "prepared_replacement_handoff_approval.py:PreparedReplacementHandoffApprovalService.approve",

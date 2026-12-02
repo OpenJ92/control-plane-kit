@@ -1421,6 +1421,11 @@ _OPERATOR_COMMANDS = (
         "ExecutePreparedReplacementHandoff", "ExecutionRunResponse", ApprovalPolicy.REQUIRES_CURRENT_APPROVAL,
     ),
     (
+        "prepared-replacement-handoff.retire-competitor", "command.prepared-replacement-handoff.retire-competitor",
+        "retire_competing_execution_approval", ControlPlaneServiceRole.APPROVAL,
+        "RetireCompetingExecutionApproval", "CompetingExecutionRetirementReceipt", ApprovalPolicy.DECIDES_APPROVAL,
+    ),
+    (
         "approval.decide",
         "command.approval.decide",
         "decide_approval",

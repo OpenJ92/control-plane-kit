@@ -27,6 +27,21 @@ the retained predecessor, protected configuration, active registrations, and the
 worker's workspace permission. A newer workspace approval or execution request
 can stop the handoff even when its graph pins match.
 
+If two approved executions target the same replacement, an operator can use
+`command.prepared-replacement-handoff.retire-competitor`. Supply the workspace
+in the route, an idempotency key, and two bindings named `original` and `later`.
+Each binding has `plan_id`, `approval_request_id`, `request_id` and `run_id`.
+The operator needs current approval authority for both plans. Both worker
+leases must have expired, the original dispatch must still be planned, and
+the later run's effects must be fully accounted for as completed observations.
+
+The receipt records which request the operator kept and which approval can no
+longer authorize execution. The later request becomes `abandoned`. Its run can
+still display `running` as the last state recorded by the worker. Use the
+request disposition and retirement receipt to interpret that history. Repeating
+the command with the same key and identity retrieves the receipt. Request a
+fresh handoff proposal for the original activity before approving a successor.
+
 An operator with the original plan's approval scope can approve that exact
 proposal. Operations records the original and successor generations together and
 advances the lease in the same transaction. Repeating the approval with the

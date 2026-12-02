@@ -36,6 +36,7 @@ EXPECTED_COMMANDS = {
     "transition-run",
     "record-recovery-decision",
     "approve-prepared-replacement-handoff",
+    "retire-competing-execution",
     "retry-failed-activity-run",
     "begin-compensation",
     "advance-current-graph",

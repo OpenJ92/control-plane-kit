@@ -957,6 +957,12 @@ def operator_command_http_routes() -> tuple[HttpApiRouteContract, ...]:
                 "ApprovePreparedReplacementHandoff", "PreparedReplacementHandoffReceipt",
             ),
             (
+                "command.prepared-replacement-handoff.retire-competitor",
+                "/workspaces/{workspace_id}/prepared-replacement-handoffs/retire-competitor",
+                ControlPlaneServiceRole.APPROVAL, HttpAuthScope.APPROVAL_DECIDE, HttpOperationSafety.COMMAND,
+                "RetireCompetingExecutionApproval", "CompetingExecutionRetirementReceipt",
+            ),
+            (
                 "command.prepared-replacement-handoff.execute",
                 "/workspaces/{workspace_id}/runs/{run_id}/prepared-replacement-handoffs/execute",
                 ControlPlaneServiceRole.EXECUTION, HttpAuthScope.EXECUTION_RUN, HttpOperationSafety.COMMAND,

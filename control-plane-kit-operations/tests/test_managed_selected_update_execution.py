@@ -486,16 +486,15 @@ class ManagedSelectedUpdateExecutionTests(LifecycleLockFixture, chain.ManagedApp
         with self.unit_of_work() as uow:
             self.assertEqual(uow.stores.execution.command_invocation(marker.command, marker.invocation_id), marker)
 
-    async def test_linked_handoff_refuses_a_separately_approved_plan_on_identical_pins(self):
+    async def admit_competing_plan(self, marker, *, label="second", check_refusals=True):
         from control_plane_kit_core.policies import PolicyScope
         from tests.test_cpk_server_adapters import operator_principal
 
-        marker = await self.interrupt_retained_replacement()
         workspace = {"workspace_id": marker.workspace_id}
         session = await self.invoke("command.operation-session.start", ControlPlaneServiceRole.LIFECYCLE,
-            path=workspace, payload={"title": "Second approval on the same target", "idempotency_key": "second-session"})
+            path=workspace, payload={"title": "Second approval on the same target", "idempotency_key": f"{label}-session"})
         plan = await self.invoke("command.deployment.plan", ControlPlaneServiceRole.PLANNING,
-            path=workspace, payload={"session_id": session["session_id"], "idempotency_key": "second-plan",
+            path=workspace, payload={"session_id": session["session_id"], "idempotency_key": f"{label}-plan",
                 "expected_current_graph_id": self.record.base_graph_id,
                 "expected_desired_graph_id": self.record.desired_graph_id,
                 "expected_current_realized_projection_id": self.record.base_realized_projection_id,
@@ -510,20 +509,152 @@ class ManagedSelectedUpdateExecutionTests(LifecycleLockFixture, chain.ManagedApp
                 self.assertEqual(getattr(second, field), getattr(self.record, field))
         path = {**workspace, "plan_id": plan["plan_id"]}
         approval = await self.invoke("command.approval.request", ControlPlaneServiceRole.APPROVAL,
-            path=path, payload={"session_id": session["session_id"], "idempotency_key": "second-request"})
+            path=path, payload={"session_id": session["session_id"], "idempotency_key": f"{label}-request"})
         requests = self.rows("cpk_execution_requests")
         await self.invoke("command.approval.decide", ControlPlaneServiceRole.APPROVAL,
             path={**workspace, "approval_id": approval["request_id"]}, payload={"session_id": session["session_id"],
-                "decision": "approved", "idempotency_key": "second-approval"},
+                "decision": "approved", "idempotency_key": f"{label}-approval"},
             principal=operator_principal(subject_id="manager-a", scopes=(PolicyScope.PLAN_APPROVE,)))
         self.assertEqual(self.rows("cpk_execution_requests"), requests)
-        await self.assert_handoff_refusal(marker, "competing",
-            competing_record={"kind": "approval", "id": approval["request_id"]})
+        if check_refusals:
+            await self.assert_handoff_refusal(marker, "competing",
+                competing_record={"kind": "approval", "id": approval["request_id"]})
         admission = await self.invoke("command.deployment.admit", ControlPlaneServiceRole.ADMISSION,
             path=path, payload={"session_id": session["session_id"], "approval_request_id": approval["request_id"],
-                                "readiness": [], "idempotency_key": "second-admit"})
+                                "readiness": [], "idempotency_key": f"{label}-admit"})
+        if check_refusals:
+            await self.assert_handoff_refusal(marker, "competing",
+                competing_record={"kind": "request", "id": admission["execution_request_id"]})
+
+        return session, plan, approval, admission
+
+    async def test_linked_handoff_refuses_a_separately_approved_plan_on_identical_pins(self):
+        marker = await self.interrupt_retained_replacement()
+        await self.admit_competing_plan(marker)
+
+    async def test_retiring_exact_competitor_fences_execution_and_preserves_both_histories(self):
+        import asyncio
+        from control_plane_kit_core.identity import AuthenticatedPrincipal, PrincipalKind
+        from control_plane_kit_core.policies import PolicyScope
+        import control_plane_kit_operations as operations
+        from uuid import uuid4
+
+        from control_plane_kit_operations.admission import ExecutionAdmissionConflict
+        from control_plane_kit_operations.coordinator import ExecutionCoordinatorError
+        from control_plane_kit_operations.lifecycle import RunLifecycleConflict
+        from control_plane_kit_operations.competing_execution_retirement import CompetingExecutionRetirementService, load_retirement
+        marker = await self.interrupt_retained_replacement(lease_seconds=180)
+        workspace = {"workspace_id": marker.workspace_id}
+        session, plan, approval, admission = await self.admit_competing_plan(marker)
+        claimed = await self.invoke("command.run.claim", ControlPlaneServiceRole.LIFECYCLE,
+            path=dict(workspace, run_id=admission["execution_request_id"]), principal=self.worker,
+            payload={"lease_duration_seconds": 120, "idempotency_key": "claim-later"})
+        later_run = dict(workspace, run_id=claimed["run_id"])
+        await self.invoke("command.run.start", ControlPlaneServiceRole.EXECUTION, path=later_run,
+            principal=self.worker, payload={"claim_generation": claimed["claim_generation"], "idempotency_key": "start-later"})
+        from control_plane_kit_core.planning.management_observations import ObserveManagementBootstrap, ObserveNodeHealth
+        self.health.responses.append(chain.NativeConnectionOutcome.CONNECTED)
+        completed = []
+        for number, activity in enumerate(self.record.plan.activities):
+            if type(activity.operation) not in (ObserveManagementBootstrap, ObserveNodeHealth):
+                break
+            await self.invoke("command.deployment.execute", ControlPlaneServiceRole.EXECUTION, path=later_run,
+                principal=self.worker, payload={"claim_generation": claimed["claim_generation"],
+                "max_effects": 1, "idempotency_key": f"observe-later-{number}"})
+            completed.append(activity.activity_id.value)
+        self.assertTrue(completed)
+        def binding(stores, run_id):
+            run = stores.execution.get_run(run_id)
+            request = stores.execution.get_request(run.admission.request_id)
+            return dict(run_id=run_id, request_id=request.identity.request_id,
+                        approval_request_id=request.approval_request_id, plan_id=run.plan_id)
+        with self.unit_of_work() as uow:
+            original = binding(uow.stores, marker.command.run_id)
+            later = binding(uow.stores, claimed["run_id"])
+        owner = CompetingExecutionRetirementService(self.unit_of_work)
+        actor = replace(self.worker.identity, subject_id="retirement-supervisor", kind=PrincipalKind.OPERATOR)
+        successor = replace(self.worker.identity, subject_id="worker-b")
+        policy = replace(self.admin_policy, known_identities=(*self.admin_policy.known_identities, actor, successor))
+        permissions = operations.WorkspacePermissionCommandService(self.unit_of_work,
+            administration_policy=policy, clock=chain.now, id_factory=lambda: uuid4().hex)
+        permissions.grant(operations.GrantWorkspacePermissions(self.admin_context, marker.workspace_id,
+            actor, (PolicyScope.PLAN_APPROVE,), 0, operations.IdempotencyKey("grant-supervisor")))
+        permissions.grant(operations.GrantWorkspacePermissions(self.admin_context, marker.workspace_id,
+            successor, (PolicyScope.EXECUTION_OPERATE,), 0, operations.IdempotencyKey("grant-successor")))
+        context = operations.WorkspaceContextResolver(self.unit_of_work, installation_id=self.installation).resolve(
+            AuthenticatedPrincipal(actor), marker.workspace_id)
+        inputs = dict(original=original, later=later, idempotency_key="retire-second")
+        with self.assertRaisesRegex(ValueError, "active"):
+            owner.retire(context, **inputs)
+        for _ in range(760):
+            with self.unit_of_work() as uow:
+                if all(uow.stores.execution.observe_request_lease_for_update(item["request_id"]).expired
+                       for item in (original, later)):
+                    break
+            await asyncio.sleep(0.25)
+        with self.assertRaises(ValueError):
+            owner.retire(context, **dict(inputs, later=dict(later, plan_id=original["plan_id"])))
+        history = self.rows("cpk_activity_events"), self.rows("cpk_approval_decisions")
+        # A received-but-uncertain external call must block the whole decision.
+        from contextlib import contextmanager
+        @contextmanager
+        def with_uncertain_invocation():
+            with self.unit_of_work() as uow:
+                changed = uow.stores.connection.execute(
+                    "UPDATE cpk_execution_command_invocations SET outcome='unknown' "
+                    "WHERE run_id=%s AND kind='signed-health-transport' AND outcome='returned'",
+                    (later["run_id"],)).rowcount
+                self.assertGreater(changed, 0)
+                yield uow
+        with self.assertRaisesRegex(ValueError, "unresolved"):
+            CompetingExecutionRetirementService(with_uncertain_invocation).retire(context, **inputs)
+        from control_plane_kit_operations.postgres import PostgresUnitOfWork
+        from tests.test_postgres_effect_attempt_fold_rollback import _CommitFailureConnection
+        def failed_commit():
+            return PostgresUnitOfWork(lambda: _CommitFailureConnection(
+                self.tracker._connect(), RuntimeError("retirement commit fault")))
+        with self.assertRaisesRegex(RuntimeError, "retirement commit fault"):
+            CompetingExecutionRetirementService(failed_commit).retire(context, **inputs)
+        with self.unit_of_work() as uow:
+            self.assertIsNone(load_retirement(uow.stores, later["approval_request_id"]))
+            self.assertIsNotNone(uow.stores.execution.get_request(later["request_id"]).claim)
+        receipt = owner.retire(context, **inputs)
+        self.assertEqual(owner.retire(context, **inputs), receipt)
+        self.assertEqual(receipt["original"], original)
+        self.assertEqual(receipt["later"], later)
+        self.assertEqual(history, (self.rows("cpk_activity_events"), self.rows("cpk_approval_decisions")))
+        with self.unit_of_work() as uow:
+            self.assertIsNone(uow.stores.execution.get_request(later["request_id"]).claim)
+            self.assertEqual(uow.stores.execution.get_request(later["request_id"]).status.value, "abandoned")
+            self.assertEqual(uow.stores.execution.command_invocation(marker.command, marker.invocation_id), marker)
+        preview = await self.invoke("read.prepared-replacement-handoff", ControlPlaneServiceRole.READS,
+            path=workspace, payload={"run_id": original["run_id"], "activity_id": marker.activity_id,
+            "dispatch_id": marker.invocation_id, "attempt": marker.attempt, "next_worker_id": successor.subject_id})
+        self.assertEqual((preview["status"], preview["run_id"]), ("approval-required", original["run_id"]))
+        with self.assertRaises(ExecutionAdmissionConflict) as refused:
+            await self.invoke("command.deployment.admit", ControlPlaneServiceRole.ADMISSION,
+                path=dict(workspace, plan_id=plan["plan_id"]), payload={"session_id": session["session_id"],
+                "approval_request_id": approval["request_id"], "readiness": [], "idempotency_key": "readmit-retired"})
+        self.assertIn("retired", str(refused.exception))
+        with self.assertRaises(RunLifecycleConflict):
+            await self.invoke("command.run.claim", ControlPlaneServiceRole.LIFECYCLE,
+                path=dict(workspace, run_id=later["request_id"]), principal=self.worker,
+                payload={"lease_duration_seconds": 5, "idempotency_key": "reclaim-retired"})
+        with self.assertRaises(RunLifecycleConflict):
+            await self.invoke("command.run.start", ControlPlaneServiceRole.EXECUTION,
+                path=later_run, principal=self.worker,
+                payload={"claim_generation": claimed["claim_generation"], "idempotency_key": "restart-retired"})
+        with self.assertRaises(ExecutionCoordinatorError):
+            await self.invoke("command.deployment.execute", ControlPlaneServiceRole.EXECUTION, path=later_run,
+                principal=self.worker, payload={"claim_generation": claimed["claim_generation"],
+                "max_effects": 1, "idempotency_key": "execute-retired"})
+        permissions.revoke(operations.RevokeWorkspacePermissions(self.admin_context, marker.workspace_id, actor,
+            (PolicyScope.PLAN_APPROVE,), 1, operations.IdempotencyKey("revoke-supervisor")))
+        with self.assertRaises(operations.WorkspacePermissionDenied):
+            owner.retire(context, **inputs)
+        _, _, _, third = await self.admit_competing_plan(marker, label="third", check_refusals=False)
         await self.assert_handoff_refusal(marker, "competing",
-            competing_record={"kind": "request", "id": admission["execution_request_id"]})
+            competing_record={"kind": "request", "id": third["execution_request_id"]})
 
     async def test_linked_handoff_requires_observation_after_admission_without_provider_call(self):
         import asyncio

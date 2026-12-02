@@ -553,6 +553,10 @@ _ROUTE_AUTHORIZATION_POLICIES: dict[str, RouteAuthorizationPolicy] = {
         any_scopes=(PolicyScope.PLAN_APPROVE, PolicyScope.PLAN_APPROVE_DESTRUCTIVE),
         principal_kinds=(PrincipalKind.OPERATOR,),
     ),
+    "command.prepared-replacement-handoff.retire-competitor": RouteAuthorizationPolicy(
+        any_scopes=(PolicyScope.PLAN_APPROVE, PolicyScope.PLAN_APPROVE_DESTRUCTIVE),
+        principal_kinds=(PrincipalKind.OPERATOR,),
+    ),
     "command.approval.decide": RouteAuthorizationPolicy(
         any_scopes=(
             PolicyScope.PLAN_APPROVE,
@@ -1595,12 +1599,45 @@ def _handle_delegation_signing_key_command(
 
 
 class CpkServerApprovalService:
-    def __init__(self, service: ApprovalCommandService, *, handoff=None) -> None:
+    def __init__(self, service: ApprovalCommandService, *, handoff=None, retirement=None) -> None:
         self._service = service
         self._handoff = handoff
+        self._retirement = retirement
+
+    def _retire_competitor(
+        self, request: CpkServerRouteRequest, context: TrustedCommandContext
+    ) -> Mapping[str, object]:
+        from control_plane_kit_operations.lifecycle import RunLifecycleError
+        from control_plane_kit_operations.workspace_permissions import WorkspacePermissionDenied
+
+        if self._retirement is None:
+            raise _service_not_configured(request)
+        if (set(request.path_parameters) != {"workspace_id"}
+                or set(request.payload) != {"original", "later", "idempotency_key"}):
+            raise CpkServerApplicationError(400, "expected original and later execution bindings and a retirement key")
+        bindings = {}
+        for name in ("original", "later"):
+            binding = request.payload[name]
+            if not isinstance(binding, Mapping) or set(binding) != {"request_id", "run_id", "plan_id", "approval_request_id"}:
+                raise CpkServerApplicationError(400, "invalid competing execution binding")
+            bindings[name] = {field: _text(binding, field) for field in binding}
+        key = _text(request.payload, "idempotency_key")
+        try:
+            return self._retirement.retire(context, **bindings, idempotency_key=key)
+        except WorkspacePermissionDenied:
+            failure = (403, "workspace approval permission required")
+        except KeyError:
+            failure = (404, "competing execution not found")
+        except (ValueError, RunLifecycleError):
+            failure = (409, "competing execution retirement refused")
+        except Exception:
+            failure = (503, "retirement outcome unavailable; check with the same retirement key")
+        raise CpkServerApplicationError(*failure)
 
     def handle(self, request: CpkServerRouteRequest) -> Mapping[str, object]:
         context = _trusted_context(request)
+        if request.route_id == "command.prepared-replacement-handoff.retire-competitor":
+            return self._retire_competitor(request, context)
         if request.route_id == "command.prepared-replacement-handoff.approve":
             from control_plane_kit_operations.workspace_permissions import WorkspacePermissionDenied
             from control_plane_kit_operations.execution_invocations import ExecutionInvocationControlError
@@ -2628,6 +2665,7 @@ def cpk_server_services(
     clock: Callable[[], object] | None = None,
 ) -> Mapping[ControlPlaneServiceRole, CpkServerApplicationService]:
     """Return the complete service map required by cpk-server composition."""
+    from control_plane_kit_operations.competing_execution_retirement import CompetingExecutionRetirementService
     from control_plane_kit_operations.prepared_replacement_handoff_approval import PreparedReplacementHandoffApprovalService
 
     unsupported = {
@@ -2664,7 +2702,8 @@ def cpk_server_services(
             deployment_program=deployment_program,
         ),
         ControlPlaneServiceRole.APPROVAL: CpkServerApprovalService(approval,
-            handoff=PreparedReplacementHandoffApprovalService(unit_of_work_factory, installation_id=None)),
+            handoff=PreparedReplacementHandoffApprovalService(unit_of_work_factory, installation_id=None),
+            retirement=CompetingExecutionRetirementService(unit_of_work_factory)),
         ControlPlaneServiceRole.ADMISSION: CpkServerAdmissionService(admission),
         ControlPlaneServiceRole.LIFECYCLE: CpkServerLifecycleService(
             lifecycle,

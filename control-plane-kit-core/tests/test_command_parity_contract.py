@@ -302,6 +302,11 @@ class CommandParityContractTests(unittest.TestCase):
                     CommandIdempotencyPolicy.REQUIRED, ApprovalPolicy.REQUIRES_CURRENT_APPROVAL,
                 ),
                 (
+                    "prepared-replacement-handoff.retire-competitor", "command.prepared-replacement-handoff.retire-competitor",
+                    "retire_competing_execution_approval", ControlPlaneServiceRole.APPROVAL,
+                    CommandIdempotencyPolicy.REQUIRED, ApprovalPolicy.DECIDES_APPROVAL,
+                ),
+                (
                     "product-descriptor.import",
                     "command.product.import",
                     "import_product_descriptor",
