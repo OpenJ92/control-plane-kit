@@ -541,7 +541,7 @@ class ManagedSelectedUpdateExecutionTests(LifecycleLockFixture, chain.ManagedApp
 
         from control_plane_kit_operations.admission import ExecutionAdmissionConflict
         from control_plane_kit_operations.coordinator import ExecutionCoordinatorError
-        from control_plane_kit_operations.lifecycle import RunLifecycleConflict
+        from control_plane_kit_operations.lifecycle import RunLifecycleConflict, RunLifecycleDenied
         from control_plane_kit_operations.competing_execution_retirement import CompetingExecutionRetirementService, load_retirement
         marker = await self.interrupt_retained_replacement(lease_seconds=180)
         workspace = {"workspace_id": marker.workspace_id}
@@ -595,19 +595,19 @@ class ManagedSelectedUpdateExecutionTests(LifecycleLockFixture, chain.ManagedApp
         with self.assertRaises(ValueError):
             owner.retire(context, **dict(inputs, later=dict(later, plan_id=original["plan_id"])))
         history = self.rows("cpk_activity_events"), self.rows("cpk_approval_decisions")
-        # A received-but-uncertain external call must block the whole decision.
+        # An uncertain observation must block the complete retirement transaction.
         from contextlib import contextmanager
         @contextmanager
-        def with_uncertain_invocation():
+        def with_uncertain_attempt():
             with self.unit_of_work() as uow:
                 changed = uow.stores.connection.execute(
-                    "UPDATE cpk_execution_command_invocations SET outcome='unknown' "
-                    "WHERE run_id=%s AND kind='signed-health-transport' AND outcome='returned'",
+                    "UPDATE cpk_effect_attempts SET status='uncertain' "
+                    "WHERE run_id=%s AND status='succeeded'",
                     (later["run_id"],)).rowcount
                 self.assertGreater(changed, 0)
                 yield uow
         with self.assertRaisesRegex(ValueError, "unresolved"):
-            CompetingExecutionRetirementService(with_uncertain_invocation).retire(context, **inputs)
+            CompetingExecutionRetirementService(with_uncertain_attempt).retire(context, **inputs)
         from control_plane_kit_operations.postgres import PostgresUnitOfWork
         from tests.test_postgres_effect_attempt_fold_rollback import _CommitFailureConnection
         def failed_commit():
@@ -640,7 +640,7 @@ class ManagedSelectedUpdateExecutionTests(LifecycleLockFixture, chain.ManagedApp
             await self.invoke("command.run.claim", ControlPlaneServiceRole.LIFECYCLE,
                 path=dict(workspace, run_id=later["request_id"]), principal=self.worker,
                 payload={"lease_duration_seconds": 5, "idempotency_key": "reclaim-retired"})
-        with self.assertRaises(RunLifecycleConflict):
+        with self.assertRaises(RunLifecycleDenied):
             await self.invoke("command.run.start", ControlPlaneServiceRole.EXECUTION,
                 path=later_run, principal=self.worker,
                 payload={"claim_generation": claimed["claim_generation"], "idempotency_key": "restart-retired"})
