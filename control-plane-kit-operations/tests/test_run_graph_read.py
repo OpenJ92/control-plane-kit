@@ -16,6 +16,7 @@ from control_plane_kit_core.planning import (
     ActivityDependency, ActivityId, ActivityPlan, NodeTarget, PlannedActivity, StartNode,
 )
 from control_plane_kit_core.policies import ApprovalPolicy, PolicyScope
+from control_plane_kit_operations.configuration_preparation import MAX_CONFIGURATION_EVIDENCE_RECORDS
 from control_plane_kit_operations.execution_leases import ExecutionLeaseFence
 from control_plane_kit_operations.lifecycle import (
     ClaimAndOpenActivityRun, ExecutionLeaseDuration, ExecutionWorkerAuthority,
@@ -24,9 +25,11 @@ from control_plane_kit_operations.lifecycle import (
 from control_plane_kit_operations.postgres import PostgresUnitOfWork, install_schema
 from control_plane_kit_operations.records import (
     ActivityEventRecord, ApprovalDecisionKind, ApprovalDecisionRecord, ApprovalRequestRecord,
+    WorkspaceRecord,
 )
 from control_plane_kit_operations.workflows import IdempotencyKey
 from tests import test_execution_coordinator as coordinator_fixture
+from tests.activity_run_retry_interpreter_fixture import PostgresActivityRunRetryFixture
 from tests.draft_catalogue_fixture import DraftCatalogueFixture, principal
 from tests.receiver_authoring_context_fixture import ReceiverAuthoringContextFixture
 from tests.receiver_scope_history_fixture import admit_fixture_plan
@@ -41,7 +44,9 @@ def diamond(*final_prerequisites):
                          step("final", *final_prerequisites)))
 
 
-class RunGraphReadTests(unittest.TestCase):
+class RunGraphPostgresFixture:
+    """Exercise the public reader over independently approved runs in one private schema."""
+
     unit_of_work = DraftCatalogueFixture.unit_of_work
     measured_factory = ReceiverAuthoringContextFixture.measured_factory
 
@@ -69,20 +74,19 @@ class RunGraphReadTests(unittest.TestCase):
         self.start_run("a", first)
         self.start_run("b", second)
 
-    def start_run(self, suffix, plan, *, plan_id=None, existing_approval=None):
-        plan_id = plan_id or "plan-" + suffix
-        approval = existing_approval or "approval-" + suffix
-        if existing_approval is None:
-            requirement = ApprovalPolicy().requirement_for(plan)
-            with self.unit_of_work() as uow:
-                history = uow.stores.activity_history
-                history.add_approval_request(ApprovalRequestRecord(approval, "session-a",
-                    ActivityPlanApprovalSubject(plan_id), "operator-a", "2026-07-22T12:03:00Z",
-                    requirement.required_scope, requirement.max_risk, requirement.destructive))
-                history.add_approval_decision(ApprovalDecisionRecord("decision-" + suffix, approval,
-                    "manager-a", ApprovalDecisionKind.APPROVED, requirement.required_scope,
-                    "2026-07-22T12:03:30Z"))
-                uow.commit()
+    def start_run(self, suffix, plan, *, journal=None):
+        plan_id = "plan-" + suffix
+        approval = "approval-" + suffix
+        requirement = ApprovalPolicy().requirement_for(plan)
+        with self.unit_of_work() as uow:
+            history = uow.stores.activity_history
+            history.add_approval_request(ApprovalRequestRecord(approval, "session-a",
+                ActivityPlanApprovalSubject(plan_id), "operator-a", "2026-07-22T12:03:00Z",
+                requirement.required_scope, requirement.max_risk, requirement.destructive))
+            history.add_approval_decision(ApprovalDecisionRecord("decision-" + suffix, approval,
+                "manager-a", ApprovalDecisionKind.APPROVED, requirement.required_scope,
+                "2026-07-22T12:03:30Z"))
+            uow.commit()
         request_id = "request-" + suffix
         run_id = "run-" + suffix
         admit_fixture_plan(self, request_id=request_id, plan_id=plan_id,
@@ -96,14 +100,14 @@ class RunGraphReadTests(unittest.TestCase):
                                               IdempotencyKey("claim-" + suffix)))
         owner.execute(StartActivityRun(run_id, worker, ExecutionLeaseFence("worker-a", 1),
                                       IdempotencyKey("start-" + suffix)))
-        started, succeeded = ActivityEventKind.STEP_STARTED, ActivityEventKind.STEP_SUCCEEDED
+        if journal is None:
+            started, succeeded = ActivityEventKind.STEP_STARTED, ActivityEventKind.STEP_SUCCEEDED
+            journal = (("root", started), ("root", succeeded), ("left", started),
+                       ("left", succeeded), ("right", started))
         with self.unit_of_work() as uow:
             execution = uow.stores.execution
             ordinal = execution.next_event_ordinal(run_id)
-            for offset, (activity_id, event) in enumerate((
-                ("root", started), ("root", succeeded), ("left", started),
-                ("left", succeeded), ("right", started),
-            )):
+            for offset, (activity_id, event) in enumerate(journal):
                 execution.add_event(ActivityEventRecord(f"{run_id}-step-{offset}", run_id,
                     ordinal + offset, event, "2026-07-22T13:01:00Z", activity_id=activity_id))
             uow.commit()
@@ -115,12 +119,14 @@ class RunGraphReadTests(unittest.TestCase):
         self.assertTrue(callable(service), "Missing Operations run graph read service (#2144)")
         return service
 
-    def read(self, run_id):
+    def read(self, run_id, *, workspace="workspace-a", measurements=None):
         factory, observations = self.measured_factory()
         service = self.reader_type()(factory)
-        context = principal(scopes=(PolicyScope.INSTANCE_WORKSPACE_READ,)).command_context("workspace-a")
+        context = principal(workspace, scopes=(PolicyScope.INSTANCE_WORKSPACE_READ,)).command_context(workspace)
+        if measurements is not None:
+            measurements.append(observations)
         with mock.patch.object(PostgresUnitOfWork, "commit", side_effect=AssertionError("read committed")):
-            result = service.read("workspace-a", run_id, context=context).descriptor()
+            result = service.read(workspace, run_id, context=context).descriptor()
         self.assertEqual(len(observations), 1)
         observed, = observations
         self.assertEqual(observed.observation_failures, [])
@@ -128,6 +134,8 @@ class RunGraphReadTests(unittest.TestCase):
         self.assertTrue(observed.connection.closed)
         return result
 
+
+class RunGraphReadTests(RunGraphPostgresFixture, unittest.TestCase):
     def test_one_edge_changes_eligibility_for_the_same_recorded_progress(self):
         self.seed_plans()
         for suffix, state, prerequisites, unmet, waiting in (
@@ -149,3 +157,93 @@ class RunGraphReadTests(unittest.TestCase):
                 self.assertEqual(set(activities["final"]["prerequisites"]), prerequisites)
                 self.assertEqual(activities["final"]["unmet_prerequisites"], unmet)
                 self.assertEqual(self.read(run_id)["activities"], result["activities"])
+
+    def test_authorized_foreign_run_and_unknown_run_have_the_same_missing_result(self):
+        self.seed_plans()
+        from control_plane_kit_operations.read_services.run_graph import RunGraphReadError
+        with self.unit_of_work() as uow:
+            uow.stores.workspaces.create(WorkspaceRecord("workspace-other", "Other workspace"))
+            uow.commit()
+        errors = []
+        for run_id in ("run-a", "unknown-run"):
+            with self.assertRaises(RunGraphReadError) as caught:
+                self.read(run_id, workspace="workspace-other")
+            self.assertEqual(caught.exception.category, "missing")
+            errors.append(str(caught.exception))
+        self.assertEqual(errors[0], errors[1])
+        self.assertNotIn("workspace-a", errors[0])
+        self.assertNotIn("run-a", errors[0])
+
+    def test_impossible_history_fails_closed_without_repair(self):
+        self.seed_plans()
+        from control_plane_kit_operations.read_services.run_graph import RunGraphReadError
+        with self.unit_of_work() as uow:
+            execution = uow.stores.execution
+            event = ActivityEventRecord("foreign-event", "run-a", execution.next_event_ordinal("run-a"),
+                ActivityEventKind.STEP_SUCCEEDED, "2026-07-22T13:02:00Z", activity_id="private-foreign-target")
+            execution.add_event(event)
+            uow.commit()
+        with self.assertRaises(RunGraphReadError) as caught:
+            self.read("run-a")
+        self.assertEqual(caught.exception.category, "unavailable")
+        self.assertNotIn("private-foreign-target", str(caught.exception))
+        with self.unit_of_work() as uow:
+            self.assertEqual(uow.stores.execution.events_for_run("run-a")[-1], event)
+
+    def test_large_unrelated_history_does_not_expand_reads_and_oversized_target_refuses(self):
+        self.seed_plans()
+        from control_plane_kit_operations.read_services.run_graph import RunGraphReadError
+        measurements = []
+        before = self.read("run-a", measurements=measurements)
+        event_count = MAX_CONFIGURATION_EVIDENCE_RECORDS + 1
+        self.connection.execute(
+            """INSERT INTO cpk_activity_events (event_id, run_id, ordinal, event_type, occurred_at)
+               SELECT 'run-b-renewal-' || n, 'run-b', 100+n, 'request_claim_renewed', %s
+               FROM generate_series(1, %s) AS n""",
+            ("2026-07-22T13:02:00Z", event_count))
+        after = self.read("run-a", measurements=measurements)
+        self.assertEqual(after["activities"], before["activities"])
+        (first,), (second,) = measurements
+        self.assertEqual(second.data_reads, first.data_reads)
+        self.assertEqual(second.rows, first.rows)
+        with self.assertRaises(RunGraphReadError) as caught:
+            self.read("run-b", measurements=measurements)
+        self.assertEqual(caught.exception.category, "capacity")
+        observer, = measurements[-1]
+        self.assertEqual(observer.observation_failures, [])
+        self.assertTrue(observer.connection.closed)
+        self.assertLess(observer.rows, event_count)
+
+    def test_running_run_missing_its_started_event_has_no_complete_schedule(self):
+        self.seed_plans()
+        from control_plane_kit_operations.read_services.run_graph import RunGraphReadError
+        # The remaining ordinal sequence is contiguous. The durable run still
+        # records a start, so its missing journal tail cannot mean zero progress.
+        self.connection.execute("DELETE FROM cpk_activity_events WHERE run_id='run-a' AND ordinal > 1")
+        with self.assertRaises(RunGraphReadError) as caught:
+            self.read("run-a")
+        self.assertEqual(caught.exception.category, "unavailable")
+        with self.unit_of_work() as uow:
+            events = uow.stores.execution.events_for_run("run-a")
+            self.assertEqual([event.kind for event in events], [ActivityEventKind.RUN_OPENED])
+
+
+class RunGraphReadRetryTests(PostgresActivityRunRetryFixture, RunGraphPostgresFixture, unittest.TestCase):
+    def test_two_runs_of_one_approved_plan_keep_separate_journals_and_claims(self):
+        self.reset_retry_truth()
+        prior = self.read("run-a")
+        service = self.retry_service("run-b", "retry-decision", "run-b-opened", "retry-action")
+        service.execute(self.retry_command())
+        first = self.read("run-a")
+        second = self.read("run-b")
+        self.assertEqual(first["request_id"], second["request_id"])
+        self.assertEqual(first["plan_id"], second["plan_id"])
+        self.assertEqual(first["run_status"], "failed")
+        self.assertEqual(second["run_status"], "claimed")
+        self.assertEqual(first["activities"], prior["activities"])
+        self.assertEqual([(step["activity_id"], step["schedule_state"]) for step in first["activities"]],
+                         [("start-runtime", "failed")])
+        self.assertEqual([(step["activity_id"], step["schedule_state"]) for step in second["activities"]],
+                         [("start-runtime", "ready")])
+        self.assertIsNone(first["claim"])
+        self.assertEqual(second["claim"]["generation"], self.seeded_fence.generation)

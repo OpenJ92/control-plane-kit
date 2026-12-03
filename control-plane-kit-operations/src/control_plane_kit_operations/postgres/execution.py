@@ -608,12 +608,7 @@ class PostgresExecutionStore:
             if for_update:
                 read.query("SELECT 1 FROM cpk_execution_command_receipts WHERE " + where + " FOR UPDATE",
                     params, records=1, octets=1, cells=1)
-            names = ("run_id", "idempotency_key", "intent_fingerprint", "worker_id", "authority_scopes",
-                "claim_generation", "max_effects", "admitted_at", "initial_run", "receipt_status", "completed_at", "result", "managed_intent", "diagnostic")
-            columns = tuple((name, "json" if name in ("authority_scopes", "initial_run", "result", "managed_intent", "diagnostic")
-                else "time" if name in ("admitted_at", "completed_at") else "int" if name == "claim_generation"
-                else "text", 65536) for name in names)
-            rows = read.bounded_rows("cpk_execution_command_receipts", columns, where, params)
+            rows = read.bounded_rows("cpk_execution_command_receipts", _RECEIPT_READ_COLUMNS, where, params)
             return _command_receipt(rows[0]) if rows else None
         lock = "FOR UPDATE" if for_update else ""
         row = self._connection.execute(
@@ -1673,6 +1668,19 @@ def validate_command_diagnostic_rows(connection) -> None:
             after = rows[-1]
     except (KeyError, ValueError, TypeError, AttributeError):
         raise CurrentRowDrift("retained execution command diagnostic is invalid") from None
+
+
+_RECEIPT_COLUMNS = (
+    "run_id", "idempotency_key", "intent_fingerprint", "worker_id", "authority_scopes",
+    "claim_generation", "max_effects", "admitted_at", "initial_run", "receipt_status",
+    "completed_at", "result", "managed_intent", "diagnostic",
+)
+_RECEIPT_READ_COLUMNS = tuple(
+    (name, "json" if name in ("authority_scopes", "initial_run", "result", "managed_intent", "diagnostic")
+     else "time" if name in ("admitted_at", "completed_at") else "int" if name == "claim_generation"
+     else "text", 65536)
+    for name in _RECEIPT_COLUMNS
+)
 
 
 def _command_receipt(row: tuple[Any, ...]) -> ExecutionCommandReceiptRecord:

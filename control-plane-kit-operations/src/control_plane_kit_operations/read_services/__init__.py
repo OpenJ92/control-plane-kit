@@ -7,6 +7,7 @@ from .activity_recovery import (
     ActivityRecoveryError,
     ActivityRecoveryReadService,
 )
+from .run_graph import RunGraph, RunGraphActivity, RunGraphReadError, RunGraphReadService
 from .receiver_authoring_context import (
     ReceiverAuthoringContext,
     ReceiverAuthoringContextError,
@@ -28,6 +29,10 @@ from .workspace_graph import (
 )
 
 __all__ = [
+    "RunGraph",
+    "RunGraphActivity",
+    "RunGraphReadError",
+    "RunGraphReadService",
     "ActivityRecoveryQuery",
     "ActivityRecoveryProposal",
     "ActivityRecoveryError",

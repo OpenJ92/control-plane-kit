@@ -79,6 +79,13 @@ class PostgresUnitOfWork:
                 activity_id=activity_id, node_id=node_id, authority_ref=authority_ref, fence=fence)
 
     @contextmanager
+    def run_graph_snapshot(self):
+        """Inspect one run using one fresh read-only transaction."""
+        from .run_graph_read import RunGraphSnapshot
+        with self._read_snapshot() as stores:
+            yield RunGraphSnapshot(stores)
+
+    @contextmanager
     def activity_recovery_snapshot(self):
         """Retained effect evidence only; no fold, reservation or dispatch."""
         from .activity_recovery_read import ActivityRecoverySnapshot
