@@ -320,3 +320,25 @@ class RunGraphRouteTests(RunGraphPostgresFixture, unittest.TestCase):
                     with self.assertRaises(CpkServerApplicationError) as raised:
                         self.route(surface, coordinates, extra, actor=actor)
                     self.assertEqual(raised.exception.status, status)
+
+    def test_foreign_and_missing_are_indistinguishable_and_incomplete_evidence_is_refused(self):
+        from control_plane_kit_operations.cpk_server import CpkServerApplicationError
+
+        other = "workspace-other"
+        with self.unit_of_work() as uow:
+            uow.stores.workspaces.create(WorkspaceRecord(other, "Other workspace"))
+            uow.commit()
+        # Remove the start event while preserving the recorded running status.
+        self.connection.execute("DELETE FROM cpk_activity_events WHERE run_id='run-a' AND ordinal=2")
+        for surface in ("http", "mcp"):
+            with self.subTest(surface=surface):
+                for run_id in ("run-a", "unknown-run"):
+                    with self.assertRaises(CpkServerApplicationError) as hidden:
+                        self.route(surface, {"workspace_id": other, "run_id": run_id},
+                                   actor=principal(other, scopes=(PolicyScope.INSTANCE_WORKSPACE_READ,)))
+                    self.assertEqual((hidden.exception.status, hidden.exception.message),
+                                     (404, "run graph target was not found"))
+                with self.assertRaises(CpkServerApplicationError) as unavailable:
+                    self.route(surface, {"workspace_id": "workspace-a", "run_id": "run-a"})
+                self.assertEqual((unavailable.exception.status, unavailable.exception.message),
+                                 (409, "run graph evidence is unavailable"))
