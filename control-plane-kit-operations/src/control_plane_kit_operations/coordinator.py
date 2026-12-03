@@ -104,7 +104,7 @@ from control_plane_kit_operations.effect_attempt_reconciliation import (
     ReconcileEffectAttempt,
 )
 from control_plane_kit_operations.effect_attempt_start import (
-    EffectAttemptStartConflict,
+    EffectAttemptStartConflict, OutstandingConfigurationClaim,
     EffectAttemptStartDenied,
     EffectAttemptStartNotFound,
     EffectAttemptStartResult,
@@ -223,6 +223,12 @@ class ExecutionCoordinatorNotFound(ExecutionCoordinatorError):
 
 class ExecutionCoordinatorConflict(ExecutionCoordinatorError):
     """Raised when durable state rejects coordinator progress."""
+
+
+class ExecutionConfigurationClaimConflict(ExecutionCoordinatorConflict):
+    def __init__(self, claim: OutstandingConfigurationClaim):
+        super().__init__("an earlier run holds a configuration claim")
+        self.claim = claim
 
 
 class ExecutionCommandPreparationFailure(ExecutionCoordinatorConflict):
@@ -2106,6 +2112,8 @@ class ExecutionCoordinator:
                 except EffectAttemptStartNotFound:
                     service_failure = "not-found"
                     service_message = "effect attempt start truth was not found"
+                except OutstandingConfigurationClaim as error:
+                    raise ExecutionConfigurationClaimConflict(error) from None
                 except EffectAttemptStartConflict:
                     service_failure = "conflict"
                     service_message = "effect attempt start truth is invalid"

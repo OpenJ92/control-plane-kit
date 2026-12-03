@@ -39,6 +39,16 @@ class EffectAttemptStartConflict(EffectAttemptStartError):
     """Raised when durable truth is malformed or incongruent."""
 
 
+class OutstandingConfigurationClaim(EffectAttemptStartConflict):
+    """An earlier attempt still protects configuration in this workspace."""
+
+    def __init__(self, workspace_id, blocking_attempt, dispatch_disposition):
+        super().__init__("an earlier run holds a configuration claim")
+        self.workspace_id = workspace_id
+        self.blocking_attempt = blocking_attempt
+        self.dispatch_disposition = dispatch_disposition
+
+
 class EffectAttemptStartDenied(EffectAttemptStartError):
     """Raised when execution authority cannot start the attempt."""
 

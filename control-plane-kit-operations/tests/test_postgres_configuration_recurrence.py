@@ -201,9 +201,11 @@ class PostgresConfigurationRecurrenceTests(unittest.TestCase):
         command = self.carry.admit("renamed", "graph-renamed", StartNode(NodeTarget("api")), graph=graph)
         before = self.retained_state()
         harness = coordinator_fixture.PostgresEffectAttemptCoordinatorFixture.coordinator_harness(self.base)
-        with self.assertRaises(ExecutionCoordinatorConflict):
+        with self.assertRaises(ExecutionCoordinatorConflict) as caught:
             harness.coordinator.execute(replace(self.base.engine.command(generation=command.fence.generation,
                 idempotency_key="execute-renamed"), run_id=command.run_id))
+        self.assertEqual(caught.exception.claim.blocking_attempt, self.birth_identity)
+        self.assertEqual(caught.exception.claim.dispatch_disposition, "unknown")
         self.assertEqual(len(harness.start.commands), 1)
         self.assertEqual(harness.start.commands[0].transition.identity, identity)
         self.assertEqual(harness.start.commands[0].intent.configuration_instances.instances, refs)

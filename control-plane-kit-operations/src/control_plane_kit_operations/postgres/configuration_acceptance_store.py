@@ -31,7 +31,7 @@ from control_plane_kit_operations.connector_installation import (
 )
 from control_plane_kit_operations.effect_outcome_evidence import ExecutionEffectOutcome
 from control_plane_kit_operations.records import OperationsRecordError
-from .configuration_evidence import _EvidenceRead, _Unavailable, _Capacity, _joined_read
+from .configuration_evidence import _MissingAcceptance, _EvidenceRead, _Unavailable, _Capacity, _joined_read
 from .activity_history import PostgresActivityHistoryStore, _action_record
 from .execution import PostgresExecutionStore, _activity_event
 from .graph_store import (
@@ -954,6 +954,8 @@ class ConfigurationAcceptanceStore:
             return read.sources[key]
         rows = read.bounded_rows("cpk_configuration_acceptances", columns,
             "workspace_id=%s AND pinned_revision=%s", (workspace_id, revision))
+        if not rows:
+            raise _MissingAcceptance
         if len(rows) != 1:
             raise _Unavailable
         header = dict(zip(_HEADER, rows[0]))

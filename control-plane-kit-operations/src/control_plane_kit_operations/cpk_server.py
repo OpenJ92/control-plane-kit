@@ -99,7 +99,8 @@ from control_plane_kit_operations.provider_policy_reads import (
     ProviderPolicyCurrentReadService,
 )
 from control_plane_kit_operations.coordinator import (
-    ExecuteActivityRun, ExecuteManagedActivityRun, ExecutionCoordinator, ReobserveConnectorConnection,
+    ExecuteActivityRun, ExecuteManagedActivityRun, ExecutionCoordinator, ExecutionConfigurationClaimConflict,
+    ReobserveConnectorConnection,
 )
 from control_plane_kit_operations.secret_material_provision_commands import (
     SecretMaterialProvisionCommandService, ProvisionCommandUnavailable, ProvisionRequestConflict,
@@ -332,6 +333,29 @@ class CpkServerAdvancementFailure(CpkServerApplicationError):
         result["error"]["diagnostic"] = self.diagnostic.descriptor()
         if len(json.dumps(result, ensure_ascii=False, separators=(",", ":")).encode("utf-8")) > 8192:
             return super().descriptor()
+        return result
+
+
+class CpkServerConfigurationClaimConflict(CpkServerApplicationError):
+    def __init__(self, claim, context):
+        super().__init__(409, "configuration claim prevents execution")
+        self.claim = (claim if claim.workspace_id == context.workspace_id
+                      and PolicyScope.INSTANCE_WORKSPACE_READ in context.granted_scopes else None)
+
+    def descriptor(self):
+        result = super().descriptor()
+        if self.claim is not None:
+            attempt = self.claim.blocking_attempt
+            result["error"]["diagnostic"] = {
+                "reason": "outstanding-configuration-claim",
+                "blocking_run_id": attempt.run_id.value,
+                "blocking_activity_id": attempt.activity_id,
+                "attempt": attempt.attempt,
+                "dispatch_disposition": self.claim.dispatch_disposition,
+                "next_action": "inspect-blocking-run",
+            }
+            if len(json.dumps(result, ensure_ascii=False).encode("utf-8")) > 8192:
+                return super().descriptor()
         return result
 
 
@@ -1909,7 +1933,10 @@ class CpkServerExecutionService:
                 _positive_int(payload, "prior_attempt", default=0))
             result = await self._service.reobserve(ReobserveConnectorConnection(command, context, predecessor))
         else:
-            result = await self._service.execute_managed(ExecuteManagedActivityRun(command, context))
+            try:
+                result = await self._service.execute_managed(ExecuteManagedActivityRun(command, context))
+            except ExecutionConfigurationClaimConflict as error:
+                raise CpkServerConfigurationClaimConflict(error.claim, context) from None
         return result.descriptor()
 
     def handle(self, request: CpkServerRouteRequest) -> Mapping[str, object]:
@@ -1937,18 +1964,20 @@ class CpkServerExecutionService:
         if request.route_id != "command.deployment.execute":
             raise _unsupported_route(request)
         payload = _arguments(request)
-        result = self._service.execute(
-            ExecuteActivityRun(
-                run_id=_path_or_payload(payload, "run_id", "run_id"),
-                authority=_worker_authority(context),
-                fence=ExecutionLeaseFence(
-                    context.actor_id,
-                    _claim_generation(payload),
-                ),
-                idempotency_key=IdempotencyKey(_text(payload, "idempotency_key")),
-                max_effects=_positive_int(payload, "max_effects", default=1),
-            )
+        command = ExecuteActivityRun(
+            run_id=_path_or_payload(payload, "run_id", "run_id"),
+            authority=_worker_authority(context),
+            fence=ExecutionLeaseFence(
+                context.actor_id,
+                _claim_generation(payload),
+            ),
+            idempotency_key=IdempotencyKey(_text(payload, "idempotency_key")),
+            max_effects=_positive_int(payload, "max_effects", default=1),
         )
+        try:
+            result = self._service.execute(command)
+        except ExecutionConfigurationClaimConflict as error:
+            raise CpkServerConfigurationClaimConflict(error.claim, context) from None
         return result.descriptor()
 
     def _provision_command(self, request):
