@@ -76,6 +76,8 @@ class _Outcome:
 class _Attempt:
     activity_id: str
     attempt: int
+    worker_id: str
+    claim_generation: int
     status: str
     original_event_id: str
     latest_event_id: str
@@ -175,14 +177,13 @@ def _activities(plan, projection, activity_id):
 
 # The journal also contains request, claim and activity events. They do not
 # change the recorded run status. Reuse the lifecycle owner's ordinary states.
-_LIFECYCLE_STATUS = {kind: result for kind, (_, result) in _RUN_TRANSITIONS.items()}
-_LIFECYCLE_STATUS.update({
-    ActivityEventKind.RUN_OPENED: ActivityRunStatus.CLAIMED,
-    ActivityEventKind.RUN_COMPENSATION_STARTED: ActivityRunStatus.COMPENSATING,
-    ActivityEventKind.RUN_COMPENSATION_SUCCEEDED: ActivityRunStatus.COMPENSATED,
-    ActivityEventKind.RUN_COMPENSATION_FAILED: ActivityRunStatus.PARTIALLY_FAILED,
-    ActivityEventKind.RUN_UNCOMPENSATED_FAILURE_ACCEPTED: ActivityRunStatus.UNCOMPENSATED_FAILURE,
-})
+_JOURNAL_TRANSITIONS = {
+    **_RUN_TRANSITIONS,
+    ActivityEventKind.RUN_COMPENSATION_STARTED: ((ActivityRunStatus.FAILED,), ActivityRunStatus.COMPENSATING),
+    ActivityEventKind.RUN_COMPENSATION_SUCCEEDED: ((ActivityRunStatus.COMPENSATING,), ActivityRunStatus.COMPENSATED),
+    ActivityEventKind.RUN_COMPENSATION_FAILED: ((ActivityRunStatus.COMPENSATING,), ActivityRunStatus.PARTIALLY_FAILED),
+    ActivityEventKind.RUN_UNCOMPENSATED_FAILURE_ACCEPTED: ((ActivityRunStatus.FAILED,), ActivityRunStatus.UNCOMPENSATED_FAILURE),
+}
 
 
 def _verify_journal(run, events):
@@ -191,8 +192,16 @@ def _verify_journal(run, events):
             or any(event.run_id != run.run_id or event.ordinal != ordinal
                    for ordinal, event in enumerate(events, start=1))):
         raise RunGraphReadError("unavailable")
-    latest = next(event for event in reversed(events) if event.kind in _LIFECYCLE_STATUS)
-    if _LIFECYCLE_STATUS[latest.kind] is not run.status:
+    state = ActivityRunStatus.CLAIMED
+    for event in events[1:]:
+        if event.kind is ActivityEventKind.RUN_OPENED:
+            raise RunGraphReadError("unavailable")
+        if event.kind in _JOURNAL_TRANSITIONS:
+            allowed, next_state = _JOURNAL_TRANSITIONS[event.kind]
+            if state not in allowed:
+                raise RunGraphReadError("unavailable")
+            state = next_state
+    if state is not run.status:
         raise RunGraphReadError("unavailable")
 
 

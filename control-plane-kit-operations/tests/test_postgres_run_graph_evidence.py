@@ -1,11 +1,14 @@
 """The run reader's owner joins and snapshot boundary on real PostgreSQL."""
 import unittest
 
+from psycopg.types.json import Jsonb
+
 from control_plane_kit_core.policies import PolicyScope
 from control_plane_kit_operations.read_services.run_graph import RunGraphReadError, RunGraphReadService
 from tests.draft_catalogue_fixture import principal
 from tests.receiver_authoring_context_fixture import ReceiverAuthoringContextFixture
 from tests.test_postgres_prepared_runtime_invocations import _PreparedRuntimeInvocationFixture
+from tests.test_run_graph_read import RunGraphPostgresFixture
 
 
 class PostgresRunGraphEvidenceTests(_PreparedRuntimeInvocationFixture, unittest.TestCase):
@@ -55,3 +58,24 @@ class PostgresRunGraphEvidenceTests(_PreparedRuntimeInvocationFixture, unittest.
         with self.assertRaises(RunGraphReadError) as failure:
             self.inspect(self.unit_of_work)
         self.assertEqual(failure.exception.category, "unavailable")
+
+
+class PostgresRunGraphCommitmentTests(RunGraphPostgresFixture, unittest.TestCase):
+    def test_legacy_step_may_omit_a_commitment_but_an_explicit_attempt_must_exist(self):
+        self.seed_plans()
+        context = principal(scopes=(PolicyScope.INSTANCE_WORKSPACE_READ,)).command_context("workspace-a")
+        owner = RunGraphReadService(self.unit_of_work)
+
+        def read(focus):
+            return owner.read("workspace-a", "run-a", activity_id=focus, context=context).descriptor()
+
+        self.assertEqual(read("right")["attempts"], [])
+        changed = self.connection.execute(
+            "UPDATE cpk_activity_events SET payload=jsonb_set(payload,'{evidence}',%s) "
+            "WHERE run_id='run-a' AND event_type='step_started' AND payload->>'activity_id'='right'",
+            (Jsonb({"effect_attempt": {"attempt": 1, "state_fingerprint": "e" * 64}}),))
+        self.assertEqual(changed.rowcount, 1)
+        for focus in (None, "right"):
+            with self.subTest(focus=focus), self.assertRaises(RunGraphReadError) as failure:
+                read(focus)
+            self.assertEqual(failure.exception.category, "unavailable")

@@ -11,25 +11,28 @@ import psycopg
 from psycopg import sql
 
 from control_plane_kit_core.approval_subjects import ActivityPlanApprovalSubject
-from control_plane_kit_core.operations.lifecycle import ActivityEventKind
+from control_plane_kit_core.operations import RunId
+from control_plane_kit_core.operations.lifecycle import ActivityEventKind, FailureCategory, RecoveryScope
 from control_plane_kit_core.planning import (
     ActivityDependency, ActivityId, ActivityPlan, NodeTarget, PlannedActivity, StartNode,
 )
 from control_plane_kit_core.policies import ApprovalPolicy, PolicyScope
+from control_plane_kit_operations.activity_run_retry import RetryFailedActivityRun
+from control_plane_kit_operations.activity_run_retry_interpreter import ActivityRunRetryCommandService
 from control_plane_kit_operations.configuration_preparation import MAX_CONFIGURATION_EVIDENCE_RECORDS
+from control_plane_kit_operations.execution_lease_recovery import RecoveryAuthority
 from control_plane_kit_operations.execution_leases import ExecutionLeaseFence
 from control_plane_kit_operations.lifecycle import (
-    ClaimAndOpenActivityRun, ExecutionLeaseDuration, ExecutionWorkerAuthority,
+    ClaimAndOpenActivityRun, ExecutionLeaseDuration, ExecutionWorkerAuthority, FailActivityRun,
     RunLifecycleCommandService, StartActivityRun,
 )
 from control_plane_kit_operations.postgres import PostgresUnitOfWork, install_schema
 from control_plane_kit_operations.records import (
     ActivityEventRecord, ApprovalDecisionKind, ApprovalDecisionRecord, ApprovalRequestRecord,
-    WorkspaceRecord,
+    FailureEvidence, WorkspaceRecord,
 )
 from control_plane_kit_operations.workflows import IdempotencyKey
 from tests import test_execution_coordinator as coordinator_fixture
-from tests.activity_run_retry_interpreter_fixture import PostgresActivityRunRetryFixture
 from tests.draft_catalogue_fixture import DraftCatalogueFixture, principal
 from tests.receiver_authoring_context_fixture import ReceiverAuthoringContextFixture
 from tests.receiver_scope_history_fixture import admit_fixture_plan
@@ -228,12 +231,37 @@ class RunGraphReadTests(RunGraphPostgresFixture, unittest.TestCase):
             self.assertEqual([event.kind for event in events], [ActivityEventKind.RUN_OPENED])
 
 
-class RunGraphReadRetryTests(PostgresActivityRunRetryFixture, RunGraphPostgresFixture, unittest.TestCase):
+    def test_duplicate_started_event_cannot_substantiate_the_running_run(self):
+        self.seed_plans()
+        from control_plane_kit_operations.read_services.run_graph import RunGraphReadError
+        with self.unit_of_work() as uow:
+            execution = uow.stores.execution
+            execution.add_event(ActivityEventRecord("duplicate-start", "run-a",
+                execution.next_event_ordinal("run-a"), ActivityEventKind.RUN_STARTED, "2026-07-22T13:02:00Z"))
+            uow.commit()
+        with self.assertRaises(RunGraphReadError) as caught:
+            self.read("run-a")
+        self.assertEqual(caught.exception.category, "unavailable")
+
+
+class RunGraphReadRetryTests(RunGraphPostgresFixture, unittest.TestCase):
     def test_two_runs_of_one_approved_plan_keep_separate_journals_and_claims(self):
-        self.reset_retry_truth()
+        plan = coordinator_fixture.single_activity_plan()
+        coordinator_fixture.ExecutionCoordinatorTests.seed_execution_request(self, plan=plan, source_only=True)
+        self.start_run("a", plan, journal=(("start-api", ActivityEventKind.STEP_STARTED),
+                                           ("start-api", ActivityEventKind.STEP_FAILED)))
+        worker = ExecutionWorkerAuthority("worker-a", (PolicyScope.EXECUTION_OPERATE,))
+        fence = ExecutionLeaseFence("worker-a", 1)
+        lifecycle = RunLifecycleCommandService(self.unit_of_work, clock=lambda: "2026-07-22T13:02:00Z",
+                                               id_factory=coordinator_fixture.Sequence("failed-a", "fail-action-a"))
+        lifecycle.execute(FailActivityRun("run-a", worker, fence, IdempotencyKey("fail-a"),
+                                          FailureEvidence(FailureCategory.TERMINAL, "failed", "Start failed")))
         prior = self.read("run-a")
-        service = self.retry_service("run-b", "retry-decision", "run-b-opened", "retry-action")
-        service.execute(self.retry_command())
+        retry = ActivityRunRetryCommandService(self.unit_of_work,
+            id_factory=coordinator_fixture.Sequence("run-b", "retry-decision", "run-b-opened", "retry-action"))
+        retry.execute(RetryFailedActivityRun("request-a", RunId("run-a"), fence,
+            RecoveryAuthority("operator-a", "authority-a", (RecoveryScope.OPERATE,)), IdempotencyKey("retry-a")))
+
         first = self.read("run-a")
         second = self.read("run-b")
         self.assertEqual(first["request_id"], second["request_id"])
@@ -242,8 +270,8 @@ class RunGraphReadRetryTests(PostgresActivityRunRetryFixture, RunGraphPostgresFi
         self.assertEqual(second["run_status"], "claimed")
         self.assertEqual(first["activities"], prior["activities"])
         self.assertEqual([(step["activity_id"], step["schedule_state"]) for step in first["activities"]],
-                         [("start-runtime", "failed")])
+                         [("start-api", "failed")])
         self.assertEqual([(step["activity_id"], step["schedule_state"]) for step in second["activities"]],
-                         [("start-runtime", "ready")])
+                         [("start-api", "ready")])
         self.assertIsNone(first["claim"])
-        self.assertEqual(second["claim"]["generation"], self.seeded_fence.generation)
+        self.assertEqual(second["claim"]["generation"], fence.generation)

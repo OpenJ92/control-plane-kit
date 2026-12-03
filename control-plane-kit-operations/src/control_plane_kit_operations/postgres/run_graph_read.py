@@ -43,14 +43,24 @@ class RunGraphSnapshot:
         stores = self._stores
         # Establish disclosure before loading even the run's size or payload.
         rows = read.query(
-            "SELECT transaction_timestamp()::text FROM cpk_activity_runs r "
-            "JOIN cpk_execution_requests q ON q.request_id=r.request_id "
-            "WHERE r.run_id=%s AND q.workspace_id=%s",
-            (run_id, workspace_id), records=1, octets=64, cells=1, identities=2,
+            """SELECT transaction_timestamp()::text,
+                      EXISTS (SELECT 1 FROM cpk_activity_plans p
+                              JOIN cpk_operation_sessions s ON s.session_id=p.session_id
+                              WHERE p.plan_id=r.plan_id AND p.plan_id=q.plan_id
+                                AND s.session_id=q.session_id AND s.workspace_id=q.workspace_id),
+                      EXISTS (SELECT 1 FROM cpk_approval_requests a
+                              JOIN cpk_operation_sessions s ON s.session_id=a.session_id
+                              WHERE a.request_id=q.approval_request_id AND s.workspace_id=q.workspace_id)
+               FROM cpk_activity_runs r JOIN cpk_execution_requests q ON q.request_id=r.request_id
+               WHERE r.run_id=%s AND q.workspace_id=%s""",
+            (run_id, workspace_id), records=1, octets=66, cells=3, identities=6,
         )
         if not rows:
             raise RunGraphReadError("missing")
-        snapshot_at = decode_postgres_timestamp(datetime.fromisoformat(rows[0][0]))
+        timestamp, scoped_plan, scoped_approval = rows[0]
+        if not (scoped_plan and scoped_approval):
+            raise _Unavailable
+        snapshot_at = decode_postgres_timestamp(datetime.fromisoformat(timestamp))
         run = stores.execution.get_run(run_id)
         request = stores.execution.get_request(run.admission.request_id)
         session = stores.activity_history.get_session(request.identity.session_id)
@@ -63,9 +73,11 @@ class RunGraphSnapshot:
         planned = {activity.activity_id.value for activity in plan.plan.activities}
         if activity_id is not None and activity_id not in planned:
             raise RunGraphReadError("missing")
-        latest_run = stores.execution.get_latest_run_for_request(request.identity.request_id)
-        if latest_run.plan_id != run.plan_id:
+        latest = read.bounded_rows("cpk_activity_runs", (("run_id", "text", 200), ("plan_id", "text", 2048)),
+            "request_id=%s", (request.identity.request_id,), order="attempt DESC")
+        if not latest or latest[0][1] != run.plan_id:
             raise _Unavailable
+        latest_run_id = latest[0][0]
         events = stores.execution.events_for_run(run_id)
         if any(event.activity_id is not None and event.activity_id not in planned for event in events):
             raise _Unavailable
@@ -79,7 +91,7 @@ class RunGraphSnapshot:
         commands = _commands(read, run, planned)
         calls = _invocations(read, where, params, workspace_id, planned, attempts, commands)
         return project_run_graph(workspace_id=workspace_id, run=run, request=request, plan=plan,
-            events=events, snapshot_at=snapshot_at, latest_run_id=latest_run.run_id,
+            events=events, snapshot_at=snapshot_at, latest_run_id=latest_run_id,
             attempts=tuple(summary for _, summary in attempts.values()),
             commands=tuple(summary for _, summary in commands.values()),
             invocations=calls, activity_id=activity_id)
@@ -98,19 +110,21 @@ def _attempts(stores, read, where, params, events, workspace_id, request):
         record = effect_attempt_store._record_from_events(row, by_event[row[15]], by_event[row[18]])
         state = record.state
         summary = dict(activity_id=state.identity.activity_id, attempt=state.identity.attempt,
-                       status=state.status.value, original_event_id=record.original_start_event.event_id,
+                       status=state.status.value, worker_id=state.fence.worker_id,
+                       claim_generation=state.fence.generation, original_event_id=record.original_start_event.event_id,
                        latest_event_id=record.latest_transition_event.event_id, outcome=None)
         attempts[(state.identity.activity_id, state.identity.attempt)] = (record, summary)
 
     outcomes = read.bounded_rows("cpk_effect_attempt_outcomes",
         (("activity_id", "text", 200), ("attempt", "int", 12), ("direct_event_id", "text", 2048),
-         ("request_id", "text", 2048)), where, params,
+         ("request_id", "text", 2048), ("workspace_id", "text", 2048)), where, params,
         maximum=MAX_EFFECT_ROWS, point=False, order="activity_id,attempt")
-    for step_id, number, event_id, request_id in outcomes:
+    for step_id, number, event_id, request_id, outcome_workspace in outcomes:
+        if outcome_workspace != workspace_id or request_id != request.identity.request_id:
+            raise _Unavailable
         attempt, summary = attempts[(step_id, number)]
         direct = stores.effect_outcomes.get(attempt.state.identity, event_id)
-        if (direct.workspace_id != workspace_id or request_id != request.identity.request_id
-                or direct.attempt.original_start_event != attempt.original_start_event
+        if (direct.workspace_id != workspace_id or direct.attempt.original_start_event != attempt.original_start_event
                 or direct.attempt.state.request_fingerprint != attempt.state.request_fingerprint):
             raise _Unavailable
         decision = attempt.state.recovery_decision

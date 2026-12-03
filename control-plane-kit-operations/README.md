@@ -521,5 +521,8 @@ the graph on one activity while retaining its prerequisite context.
 The result keeps the run’s current claim, command receipts, attempts and
 invocations at their respective scopes. A planned acquisition, an admitted
 call awaiting a reply and a returned call have distinct representations.
+Each attempt retains its original worker and claim generation. An empty invocation
+list means no correlated record was found. Older histories can lack markers, so
+absence alone cannot establish that dispatch never happened.
 An expired lease or a recorded return grants no dispatch authority. A read
 that cannot obtain sufficient evidence returns a bounded failure category.

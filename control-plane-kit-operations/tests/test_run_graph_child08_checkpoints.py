@@ -6,6 +6,7 @@ Run, actor, target, graph, journal IDs and timestamps belong to disposable fixtu
 from dataclasses import replace
 import unittest
 
+from control_plane_kit_core.operations import EffectAttemptIdentity
 from control_plane_kit_core.node_control import NodeHealthReadKind
 from control_plane_kit_core.operations.lifecycle import ActivityEventKind
 from control_plane_kit_core.planning import (
@@ -81,6 +82,11 @@ class RunGraphChild08CheckpointTests(graph_reader.RunGraphPostgresFixture, unitt
 
 
 class RunGraphVerificationEvidenceTests(sample._HttpSampleFixture, unittest.TestCase):
+    def history_events(self, history):
+        opened, = super().history_events(history)
+        # The recovery fixture offsets event times. This read needs the original run opening.
+        return (replace(opened, occurred_at="2026-08-15T03:59:10Z"),)
+
     def test_original_acquisition_distinguishes_planned_pending_and_returned(self):
         from control_plane_kit_operations.read_services.run_graph import RunGraphReadService
 
@@ -88,6 +94,9 @@ class RunGraphVerificationEvidenceTests(sample._HttpSampleFixture, unittest.Test
         marker = port.marker
         context = principal(scopes=(PolicyScope.INSTANCE_WORKSPACE_READ,)).command_context(marker.workspace_id)
         reader = RunGraphReadService(self.unit_of_work)
+        identity = EffectAttemptIdentity(marker.command.run_id, marker.activity_id, marker.attempt)
+        with self.unit_of_work() as uow:
+            original_fence = uow.stores.effect_attempts.get(identity).state.fence
 
         def detail():
             return reader.read(marker.workspace_id, marker.command.run_id, context=context,
@@ -100,6 +109,8 @@ class RunGraphVerificationEvidenceTests(sample._HttpSampleFixture, unittest.Test
             self.assertEqual(invocation["kind"], "ordinary-verification-acquisition")
             self.assertEqual((invocation["disposition"], invocation["outcome"]), (disposition, outcome))
             attempt, = document["attempts"]
+            self.assertEqual((attempt["worker_id"], attempt["claim_generation"]),
+                             (original_fence.worker_id, original_fence.generation))
             self.assertIsNone(attempt["outcome"])
 
         before = detail()
