@@ -466,7 +466,28 @@ class ManagedSelectedUpdateExecutionTests(LifecycleLockFixture, chain.ManagedApp
         return marker
 
     async def test_interrupted_retained_replacement_keeps_its_original_planned_dispatch(self):
-        await self.interrupt_retained_replacement()
+        from control_plane_kit_core.policies import PolicyScope
+        from control_plane_kit_operations.postgres import PostgresUnitOfWork
+        from control_plane_kit_operations.read_services.run_graph import RunGraphReadService
+        from tests.draft_catalogue_fixture import principal
+
+        marker = await self.interrupt_retained_replacement()
+        reader = principal(scopes=(PolicyScope.INSTANCE_WORKSPACE_READ,)).command_context(marker.workspace_id)
+        detail = RunGraphReadService(lambda: PostgresUnitOfWork(self.tracker._connect)).read(
+            marker.workspace_id, marker.command.run_id, context=reader, activity_id=marker.activity_id,
+        ).descriptor()
+        calls = detail["invocations"]
+        dispatch, = (call for call in calls if call["kind"] == "prepared-runtime-dispatch")
+        self.assertEqual((dispatch["invocation_id"], dispatch["disposition"], dispatch["outcome"]),
+                         (marker.invocation_id, "planned", None))
+        with self.unit_of_work() as uow:
+            original = uow.stores.execution.command_invocations(marker.command).items
+        reads = [call for call in calls if call["kind"] == "secret-resolution"]
+        self.assertEqual({call["invocation_id"] for call in reads},
+                         {record.invocation_id for record in original if record.kind.value == "secret-resolution"})
+        self.assertTrue(reads)
+        self.assertTrue(all(call["outcome"] == "returned" for call in reads))
+        self.assertEqual(tuple(self.runtime.calls), self.origin_calls)
 
     async def assert_handoff_refusal(self, marker, reason, *, competing_record=None):
         from control_plane_kit_core.policies import PolicyScope

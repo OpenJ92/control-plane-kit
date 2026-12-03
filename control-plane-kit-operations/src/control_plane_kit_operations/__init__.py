@@ -678,6 +678,10 @@ from .read_pages import (
     read_cursor_from_mapping,
 )
 from .read_services import (
+    RunGraph,
+    RunGraphActivity,
+    RunGraphReadError,
+    RunGraphReadService,
     ActivityRecoveryQuery,
     ActivityRecoveryProposal,
     ActivityRecoveryError,
@@ -1174,6 +1178,10 @@ __all__ = [
     "RuntimeAuthorityAuthorizationDenied",
     "RecordOperationAction",
     "ReadModelError",
+    "RunGraph",
+    "RunGraphActivity",
+    "RunGraphReadError",
+    "RunGraphReadService",
     "ActivityRecoveryQuery",
     "ActivityRecoveryProposal",
     "ActivityRecoveryError",

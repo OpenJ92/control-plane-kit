@@ -2299,6 +2299,89 @@
       ]
     },
     {
+      "module": "control_plane_kit_operations.read_services.run_graph",
+      "destination": "control_plane_kit_operations.read_services.run_graph",
+      "source": "control-plane-kit-operations/src/control_plane_kit_operations/read_services/run_graph.py",
+      "owner": "operation",
+      "role": "read-projection",
+      "semantic_roles": [
+        "values",
+        "read-projection"
+      ],
+      "movement": "remain",
+      "migration_prerequisites": [],
+      "canonical_public_exports": [
+        "RunGraph",
+        "RunGraphActivity",
+        "RunGraphReadError",
+        "RunGraphReadService"
+      ],
+      "internal_dependencies": [
+        "control_plane_kit_core.identity",
+        "control_plane_kit_core.operations.lifecycle",
+        "control_plane_kit_core.operations.run_identity",
+        "control_plane_kit_core.planning.activity_plan",
+        "control_plane_kit_core.planning.codec",
+        "control_plane_kit_core.planning.saga",
+        "control_plane_kit_core.policies",
+        "control_plane_kit_operations.activity_journal",
+        "control_plane_kit_operations.lifecycle",
+        "control_plane_kit_operations.read_services.errors"
+      ],
+      "known_package_consumers": [
+        "control_plane_kit_operations.read_services",
+        "control_plane_kit_operations.postgres.run_graph_read"
+      ],
+      "optional_external_dependencies": [],
+      "protecting_tests": [
+        "tests/test_run_graph_read.py",
+        "tests/test_run_graph_authority.py",
+        "tests/test_run_graph_child08_checkpoints.py",
+        "tests/test_read_services_package.py"
+      ],
+      "motivation": "One workspace-authorized read interprets an approved plan and complete run journal. Inspection has no execution authority."
+    },
+    {
+      "module": "control_plane_kit_operations.postgres.run_graph_read",
+      "destination": "control_plane_kit_operations.postgres.run_graph_read",
+      "source": "control-plane-kit-operations/src/control_plane_kit_operations/postgres/run_graph_read.py",
+      "owner": "operation",
+      "role": "durable-control-plane-operation",
+      "semantic_roles": [
+        "persistence",
+        "validation",
+        "read-projection"
+      ],
+      "movement": "remain",
+      "migration_prerequisites": [],
+      "canonical_public_exports": [],
+      "internal_dependencies": [
+        "control_plane_kit_core.operations",
+        "control_plane_kit_operations._execution_lease_recovery_support",
+        "control_plane_kit_operations.effect_attempts",
+        "control_plane_kit_operations.execution_invocations",
+        "control_plane_kit_operations.lifecycle",
+        "control_plane_kit_operations.receiver_execution_scopes",
+        "control_plane_kit_operations.read_services.run_graph",
+        "control_plane_kit_operations.postgres.effect_attempt_store",
+        "control_plane_kit_operations.postgres.configuration_evidence",
+        "control_plane_kit_operations.postgres.execution",
+        "control_plane_kit_operations.postgres.temporal"
+      ],
+      "known_package_consumers": [
+        "control_plane_kit_operations.postgres.unit_of_work"
+      ],
+      "optional_external_dependencies": [
+        "rfc8785"
+      ],
+      "protecting_tests": [
+        "tests/test_postgres_run_graph_evidence.py",
+        "tests/test_run_graph_read.py",
+        "tests/test_managed_selected_update_execution.py"
+      ],
+      "motivation": "One bounded, repeatable read resolves the run, plan, approvals and retained effects under their owning record identities."
+    },
+    {
       "module": "control_plane_kit_operations.read_services.activity_recovery",
       "destination": "control_plane_kit_operations.read_services.activity_recovery",
       "source": "control-plane-kit-operations/src/control_plane_kit_operations/read_services/activity_recovery.py",

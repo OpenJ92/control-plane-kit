@@ -11,6 +11,7 @@ import control_plane_kit_operations.read_services as read_services
 
 _EXPECTED_MODULES = {
     "activity_recovery",
+    "run_graph",
     "__init__",
     "_redaction",
     "authority_secrets",
@@ -30,6 +31,10 @@ _EXPECTED_MODULES = {
 }
 
 _PUBLIC_OWNERS = {
+    "RunGraph": "run_graph",
+    "RunGraphActivity": "run_graph",
+    "RunGraphReadError": "run_graph",
+    "RunGraphReadService": "run_graph",
     "ActivityRecoveryQuery": "activity_recovery",
     "ActivityRecoveryProposal": "activity_recovery",
     "ActivityRecoveryError": "activity_recovery",
@@ -151,6 +156,7 @@ class ReadServicesPackageTests(unittest.TestCase):
                 )
                 for name in {
                     "activity_recovery",
+                    "run_graph",
                     "errors",
                     "instance",
                     "models",
