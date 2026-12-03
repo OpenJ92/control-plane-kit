@@ -6,7 +6,7 @@ Run, actor, target, graph, journal IDs and timestamps belong to disposable fixtu
 from dataclasses import replace
 import unittest
 
-from control_plane_kit_core.operations import EffectAttemptIdentity
+from control_plane_kit_core.operations import EffectAttemptIdentity, RunId
 from control_plane_kit_core.node_control import NodeHealthReadKind
 from control_plane_kit_core.operations.lifecycle import ActivityEventKind
 from control_plane_kit_core.planning import (
@@ -94,7 +94,7 @@ class RunGraphVerificationEvidenceTests(sample._HttpSampleFixture, unittest.Test
         marker = port.marker
         context = principal(scopes=(PolicyScope.INSTANCE_WORKSPACE_READ,)).command_context(marker.workspace_id)
         reader = RunGraphReadService(self.unit_of_work)
-        identity = EffectAttemptIdentity(marker.command.run_id, marker.activity_id, marker.attempt)
+        identity = EffectAttemptIdentity(RunId(marker.command.run_id), marker.activity_id, marker.attempt)
         with self.unit_of_work() as uow:
             original_fence = uow.stores.effect_attempts.get(identity).state.fence
 
