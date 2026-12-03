@@ -184,7 +184,9 @@ from control_plane_kit_operations.products import (
     ProductRegistrationService,
     RegisterImagePullAuthorityCommand,
 )
-from control_plane_kit_operations.read_services import InstanceReadService, ReadModelError
+from control_plane_kit_operations.read_services import (
+    InstanceReadService, ReadModelError, RunGraphReadError, RunGraphReadService,
+)
 from control_plane_kit_operations.workspace_inventory import WorkspaceInventoryError, WorkspaceInventoryReadService
 from control_plane_kit_operations.read_services.receiver_authoring_context import (
     ReceiverAuthoringContextError, ReceiverAuthoringContextQuery, ReceiverAuthoringContextReadService,
@@ -427,6 +429,7 @@ _ROUTE_AUTHORIZATION_POLICIES: dict[str, RouteAuthorizationPolicy] = {
     "read.session-plans": _WORKSPACE_READ,
     "read.session-approvals": _WORKSPACE_READ,
     "read.run-events": _WORKSPACE_READ,
+    "read.run-graph": _WORKSPACE_READ,
     "read.plan-runs": _WORKSPACE_READ,
     "read.plan-detail": _WORKSPACE_READ,
     "read.approval-detail": _WORKSPACE_READ,
@@ -804,7 +807,16 @@ class CpkServerReadService:
             if request.route_id in _CLOSED_READ_ARGUMENTS
             else None
         )
-        _trusted_context(request, values=read_arguments)
+        context = _trusted_context(request, values=read_arguments)
+        if request.route_id == "read.run-graph":
+            activity_id = _text(read_arguments, "activity_id") if "activity_id" in read_arguments else None
+            try:
+                return RunGraphReadService(self._unit_of_work_factory).read(
+                    context.workspace_id, _text(read_arguments, "run_id"), context=context,
+                    activity_id=activity_id,
+                ).descriptor()
+            except RunGraphReadError as error:
+                raise CpkServerApplicationError(error.status, str(error)) from None
         page_request = None
         if request.route_id in _PAGED_READ_COLLECTIONS:
             page_failure = False
@@ -2985,6 +2997,7 @@ _CLOSED_READ_ARGUMENTS = {
     "read.pending-approvals": (None, True),
     "read.plan-runs": ("plan_id", True),
     "read.run-events": ("run_id", True),
+    "read.run-graph": ("run_id", False),
     "read.session-detail": ("session_id", False),
     "read.plan-detail": ("plan_id", False),
     "read.approval-detail": ("approval_id", False),
@@ -3045,6 +3058,8 @@ def _closed_read_arguments(request: CpkServerRouteRequest) -> dict[str, object]:
     optional = {"limit", "after"} if paged else set()
     if request.route_id == "read.receiver-authoring-context":
         optional = {"expected", "pending_draft"}
+    elif request.route_id == "read.run-graph":
+        optional = {"activity_id"}
     path = dict(request.path_parameters)
     payload = dict(request.payload)
     if request.surface == "http":

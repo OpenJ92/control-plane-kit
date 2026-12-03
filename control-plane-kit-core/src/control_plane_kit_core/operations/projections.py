@@ -46,6 +46,7 @@ class ReadProjectionKind(StrEnum):
     SESSION_PLANS = "session-plans"
     SESSION_APPROVALS = "session-approvals"
     RUN_EVENTS = "run-events"
+    RUN_GRAPH = "run-graph"
     PLAN_RUNS = "plan-runs"
     PLAN_DETAIL = "plan-detail"
     APPROVAL_DETAIL = "approval-detail"
@@ -92,6 +93,7 @@ class ReadProjectionPolicy(StrEnum):
     REDACTED_OPERATOR_OVERVIEW = "redacted-operator-overview"
     REDACTED_CONTROL_SURFACE = "redacted-control-surface"
     REDACTED_PAGED_HISTORY = "redacted-paged-history"
+    REDACTED_RUN_EVIDENCE = "redacted-run-evidence"
     PINNED_PLAN_AND_RECOVERY = "pinned-plan-and-recovery"
     OBSERVED_STATE_EVIDENCE = "observed-state-evidence"
     REDACTED_RUNTIME_AUTHORITY = "redacted-runtime-authority"
@@ -491,6 +493,12 @@ _CANONICAL_PROJECTIONS = (
         ReadProjectionPolicy.OBSERVED_STATE_EVIDENCE,
         paged=True,
         max_page_size=100,
+    ),
+    _ProjectionDefinition(
+        "read.run-graph",
+        ReadProjectionKind.RUN_GRAPH,
+        "RunGraphReadResponse",
+        ReadProjectionPolicy.REDACTED_RUN_EVIDENCE,
     ),
     _ProjectionDefinition(
         "read.run-events",

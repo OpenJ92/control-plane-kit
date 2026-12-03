@@ -411,6 +411,11 @@ def operator_read_http_routes() -> tuple[HttpApiRouteContract, ...]:
                 "PlanRunsReadResponse",
             ),
             (
+                "read.run-graph",
+                "/workspaces/{workspace_id}/runs/{run_id}/graph",
+                "RunGraphReadResponse",
+            ),
+            (
                 "read.run-events",
                 "/workspaces/{workspace_id}/runs/{run_id}/events",
                 "RunEventsReadResponse",
@@ -1035,6 +1040,15 @@ def operator_command_http_routes() -> tuple[HttpApiRouteContract, ...]:
     )
 
 
+_READ_REQUEST_SCHEMAS = {
+    "read.prepared-replacement-handoff": ("PreparedReplacementHandoffQuery", 4096),
+    "read.product-topology-preview": ("ProductTopologyPreviewRequest", 1048576),
+    "read.workspaces": ("WorkspaceInventoryReadRequest", 16384),
+    "read.receiver-authoring-context": ("ReceiverAuthoringContextReadRequest", 16384),
+    "read.run-graph": ("RunGraphReadRequest", 16384),
+}
+
+
 def _read_route(
     route_id: str,
     path_template: str,
@@ -1047,13 +1061,10 @@ def _read_route(
         service_role=ControlPlaneServiceRole.READS,
         auth_scope=HttpAuthScope.READ,
         safety=HttpOperationSafety.READ_ONLY,
-        request_schema=HttpSchemaRef("PreparedReplacementHandoffQuery", max_bytes=4096)
-        if route_id == "read.prepared-replacement-handoff" else HttpSchemaRef("ProductTopologyPreviewRequest", max_bytes=1048576)
-        if route_id == "read.product-topology-preview" else HttpSchemaRef("WorkspaceInventoryReadRequest", max_bytes=16384)
-        if route_id == "read.workspaces" else HttpSchemaRef("ReceiverAuthoringContextReadRequest", max_bytes=16384)
-        if route_id == "read.receiver-authoring-context" else HttpSchemaRef("EmptyRequest", max_bytes=1024),
+        request_schema=HttpSchemaRef(*_READ_REQUEST_SCHEMAS.get(route_id, ("EmptyRequest", 1024))),
         response_schema=HttpSchemaRef(response_schema, max_bytes=1048576 if route_id in {
             "read.receiver-authoring-context",
+            "read.run-graph",
             "read.product-topology-preview",
             "read.workspaces",
             "read.products", "read.product-detail",
