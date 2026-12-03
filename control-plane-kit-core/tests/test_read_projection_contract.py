@@ -362,6 +362,8 @@ class ReadProjectionContractTests(unittest.TestCase):
                     True,
                     True,
                 ),
+                ("read.run-graph", getattr(ReadProjectionKind, "RUN_GRAPH", None),
+                 "RunGraphReadResponse", getattr(ReadProjectionPolicy, "REDACTED_RUN_EVIDENCE", None), True, False),
                 (
                     "read.runtime-authorities",
                     ReadProjectionKind.RUNTIME_AUTHORITIES,

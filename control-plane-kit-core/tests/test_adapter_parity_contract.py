@@ -194,6 +194,7 @@ class AdapterParityContractTests(unittest.TestCase):
                     "list_run_events",
                     "RunEventsReadResponse",
                 ),
+                ("read.run-graph", "read.run-graph", "get_run_graph", "RunGraphReadResponse"),
                 (
                     "read.runtime-authorities",
                     "read.runtime-authorities",

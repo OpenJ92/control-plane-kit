@@ -1022,6 +1022,7 @@ _OPERATOR_READ_PROJECTIONS = (
         "list_plan_runs",
         "PlanRunsReadResponse",
     ),
+    ("read.run-graph", "read.run-graph", "get_run_graph", "RunGraphReadResponse"),
     (
         "read.run-events",
         "read.run-events",
