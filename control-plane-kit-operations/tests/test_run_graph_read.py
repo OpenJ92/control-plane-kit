@@ -275,3 +275,48 @@ class RunGraphReadRetryTests(RunGraphPostgresFixture, unittest.TestCase):
                          [("start-api", "ready")])
         self.assertIsNone(first["claim"])
         self.assertEqual(second["claim"]["generation"], fence.generation)
+
+
+class RunGraphRouteTests(RunGraphPostgresFixture, unittest.TestCase):
+    def setUp(self):
+        super().setUp()
+        self.seed_plans()
+
+    def route(self, surface, coordinates, payload=None, *, actor=None):
+        from control_plane_kit_core.operations import ControlPlaneServiceRole
+        from control_plane_kit_operations.cpk_server import CpkServerReadService
+        from tests.draft_catalogue_fixture import CatalogueRequest
+
+        if actor is None:
+            actor = principal(scopes=(PolicyScope.INSTANCE_WORKSPACE_READ,))
+        payload = {} if payload is None else payload
+        path = coordinates if surface == "http" else {}
+        arguments = payload if surface == "http" else {**coordinates, **payload}
+        request = CatalogueRequest(surface, "read.run-graph", ControlPlaneServiceRole.READS,
+                                   path, arguments, actor)
+        return CpkServerReadService(self.unit_of_work).handle(request)
+
+    def test_both_route_frames_return_the_owner_projection(self):
+        coordinates = {"workspace_id": "workspace-a", "run_id": "run-a"}
+        for focus in ({}, {"activity_id": "final"}):
+            context = principal(scopes=(PolicyScope.INSTANCE_WORKSPACE_READ,)).command_context("workspace-a")
+            owner = self.reader_type()(self.unit_of_work).read("workspace-a", "run-a", context=context,
+                                                                **focus).descriptor()
+            for surface in ("http", "mcp"):
+                with self.subTest(surface=surface, focus=focus):
+                    returned = self.route(surface, coordinates, focus)
+                    # Each independent call observes the run at its own transaction time.
+                    self.assertEqual({**returned, "snapshot_at": owner["snapshot_at"]}, owner)
+
+    def test_request_scope_unknown_activity_and_malformed_focus_fail_closed(self):
+        from control_plane_kit_operations.cpk_server import CpkServerApplicationError
+
+        coordinates = {"workspace_id": "workspace-a", "run_id": "run-a"}
+        for surface in ("http", "mcp"):
+            for extra, actor, status in (({}, principal(scopes=()), 403),
+                    ({"activity_id": "missing"}, None, 404), ({"activity_id": None}, None, 400),
+                    ({"activity_id": 42}, None, 400), ({"limit": 1}, None, 400)):
+                with self.subTest(surface=surface, extra=extra, status=status):
+                    with self.assertRaises(CpkServerApplicationError) as raised:
+                        self.route(surface, coordinates, extra, actor=actor)
+                    self.assertEqual(raised.exception.status, status)
