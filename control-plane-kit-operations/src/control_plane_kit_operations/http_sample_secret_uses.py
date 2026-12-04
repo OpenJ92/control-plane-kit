@@ -128,6 +128,11 @@ def prepare_http_sample_uses_in_unit_of_work(unit, *, context, actor_scopes, req
     return _checked(lambda: _pair(unit, context, actor_scopes, requested_at, allow_create=True))
 
 
+def require_retained_http_sample_pair(unit, *, context, actor_scopes):
+    """Recheck both existing key registrations and grants without issuing new grants."""
+    return _checked(lambda: _pair(unit, context, actor_scopes, None, allow_create=False))
+
+
 def reauthorize_http_sample_use_in_unit_of_work(unit, *, context, actor_scopes, authorization_id):
     """Reauthorize the exact original role; missing evidence cannot create rows."""
     def reauthorize():

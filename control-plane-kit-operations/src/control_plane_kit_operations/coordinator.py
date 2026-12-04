@@ -1212,11 +1212,31 @@ class ExecutionCoordinator:
                 if not decision.allowed:
                     raise ExecutionCoordinatorDenied("current worker authorization is required")
             replay = self._admit_command(execution, provenance, linked_handoff=handoff_id)
-            if replay is not None:
+            recording_only = replay is not None
+            if recording_only and (not ordinary or replay.status is not CoordinatorStatus.UNCERTAIN
+                    or marker.outcome is not ExecutionInvocationOutcome.RETURNED):
                 return replay
+            reference = ExecutionCommandReference(execution.run_id, execution.idempotency_key.value,
+                _execution_command_fingerprint(execution, provenance))
+            transition = EffectAttemptTransition(EffectAttemptTransitionKind.STARTED, identity,
+                request_fingerprint=original.request_fingerprint)
+            start = StartEffectAttempt(request.identity.request_id, transition, original.intent,
+                execution.authority, execution.fence)
+            binding = dict(command_context=EffectCommandContext(command.context, reference),
+                start=start, attempt=attempt, dispatch_id=original_dispatch_id, handoff_id=handoff_id)
+            if recording_only and attempt.state.status is EffectAttemptStatus.SUCCEEDED:
+                bound = self._invocation_service.bind_ordinary_handoff(**binding, for_execution=True, recording_only=True)
+                return self._acknowledge_folded_handoff(execution, bound)
             with self._unit_of_work_factory() as uow, _joined_read(uow.stores.connection):
                 stores = uow.stores
                 request, run = _locked_request_and_run(stores, execution)
+                if recording_only:
+                    receipt = stores.execution.command_receipt_for_idempotency(execution.run_id, execution.idempotency_key.value)
+                    if receipt is None or receipt.status is not ExecutionCommandReceiptStatus.INCOMPLETE:
+                        return replay
+                    result = self._invocation_service.recorded_ordinary_result(stores, marker, original.intent)
+                    if result is None:
+                        return replay
                 (plan, base, desired), events, read = stores.configuration_preparation._snapshot(request, run)
                 activity = plan.plan.activity(original.intent.activity_id)
                 projection = project_activity_journal(plan.plan, activity_journal_events(events))
@@ -1240,27 +1260,20 @@ class ExecutionCoordinator:
                     runtime_authorities=material.runtime_authorities, runtime_authority_deliveries=material.runtime_authority_deliveries,
                     ingress_authorities=material.ingress_authorities, ingress_resources=material.ingress_resources,
                     generated_ingress_secrets=material.generated_ingress_secrets)
-            reference = ExecutionCommandReference(execution.run_id, execution.idempotency_key.value,
-                _execution_command_fingerprint(execution, provenance))
-            transition = EffectAttemptTransition(EffectAttemptTransitionKind.STARTED, identity,
-                request_fingerprint=original.request_fingerprint)
-            start = StartEffectAttempt(request.identity.request_id, transition, original.intent,
-                execution.authority, execution.fence)
-            binding = dict(command_context=EffectCommandContext(command.context, reference),
-                start=start, attempt=attempt, dispatch_id=original_dispatch_id, handoff_id=handoff_id)
             if ordinary:
-                bound = self._invocation_service.bind_ordinary_handoff(**binding, for_execution=True)
+                bound = self._invocation_service.bind_ordinary_handoff(**binding, for_execution=True, recording_only=recording_only)
             else:
                 bound = self._invocation_service.bind_handoff(**binding)
             effect = runtime_effect_request_for_intent(original.intent,
                 effect_id=attempt.original_start_event.event_id, secret_resolution_grants=())
-            # The adapter consumes the original invocation outside the database transaction.
-            result = self._adapter.execute_runtime(realization, effect, invocations=bound)
-            final = (self._invocation_service.inspect_ordinary_verification(bound, result) if ordinary
-                     else self._invocation_service.inspect_runtime_dispatch(bound))
-            if final.disposition is not ExecutionInvocationDisposition.ADMITTED or final.outcome in (
-                    None, ExecutionInvocationOutcome.PENDING):
-                raise ExecutionInvocationConflict(final.invocation_id)
+            if not recording_only:
+                result = self._adapter.execute_runtime(realization, effect, invocations=bound)
+            if not ordinary:
+                final = self._invocation_service.inspect_runtime_dispatch(bound)
+                if final.disposition is not ExecutionInvocationDisposition.ADMITTED or final.outcome in (
+                        None, ExecutionInvocationOutcome.PENDING):
+                    raise ExecutionInvocationConflict(final.invocation_id)
+            # The ordinary result is checked against locked evidence in the fold transaction.
             result = _admit_runtime_result(effect, _admit_managed_installation_result(realization, effect, result))
             outcome = ExecutionEffectOutcome(identity, original.request_fingerprint, result)
             fold = FoldEffectAttempt(request.identity.request_id, effect_outcome_transition(outcome),
@@ -1269,6 +1282,54 @@ class ExecutionCoordinator:
             observed = self._classify_current(self._load_context(execution), 1)
             self._complete_command(execution, observed, provenance)
             return observed
+
+    def _acknowledge_folded_handoff(self, execution, bound):
+        """Finish B's receipt when the exact fold committed before B could acknowledge it."""
+        from .execution_invocation_service import _capture_invocation_limit
+        from .postgres.configuration_evidence import _joined_read
+
+        with self._unit_of_work_factory() as uow, _capture_invocation_limit(), _joined_read(uow.stores.connection):
+            stores = uow.stores
+            reference = bound.context.receipt
+            # Serialize replay with both command identities before taking the receiver guard.
+            self._invocation_service._lock_ordinary_command(stores, bound)
+            receipt = stores.execution.command_receipt_for_idempotency(reference.run_id, reference.idempotency_key)
+            if receipt is None or receipt.intent_fingerprint != reference.intent_fingerprint:
+                raise ExecutionCoordinatorConflict("handoff command provenance changed")
+            if receipt.status is ExecutionCommandReceiptStatus.COMPLETED:
+                return _coordinator_result(receipt.result)
+            request = self._invocation_service.require_recorded_handoff_outcome(uow, bound)
+            run = stores.execution.get_run(execution.run_id)
+            (plan, _, _), events, _ = stores.configuration_preparation._snapshot(request, run)
+            event = bound.started.attempt.latest_transition_event
+            settled = run.status is ActivityRunStatus.SUCCEEDED
+            if (settled and (len(events) < 2 or events[-1].kind is not ActivityEventKind.RUN_SUCCEEDED
+                        or events[-2] != event)) or (not settled and (not events or events[-1] != event)):
+                raise ExecutionCoordinatorConflict("handoff outcome no longer matches the run history frontier")
+            projection = project_activity_journal(plan.plan, activity_journal_events(events))
+            schedule = derive_schedule(plan.plan, projection.state)
+            if projection.uncertain or schedule.failed or schedule.running or (settled and not schedule.successful):
+                raise ExecutionCoordinatorConflict("handoff outcome no longer matches the approved plan")
+            if settled:
+                result = ExecutionCoordinatorResult(run, CoordinatorStatus.COMPLETED, 1)
+            elif schedule.ready:
+                result = ExecutionCoordinatorResult(run, CoordinatorStatus.PROGRESSED, 1, schedule.ready[0].activity_id.value)
+            elif schedule.successful:
+                # The run lifecycle owns the missing RUN_SUCCEEDED event. A recording
+                # replay cannot create that additional transition.
+                return ExecutionCoordinatorResult(run, CoordinatorStatus.UNCERTAIN)
+            else:
+                raise ExecutionCoordinatorConflict("handoff receipt has no verifiable result")
+            lease = stores.execution.observe_request_lease_for_update(request.identity.request_id)
+            if lease.request != request or lease.expired:
+                raise ExecutionCoordinatorDenied("current worker lease is required")
+            saved = stores.execution.complete_command_receipt(reference.run_id, reference.idempotency_key,
+                intent_fingerprint=reference.intent_fingerprint, completed_at=self._clock(),
+                result=_command_result_record(result))
+            if saved is None:
+                raise ExecutionCoordinatorConflict("handoff completion receipt is invalid")
+            uow.commit()
+            return result
 
     def _record_preparation_failure(self, command, provenance, failure):
         if not failure.preparation_exit_acknowledged:

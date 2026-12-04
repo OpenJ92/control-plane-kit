@@ -477,7 +477,7 @@ class PostgresExecutionStore:
                 valid = expected.decided(replacement.decision, replacement.decision_at)
             elif expected.outcome is ExecutionInvocationOutcome.PENDING:
                 valid = expected.completed(replacement.outcome, replacement.completed_at,
-                    code=replacement.completion_code)
+                    code=replacement.completion_code, verification_verdict=replacement.verification_verdict)
             else:
                 valid = None
         except (OperationsRecordError, ValueError, TypeError):
@@ -2047,6 +2047,30 @@ def _require_handoff_resolution_owner(store, record, parent, request, attempt, i
     return True
 
 
+def _require_check_verdict_owner(record, intent, profile):
+    from control_plane_kit_core.verification import HttpCheck, VerificationIdentity, VerificationOutcome
+    from control_plane_kit_operations.effect_outcome_evidence import require_declared_http_verdict
+
+    check, = (candidate for candidate in profile.checks
+        if candidate.target_fingerprint == record.target_fingerprint)
+    verification = record.verification_verdict
+    expected = VerificationIdentity(intent.operation.target.node_id, intent.source.desired_graph_id, check.check_id)
+    if not check.http_sample or verification.identity != expected:
+        raise ExecutionInvocationConflict(record.invocation_id)
+    material, = intent.products
+    declaration, = (candidate for candidate in material.product.runtime_contract.verification.checks
+        if candidate.check_id == check.check_id)
+    if type(declaration) is not HttpCheck:
+        raise ExecutionInvocationConflict(record.invocation_id)
+    evidence = verification.evidence
+    if verification.outcome in (VerificationOutcome.TIMED_OUT, VerificationOutcome.REJECTED) and evidence is not None:
+        raise ExecutionInvocationConflict(record.invocation_id)
+    if verification.outcome is VerificationOutcome.MALFORMED and (
+            evidence is None or evidence.response_bytes != declaration.policy.maximum_evidence_bytes):
+        raise ExecutionInvocationConflict(record.invocation_id)
+    require_declared_http_verdict(verification, declaration)
+
+
 def _require_invocation_owners(store, record, *, fresh=False, receipt_identity_reader=None, family=None):
     """Check immutable joins; semantic permission remains with the admitting owner."""
     from control_plane_kit_core.operations import EffectAttemptIdentity
@@ -2150,6 +2174,8 @@ def _require_invocation_owners(store, record, *, fresh=False, receipt_identity_r
                 tuple(check.target_fingerprint for check in profile.checks))
             if record.target_fingerprint not in targets:
                 raise ExecutionInvocationConflict(record.invocation_id)
+            if record.verification_verdict is not None:
+                _require_check_verdict_owner(record, intent.intent, profile)
             if original is record:
                 return _VerificationFamily(record, parent, request, identity, intent, profile, attempt.state.fence)
             _require_verification_suffix_owner(original, record, parent, request,

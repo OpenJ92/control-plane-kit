@@ -37,12 +37,7 @@ from control_plane_kit_core.runtime_effects import (
 )
 from control_plane_kit_core.types import Protocol
 from control_plane_kit_core.verification import (
-    HttpVerificationEvidence,
-    RedisVerificationEvidence,
-    VerificationCapability,
     VerificationCompleted,
-    VerificationIdentity,
-    VerificationOutcome,
 )
 from control_plane_kit_operations.effect_attempts import EffectAttemptRecord
 from control_plane_kit_operations.effect_outcome_evidence import (
@@ -56,7 +51,7 @@ from control_plane_kit_operations.effect_outcome_evidence import (
     NativeConnectionOutcome,
     ObservedEffectOutcome,
     _observed_configuration_candidate,
-    effect_outcome_observation_records,
+    effect_outcome_observation_records, verification_completed_from_descriptor,
 )
 from control_plane_kit_operations.postgres.effect_attempt_intent_store import (
     EffectAttemptIntentStore,
@@ -846,61 +841,10 @@ def _result_observations(
     result = []
     for item in value:
         if type(item) is dict and item.get("type") == "verification-completed":
-            result.append(_verification_completed(item))
+            result.append(verification_completed_from_descriptor(item))
         else:
             result.append(_endpoint(item))
     return tuple(result)
-
-
-def _verification_completed(value: object) -> VerificationCompleted:
-    row = _exact_mapping(
-        value,
-        {"type", "identity", "capability", "outcome", "attempts", "evidence"},
-    )
-    if row["type"] != "verification-completed":
-        raise ValueError("runtime verification completion is invalid")
-    identity = _exact_mapping(
-        row["identity"],
-        {"node_id", "graph_id", "check_id"},
-    )
-    evidence = _verification_evidence(row["evidence"])
-    return VerificationCompleted(
-        VerificationIdentity(
-            identity["node_id"],
-            identity["graph_id"],
-            identity["check_id"],
-        ),
-        VerificationCapability(row["capability"]),
-        VerificationOutcome(row["outcome"]),
-        row["attempts"],
-        evidence,
-    )
-
-
-def _verification_evidence(value: object) -> object:
-    if value is None:
-        return None
-    if type(value) is not dict:
-        raise ValueError("runtime verification evidence is invalid")
-    kind = value.get("kind")
-    if kind == "http":
-        legacy = {"kind", "status_code", "response_bytes"}
-        keys = set(value)
-        if keys == legacy:
-            return HttpVerificationEvidence(
-                value["status_code"],
-                value["response_bytes"],
-            )
-        if keys == legacy | {"expected_body_sha256", "body_sha256_matches"}:
-            return HttpVerificationEvidence(
-                value["status_code"],
-                value["response_bytes"],
-                expected_body_sha256=value["expected_body_sha256"],
-                body_sha256_matches=value["body_sha256_matches"],
-            )
-    elif kind == "redis" and set(value) == {"kind", "response_bytes"}:
-        return RedisVerificationEvidence(value["response_bytes"])
-    raise ValueError("runtime verification evidence is invalid")
 
 
 def _endpoint(value: object) -> RuntimeEndpointObservation:

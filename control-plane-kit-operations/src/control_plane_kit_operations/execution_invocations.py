@@ -10,6 +10,8 @@ import re
 import rfc8785
 
 from control_plane_kit_core.policies import PolicyScope
+from control_plane_kit_core.verification import (HttpVerificationEvidence, VerificationCapability,
+    VerificationCompleted, VerificationIdentity)
 from control_plane_kit_operations._temporal import validate_canonical_utc_timestamp
 from control_plane_kit_operations.effect_permissions import ExecutionCommandReference
 from control_plane_kit_operations.records import OperationsRecordError
@@ -181,6 +183,8 @@ class ExecutionInvocationRecord:
     version: int = 1
     runtime_registration_id: str | None = field(default=None, kw_only=True)
 
+    verification_verdict: VerificationCompleted | None = field(default=None, kw_only=True)
+
     def __post_init__(self):
         _require(type(self.version) is int and self.version == 1
             and type(self.command) is ExecutionCommandReference)
@@ -234,6 +238,18 @@ class ExecutionInvocationRecord:
                     _require(self.completion_code in (None, "capability-outcome-unknown", "recording-uncertain"))
         else:
             _require(self.outcome is None and self.completed_at is None and self.completion_code is None)
+        verdict = self.verification_verdict
+        if verdict is not None:
+            _require(self.kind is ExecutionInvocationKind.ORDINARY_VERIFICATION_CHECK
+                and self.outcome is ExecutionInvocationOutcome.RETURNED
+                and type(verdict) is VerificationCompleted
+                and type(verdict.identity) is VerificationIdentity
+                and verdict.capability is VerificationCapability.HTTP
+                and (verdict.evidence is None or type(verdict.evidence) is HttpVerificationEvidence))
+            replace(verdict)
+            replace(verdict.identity)
+            if verdict.evidence is not None:
+                replace(verdict.evidence)
         try:
             # Use the expanded JSON representation, also bounded by the SQL row.
             size = len(json.dumps(self.descriptor(), ensure_ascii=False, allow_nan=False).encode("utf-8"))
@@ -263,11 +279,14 @@ class ExecutionInvocationRecord:
         return hashlib.sha256(rfc8785.dumps(self.correlation())).hexdigest()
 
     def descriptor(self):
-        return dict(**self.correlation(), invocation_id=self.invocation_id, created_at=self.created_at,
+        document = dict(**self.correlation(), invocation_id=self.invocation_id, created_at=self.created_at,
             disposition=self.disposition.value, decision_at=self.decision_at,
             decision=None if self.decision is None else self.decision.descriptor(),
             outcome=None if self.outcome is None else self.outcome.value,
             completed_at=self.completed_at, completion_code=self.completion_code)
+        if self.verification_verdict is not None:
+            document["verification_verdict"] = self.verification_verdict.descriptor()
+        return document
 
     @classmethod
     def from_descriptor(cls, payload):
@@ -278,9 +297,14 @@ class ExecutionInvocationRecord:
             "created_at", "disposition", "decision_at", "decision", "outcome", "completed_at", "completion_code"}
         if payload.get("kind") in (ExecutionInvocationKind.PREPARED_RUNTIME_DISPATCH.value, ExecutionInvocationKind.ORDINARY_VERIFICATION_ACQUISITION.value):
             keys.add("runtime_registration_id")
+        if "verification_verdict" in payload:
+            keys.add("verification_verdict")
         _require(set(payload) == keys)
         try:
             values = dict(payload)
+            if "verification_verdict" in values:
+                from .effect_outcome_evidence import verification_completed_from_descriptor
+                values["verification_verdict"] = verification_completed_from_descriptor(values["verification_verdict"])
             identity, slot = values.pop("invocation_id"), values.pop("slot_key")
             command = values.pop("command")
             _require(type(command) is dict and len(command) == 3 and set(command) == {"run_id", "idempotency_key", "intent_fingerprint"})
@@ -305,11 +329,12 @@ class ExecutionInvocationRecord:
             disposition=ExecutionInvocationDisposition.ADMITTED if decision.allowed else ExecutionInvocationDisposition.DENIED,
             outcome=ExecutionInvocationOutcome.PENDING if decision.allowed else None)
 
-    def completed(self, outcome, at, *, code=None):
+    def completed(self, outcome, at, *, code=None, verification_verdict=None):
         _require(self.disposition is ExecutionInvocationDisposition.ADMITTED
             and self.outcome is ExecutionInvocationOutcome.PENDING
             and type(outcome) is ExecutionInvocationOutcome and outcome is not ExecutionInvocationOutcome.PENDING)
-        return replace(self, outcome=outcome, completed_at=at, completion_code=code)
+        return replace(self, outcome=outcome, completed_at=at, completion_code=code,
+            verification_verdict=verification_verdict)
 
 
 def secret_invocation_target_fingerprint(authorization):

@@ -21,12 +21,15 @@ from tests.test_postgres_ordinary_health_handoff import _OrdinaryHealthHandoffFi
 
 class _DeclaredSampleAdapter:
     """Observe calls at the registered adapter boundary; transport qualification belongs to Servers."""
-    def __init__(self, support, *, before_send=None, after_send=None, observation_node=None):
+    def __init__(self, support, *, before_send=None, after_send=None, observation_node=None,
+                 persist_verdict=False, after_check_return=None):
         self.http_sample_support = support
         self.calls = []
         self.sends = []
         self.before_send = before_send
         self.after_send = after_send
+        self.persist_verdict = persist_verdict
+        self.after_check_return = after_check_return
         self.observation_node = observation_node
 
     def execute(self, request):
@@ -48,11 +51,18 @@ class _DeclaredSampleAdapter:
         self.sends.append(transport.record.invocation_id)
         if self.after_send:
             self.after_send()
-        check.record_outcome(transport, "returned")
         observation = VerificationCompleted(VerificationIdentity(self.observation_node or request.operation.target.node_id,
             request.source.desired_graph_id, prepared.check.check_id), VerificationCapability.HTTP,
             VerificationOutcome.PASSED, 1, HttpVerificationEvidence(200, 0))
-        return RuntimeEffectResult.succeeded(request.effect_id, observations=(observation,))
+        if self.persist_verdict:
+            check.record_outcome(transport, "returned", verification_verdict=observation)
+        else:
+            check.record_outcome(transport, "returned")
+        if self.after_check_return:
+            self.after_check_return()
+        return RuntimeEffectResult.succeeded(request.effect_id,
+            evidence={"action": "verified-healthy", "node_id": request.operation.target.node_id},
+            observations=(observation,))
 
 
 class _OrdinaryHandoffContinuationFixture(_OrdinaryHealthHandoffFixture):
