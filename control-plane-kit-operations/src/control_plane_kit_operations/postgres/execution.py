@@ -339,15 +339,15 @@ class PostgresExecutionStore:
         _require_invocation_owners(self, record)
         return record
 
-    def prepared_dispatch_command_key(self, workspace_id, run_id, activity_id, attempt, dispatch_id):
+    def prepared_handoff_command(self, workspace_id, run_id, activity_id, attempt, dispatch_id):
         """Resolve the immutable parent lock key without adopting a caller-selected key."""
         row = self._connection.execute(
-            "SELECT command_key FROM cpk_execution_command_invocations WHERE invocation_id=%s "
+            "SELECT command_key, kind FROM cpk_execution_command_invocations WHERE invocation_id=%s "
             "AND workspace_id=%s AND run_id=%s AND activity_id=%s AND attempt=%s "
-            "AND kind='prepared-runtime-dispatch'",
+            "AND kind IN ('prepared-runtime-dispatch', 'ordinary-verification-acquisition')",
             (dispatch_id, workspace_id, run_id, activity_id, attempt),
         ).fetchone()
-        return None if row is None else row[0]
+        return None if row is None else (row[0], ExecutionInvocationKind(row[1]))
 
     def command_invocation_for_slot(self, command: ExecutionCommandReference, *,
             activity_id, kind, authorization_id=None, check_target=None):

@@ -18,6 +18,7 @@ from control_plane_kit_operations.effect_permissions import (
 from control_plane_kit_operations.execution_invocations import (
     ExecutionInvocationControlError, ExecutionInvocationConflict, ExecutionInvocationDenied, ExecutionInvocationEvidenceLimit,
     ExecutionInvocationExisting, ExecutionInvocationPlanned, ExecutionInvocationRecord, ExecutionInvocationDecision,
+    SIGNED_CHECK_SCOPES,
     ExecutionInvocationKind as Kind, ExecutionInvocationDisposition as Disposition,
     ExecutionInvocationOutcome as Outcome, secret_invocation_target_fingerprint,
     signed_health_invocation_target_fingerprint,
@@ -74,8 +75,6 @@ from control_plane_kit_operations.records import ActivityRunStatus, OperationSes
 
 
 _KINDS = (Kind.ENDPOINT_OBSERVATION, Kind.SECRET_RESOLUTION, Kind.SIGNED_HEALTH_TRANSPORT)
-_SCOPES = (PolicyScope.EXECUTION_OPERATE, PolicyScope.NODE_CONTROL_READ,
-    PolicyScope.NODE_CONTROL_EXECUTE, PolicyScope.DELEGATION_KEY_USE, PolicyScope.SECRET_PROVIDER_USE)
 
 
 class BoundExecutionInvocations(Protocol):
@@ -145,7 +144,7 @@ class _BoundHealthInvocations:
 
 
 @dataclass(frozen=True, slots=True, repr=False)
-class _BoundRuntimeInvocations:
+class _RuntimeInvocationContext:
     service: object
     context: EffectCommandContext
     start: StartEffectAttempt
@@ -156,6 +155,9 @@ class _BoundRuntimeInvocations:
     owner: object = field(default_factory=object)
     control_error = ExecutionInvocationControlError
 
+
+@dataclass(frozen=True, slots=True, repr=False)
+class _BoundRuntimeInvocations(_RuntimeInvocationContext):
     def admit(self, kind, *, authorization_id=None):
         return self.service._admit_runtime(self, kind, authorization_id)
 
@@ -172,8 +174,19 @@ class _BoundHandoffInvocations(_BoundRuntimeInvocations):
     resolution_grants: tuple = field(default=(), kw_only=True)
 
 
+@dataclass(frozen=True, slots=True, repr=False)
+class _BoundOrdinaryAcquisitionHandoff(_RuntimeInvocationContext):
+    """The admitted acquisition alone; signing, transport and fold belong to continuation."""
+
+    handoff_id: str = field(kw_only=True)
+
+    def admit(self, kind):
+        _require(kind == Kind.ORDINARY_VERIFICATION_ACQUISITION.value)
+        return self.service._admit_runtime(self, kind, None)
+
+
 def _handoff_read(uow, bound):
-    if type(bound) is _BoundHandoffInvocations:
+    if type(bound) in (_BoundHandoffInvocations, _BoundOrdinaryAcquisitionHandoff):
         from .postgres.configuration_evidence import _joined_read
         return _joined_read(uow.stores.connection)
     return nullcontext()
@@ -349,7 +362,7 @@ class ExecutionInvocationService:
 
     def _binding(self, stores, bound, *, fresh):
         start = (bound.command if type(bound) is _BoundReconciliationInvocations else
-            bound.start if type(bound) in (_BoundRuntimeInvocations, _BoundOrdinaryVerificationInvocations, _BoundHandoffInvocations) else bound.start.start)
+            bound.start if isinstance(bound, _RuntimeInvocationContext) else bound.start.start)
         request = stores.execution.get_request(start.request_id)
         run = stores.execution.get_run(bound.context.receipt.run_id)
         return _require_execution_binding(stores, bound.context, request, run,
@@ -428,7 +441,7 @@ class ExecutionInvocationService:
                     _require(bound.selection.authority_ref == pinned.authority_ref
                         and bound.selection.runtime_id == start.intent.operation.target.runtime_id)
                     decision = self._permission_policy.evaluate_in_unit_of_work(uow, original,
-                        required_scopes=_SCOPES, managed_target=bound.selection)
+                        required_scopes=SIGNED_CHECK_SCOPES, managed_target=bound.selection)
                     if decision.allowed:
                         _, observation = self._health._reload_prepared_in_unit_of_work(uow, prepared)
                     else:
@@ -516,7 +529,7 @@ class ExecutionInvocationService:
             raise control
 
 
-    def _runtime_material(self, stores, context, start, started, *, handoff_id=None):
+    def _runtime_material(self, stores, context, start, started, *, handoff_id=None, handoff_kind=Kind.PREPARED_RUNTIME_DISPATCH):
         _require(type(context) is EffectCommandContext and type(start) is StartEffectAttempt
             and _valid_start_command(start) and type(started) is (NewlyStarted if handoff_id is None else ExistingAttempt))
         context.__post_init__()
@@ -544,9 +557,10 @@ class ExecutionInvocationService:
             from .prepared_runtime_invocations import require_handoff_worker
             marker = stores.execution.original_final_invocation(identity,
                 original_event_id=attempt.original_start_event.event_id,
-                request_fingerprint=attempt.state.request_fingerprint, kind=Kind.PREPARED_RUNTIME_DISPATCH)
+                request_fingerprint=attempt.state.request_fingerprint, kind=handoff_kind)
             _require(marker is not None and marker.command != context.receipt
-                and start.intent.retained_image_predecessor is not None)
+                and ((handoff_kind is Kind.PREPARED_RUNTIME_DISPATCH and start.intent.retained_image_predecessor is not None)
+                     or (handoff_kind is Kind.ORDINARY_VERIFICATION_ACQUISITION and ordinary_verification_candidate(start.intent))))
             link = load_handoff(stores, marker.invocation_id)
             require_handoff_worker(link, handoff_id=handoff_id, marker=marker,
                 request_id=start.request_id, plan_id=run.plan_id, original_fence=attempt.state.fence,
@@ -565,7 +579,7 @@ class ExecutionInvocationService:
             **({"plan": stores.activity_history.get_plan(start.intent.source.plan_id)}
                 if ordinary_verification_candidate(start.intent) else {}))
         _require(profile.target_fingerprint == marker.target_fingerprint)
-        if handoff_id is not None:
+        if handoff_id is not None and handoff_kind is Kind.PREPARED_RUNTIME_DISPATCH:
             from .prepared_runtime_invocations import require_handoff_version_pins
             require_handoff_version_pins(profile)
         return marker, runtime, profile
@@ -592,6 +606,41 @@ class ExecutionInvocationService:
         if failed:
             raise ExecutionInvocationConflict()
         return bound
+
+    def bind_ordinary_handoff(self, *, command_context, start, attempt, dispatch_id, handoff_id):
+        from .postgres.configuration_evidence import _joined_read
+        try:
+            with self._unit_of_work_factory() as uow, _capture_invocation_limit(), _joined_read(uow.stores.connection):
+                stores = uow.stores
+                started = ExistingAttempt(attempt)
+                marker, runtime, profile = self._runtime_material(stores, command_context, start, started,
+                    handoff_id=handoff_id, handoff_kind=Kind.ORDINARY_VERIFICATION_ACQUISITION)
+                _require(marker.invocation_id == dispatch_id and marker.disposition is Disposition.PLANNED)
+                # Share the order with both the predecessor's normal admission and the approval transaction.
+                for reference in (marker.command, command_context.receipt):
+                    stores.execution.lock_command_idempotency(reference.run_id, reference.idempotency_key)
+                _require(stores.execution.command_invocation(marker.command, dispatch_id) == marker)
+                bound = _BoundOrdinaryAcquisitionHandoff(self, command_context, start, started, marker, runtime, profile,
+                    handoff_id=handoff_id)
+                request, _, decision = self._current_runtime_guard(uow, bound, SIGNED_CHECK_SCOPES)
+                if not decision.allowed:
+                    raise ExecutionInvocationDenied(marker.invocation_id)
+                self._verify_ordinary_handoff(stores, bound, marker)
+                observed = stores.execution.observe_request_lease_for_update(start.request_id)
+                _require(observed.request == request and not observed.expired)
+                return bound
+        except ExecutionInvocationControlError:
+            raise
+        except (KeyError, ValueError, TypeError, AttributeError):
+            raise ExecutionInvocationConflict() from None
+
+    def _verify_ordinary_handoff(self, stores, bound, marker):
+        from .prepared_replacement_handoff import verify_ordinary_handoff_target
+        from .prepared_replacement_handoff_approval import load_handoff
+        link = load_handoff(stores, marker.invocation_id)
+        _require(link is not None and link["handoff_id"] == bound.handoff_id)
+        verify_ordinary_handoff_target(stores, link=link, marker=marker, intent=bound.start.intent,
+            runtime=bound.runtime, profile=bound.profile, support=self._http_sample_support)
 
     def bind_handoff(self, *, command_context, start, attempt, dispatch_id, handoff_id):
         from .postgres.configuration_evidence import _joined_read
@@ -840,7 +889,7 @@ class ExecutionInvocationService:
                     if previous == check:
                         break
                     _require(self._returned(checks.get(previous.target_fingerprint)))
-                request, _, decision = self._current_runtime_guard(uow, bound, _SCOPES)
+                request, _, decision = self._current_runtime_guard(uow, bound, SIGNED_CHECK_SCOPES)
                 if not decision.allowed:
                     raise ExecutionInvocationDenied()
                 context, _ = self._postgres_readiness_context(stores, bound, check)
@@ -890,7 +939,7 @@ class ExecutionInvocationService:
                     if previous == check:
                         break
                     _require(self._returned(checks.get(previous.target_fingerprint)))
-                request, _, decision = self._current_runtime_guard(uow, bound, _SCOPES)
+                request, _, decision = self._current_runtime_guard(uow, bound, SIGNED_CHECK_SCOPES)
                 if not decision.allowed:
                     raise ExecutionInvocationDenied()
                 context, route = self._http_sample_context(stores, bound, check)
@@ -913,10 +962,14 @@ class ExecutionInvocationService:
         admitted, control = None, None
         try:
             ordinary = type(bound) is _BoundOrdinaryVerificationInvocations
-            _require(type(kind) is str and (ordinary or type(bound) in (_BoundRuntimeInvocations, _BoundHandoffInvocations)) and bound.service is self)
+            acquisition_handoff = type(bound) is _BoundOrdinaryAcquisitionHandoff
+            _require(type(kind) is str and (ordinary or acquisition_handoff
+                or type(bound) in (_BoundRuntimeInvocations, _BoundHandoffInvocations)) and bound.service is self)
             kind = Kind(kind)
             _require(kind in ((Kind.SECRET_RESOLUTION, Kind.ORDINARY_VERIFICATION_ACQUISITION,
-                Kind.ORDINARY_VERIFICATION_CHECK) if ordinary else (Kind.SECRET_RESOLUTION, Kind.PREPARED_RUNTIME_DISPATCH)))
+                Kind.ORDINARY_VERIFICATION_CHECK) if ordinary or acquisition_handoff else (Kind.SECRET_RESOLUTION, Kind.PREPARED_RUNTIME_DISPATCH)))
+            if acquisition_handoff:
+                _require(kind is Kind.ORDINARY_VERIFICATION_ACQUISITION and authorization_id is None and check is None)
             _require(ordinary or check is None)
             with self._unit_of_work_factory() as uow, _capture_invocation_limit(), _handoff_read(uow, bound):
                 stores, reference = uow.stores, bound.context.receipt
@@ -924,7 +977,13 @@ class ExecutionInvocationService:
                 stores.execution.lock_command_idempotency(original.run_id, original.idempotency_key)
                 if reference != original:
                     stores.execution.lock_command_idempotency(reference.run_id, reference.idempotency_key)
-                if ordinary:
+                if acquisition_handoff:
+                    marker, runtime, profile = self._runtime_material(stores, bound.context, bound.start, bound.started,
+                        handoff_id=bound.handoff_id, handoff_kind=Kind.ORDINARY_VERIFICATION_ACQUISITION)
+                    _require(marker.invocation_id == bound.marker.invocation_id and profile == bound.profile
+                        and replace(runtime, status=bound.runtime.status) == bound.runtime)
+                    current, target, authorized = marker, marker.target_fingerprint, None
+                elif ordinary:
                     marker, current, target, authorized = self._ordinary_admission_history(
                         stores, bound, kind, authorization_id, check)
                 else:
@@ -939,9 +998,9 @@ class ExecutionInvocationService:
                     scopes = (PolicyScope.EXECUTION_OPERATE,)
                     if kind is Kind.SECRET_RESOLUTION:
                         scopes += (PolicyScope.SECRET_PROVIDER_USE,)
-                    if ordinary and (bound.profile.http_sample or bound.profile.managed_verification):
+                    if acquisition_handoff or (ordinary and (bound.profile.http_sample or bound.profile.managed_verification)):
                         self._require_ordinary_support(bound)
-                        scopes = _SCOPES
+                        scopes = SIGNED_CHECK_SCOPES
                     if type(bound) is _BoundHandoffInvocations:
                         # Secret delivery and final dispatch both use B's current grants.
                         if bound.profile.required_uses:
@@ -950,6 +1009,10 @@ class ExecutionInvocationService:
                     if type(bound) is _BoundHandoffInvocations:
                         from .prepared_replacement_handoff import verify_handoff_target
                         verify_handoff_target(stores, marker.workspace_id, marker.command.run_id)
+                    if acquisition_handoff:
+                        if not decision.allowed:
+                            raise ExecutionInvocationDenied(marker.invocation_id)
+                        self._verify_ordinary_handoff(stores, bound, marker)
                     if decision.allowed:
                         if type(bound) is _BoundHandoffInvocations and kind is Kind.PREPARED_RUNTIME_DISPATCH:
                             self._require_successor_resolutions(uow, bound, original, request, decision.effective_scopes)

@@ -1,4 +1,4 @@
-"""Evidence required to propose continuing one undispatched replacement."""
+"""Evidence required to propose continuing one undispatched operation."""
 import hashlib
 
 import rfc8785
@@ -7,14 +7,19 @@ from control_plane_kit_core.configuration_invocation import configuration_invoca
 from control_plane_kit_core.identity import PrincipalIdentity, PrincipalKind
 from control_plane_kit_core.operations import EffectAttemptFence, EffectAttemptIdentity, EffectAttemptStatus, RunId
 from control_plane_kit_core.operations.lifecycle import ActivityRunStatus
-from control_plane_kit_core.planning.activity_plan import ReconcileNode
+from control_plane_kit_core.planning.activity_plan import ReconcileNode, WaitForHealthy
 from control_plane_kit_core.policies import PolicyScope
 from control_plane_kit_core.runtime_effect_observation import runtime_effect_request_for_intent
+from control_plane_kit_core.public_ingress import NamedPublicIngress, PublicIngressExposure
+from control_plane_kit_core.topology import DEFAULT_GRAPH_CODEC
+from control_plane_kit_operations.graph_authoring import product_reference_in_node
+from control_plane_kit_operations.http_sample_execution import select_http_sample_route
+from control_plane_kit_operations.ordinary_verification_invocations import ordinary_verification_invocation_profile
 from control_plane_kit_operations.runtime_secret_uses import secret_authorization_command
 from control_plane_kit_operations.secret_providers import AuthorizedSecretVersionUse, validate_authorized_secret_use
 from control_plane_kit_operations._execution_lease_recovery_support import locked_recovery_approval
-from control_plane_kit_operations.execution_invocations import ExecutionInvocationDisposition, ExecutionInvocationKind
-from control_plane_kit_operations.postgres.configuration_evidence import _composed_read, _joined_read
+from control_plane_kit_operations.execution_invocations import ExecutionInvocationDisposition, ExecutionInvocationKind, HANDOFF_PROFILES, SIGNED_CHECK_SCOPES
+from control_plane_kit_operations.postgres.configuration_evidence import _joined_read
 from control_plane_kit_operations.postgres.configuration_preparation_store import _paired_disposition
 from control_plane_kit_operations.prepared_runtime_invocations import prepared_runtime_invocation_profile, require_handoff_version_pins
 from control_plane_kit_operations.records import ActivityPlanStatus, ExecutionCommandReceiptStatus, OperationSessionStatus
@@ -139,8 +144,94 @@ def _original_material_fingerprint(stores, intent, marker, profile, receipt, ses
     return _material_fingerprint(bindings)
 
 
+def _ordinary_slot_is_exclusive(read, marker):
+    coordinates = (marker.command.run_id, marker.activity_id, marker.attempt)
+    # Rotation changes the lease for the entire run. A different live effect or
+    # pending dispatch must be reconciled before this particular slot can move.
+    rows = read.query(
+        "SELECT EXISTS (SELECT FROM cpk_effect_attempts WHERE run_id=%s "
+        "AND (activity_id,attempt)<>(%s,%s) AND status IN ('started','uncertain')) "
+        "OR EXISTS (SELECT FROM cpk_execution_command_invocations WHERE run_id=%s "
+        "AND invocation_id<>%s AND (disposition='planned' OR outcome IN ('pending','unknown') "
+        "OR (activity_id,attempt)=(%s,%s))) "
+        "OR EXISTS (SELECT FROM cpk_effect_attempt_outcomes WHERE run_id=%s AND activity_id=%s AND attempt=%s)",
+        (*coordinates, marker.command.run_id, marker.invocation_id, marker.activity_id, marker.attempt,
+         *coordinates), records=1, octets=1, cells=1)
+    _require(len(rows) == 1 and rows[0][0] is False, "another effect or invocation requires review")
+
+
+def _ordinary_route(stores, plan, intent, profile, marker, *, lock, support=None):
+    workspace = marker.workspace_id
+    _require(profile.http_sample and bool(profile.checks) and all(check.http_sample for check in profile.checks),
+             "verification is not a declared HTTP sample")
+    desired = stores.realized_graphs.get(plan.desired_realized_projection_id)
+    _require(desired.workspace_id == workspace and desired.source_authored_graph_id == plan.desired_graph_id
+             and desired.projection_id == plan.desired_realized_projection_id, "verification graph changed")
+    graph = DEFAULT_GRAPH_CODEC.decode(desired.graph_descriptor)
+    node = graph.node(intent.operation.target.node_id)
+    runtime = graph.runtimes[node.runtime_id]
+    management = runtime.management
+    _require(management is not None and runtime.authority_ref == intent.authority_ref
+             and intent.products[0].runtime_id == node.runtime_id and intent.products[0].node_id == node.node_id
+             and product_reference_in_node(node) == intent.products[0].reference,
+             "verification runtime changed")
+    gateway = graph.node(management.gateway_node_id)
+    ingresses = [ingress for ingress in graph.public_ingresses if ingress.ingress_id == management.management_ingress_id]
+    _require(len(ingresses) == 1 and type(ingresses[0]) is NamedPublicIngress
+             and ingresses[0].target.node_id == gateway.node_id and ingresses[0].exposure is PublicIngressExposure.HTTPS,
+             "verification route is unavailable")
+    refs = dict.fromkeys(product_reference_in_node(value) for value in (node, gateway))
+    _require(None not in refs, "verification product is unregistered")
+    if lock:
+        for ref in sorted(refs, key=lambda item: item.descriptor_sha256.value):
+            stores.registered_products.require_active_for_update(workspace, ref)
+    with _joined_read(stores.connection) as read:
+        products = tuple(stores.registered_products._configuration_product(workspace, ref, read) for ref in refs)
+    if support is not None:
+        current = stores.realized_graphs.get(plan.base_realized_projection_id)
+        select_http_sample_route(workspace_id=workspace, plan=plan, current=current, desired=desired, products=products,
+            node_id=node.node_id, support=support)
+    return hashlib.sha256(rfc8785.dumps(dict(projection=desired.projection_digest, target=node.node_id,
+        gateway=gateway.node_id, ingress=ingresses[0].descriptor(), checks=[c.target_fingerprint for c in profile.checks],
+        registrations=[[p.registration_id, p.reference.descriptor()] for p in products]))).hexdigest()
+
+
+def verify_ordinary_handoff_target(stores, *, link, marker, intent, runtime, profile, support):
+    """Fence admission to the same approved graph, HTTP route and original open slot."""
+    with _joined_read(stores.connection) as read:
+        _, _, plan = _target(stores, read, marker.workspace_id, marker.command.run_id)
+        _require(support is not None and runtime.status is RegisteredRuntimeAuthorityStatus.ACTIVE
+                 and runtime.registration_id == marker.runtime_registration_id
+                 and profile.target_fingerprint == marker.target_fingerprint, "verification selection changed")
+        fingerprint = _ordinary_route(stores, plan, intent, profile, marker, lock=True, support=support)
+        _require(fingerprint == link.get("route_fingerprint"), "verification route changed")
+        _ordinary_slot_is_exclusive(read, marker)
+
+
+def read_handoff(stores, workspace_id, run_id, activity_id, attempt, dispatch_id, next_worker_id):
+    """Explain a committed health transfer even after that generation's lease ends."""
+    from .prepared_replacement_handoff_approval import load_handoff
+    locator = stores.execution.prepared_handoff_command(workspace_id, run_id, activity_id, attempt, dispatch_id)
+    if locator is not None and locator[1] is ExecutionInvocationKind.ORDINARY_VERIFICATION_ACQUISITION:
+        with _joined_read(stores.connection):
+            link = load_handoff(stores, dispatch_id)
+            if link is not None:
+                _require((link["profile"], link["workspace_id"], link["run_id"], link["activity_id"], link["attempt"],
+                          link["next_worker_id"]) == (HANDOFF_PROFILES[locator[1]], workspace_id, run_id, activity_id,
+                          attempt, next_worker_id), "another handoff owns this invocation")
+                request = stores.execution.get_request(link["request_id"])
+                _require(request.identity.workspace_id == workspace_id, "handoff request changed")
+                result = {key: link[key] for key in ("handoff_id", "workspace_id", "run_id", "activity_id", "attempt",
+                    "original_dispatch_id", "original_worker_id", "original_generation", "next_worker_id", "next_generation")}
+                claim = request.claim
+                return dict(result, profile=link["profile"], status="approved",
+                    current_worker_id=claim.worker_id if claim else None,
+                    current_generation=claim.generation if claim else None)
+    return inspect_handoff(stores, workspace_id, run_id, activity_id, attempt, dispatch_id, next_worker_id)
+
+
 def inspect_handoff(stores, workspace_id, run_id, activity_id, attempt, dispatch_id, next_worker_id, *, lock_runtime=False, receiver_guard=None):
-    with _composed_read(stores.connection) as read:
+    with _joined_read(stores.connection) as read:
         run, request, plan = _target(stores, read, workspace_id, run_id)
         identity = EffectAttemptIdentity(RunId(run_id), activity_id, attempt)
         effect = stores.effect_attempts.get(identity)
@@ -157,17 +248,20 @@ def inspect_handoff(stores, workspace_id, run_id, activity_id, attempt, dispatch
                  and original.request_fingerprint == effect.state.request_fingerprint
                  and intent.source.plan_id == plan.plan_id and intent.source.base_graph_id == plan.base_graph_id
                  and intent.source.desired_graph_id == plan.desired_graph_id
-                 and type(intent.operation) is ReconcileNode and intent.retained_image_predecessor is not None
-                 and intent.configuration_instances is not None
-                 and plan.plan.activity(intent.activity_id).operation == intent.operation, "original replacement changed")
+                 and plan.plan.activity(intent.activity_id).operation == intent.operation, "original attempt changed")
+        ordinary = type(intent.operation) is WaitForHealthy
+        _require(ordinary or (type(intent.operation) is ReconcileNode and intent.retained_image_predecessor is not None
+                              and intent.configuration_instances is not None), "unsupported handoff operation")
         expired = read.query("SELECT lease_expires_at<=statement_timestamp() FROM cpk_execution_requests "
                              "WHERE request_id=%s", (request.identity.request_id,), records=1, octets=1, cells=1)
         _require(len(expired) == 1 and expired[0][0] is True, "worker lease is still current")
-        stores.configuration_preparation._require_original(original, read=read)
-        for ref in intent.configuration_instances.instances:
-            _paired_disposition(read, (run_id, activity_id, attempt, ref.artifact_id), ref, protective=True)
+        if not ordinary:
+            stores.configuration_preparation._require_original(original, read=read)
+            for ref in intent.configuration_instances.instances:
+                _paired_disposition(read, (run_id, activity_id, attempt, ref.artifact_id), ref, protective=True)
         marker = stores.execution.original_final_invocation(identity, original_event_id=original.original_start_event.event_id,
-            request_fingerprint=original.request_fingerprint, kind=ExecutionInvocationKind.PREPARED_RUNTIME_DISPATCH)
+            request_fingerprint=original.request_fingerprint, kind=(
+                ExecutionInvocationKind.ORDINARY_VERIFICATION_ACQUISITION if ordinary else ExecutionInvocationKind.PREPARED_RUNTIME_DISPATCH))
         _require(marker is not None and marker.invocation_id == dispatch_id and marker.workspace_id == workspace_id,
                  "original dispatch evidence missing or mismatched")
         _require(marker.disposition is not ExecutionInvocationDisposition.ADMITTED,
@@ -179,11 +273,16 @@ def inspect_handoff(stores, workspace_id, run_id, activity_id, attempt, dispatch
         load_runtime = (stores.runtime_authorities.get_registration_for_update if lock_runtime
                         else stores.runtime_authorities.get_registration)
         runtime = load_runtime(workspace_id, intent.authority_ref, marker.runtime_registration_id)
-        profile = prepared_runtime_invocation_profile(intent, original_event_id=marker.original_event_id, runtime_authority=runtime)
-        try:
-            require_handoff_version_pins(profile)
-        except ValueError:
-            raise HandoffIneligible("selected materials lack version pins") from None
+        if ordinary:
+            _ordinary_slot_is_exclusive(read, marker)
+            profile = ordinary_verification_invocation_profile(intent, original_event_id=marker.original_event_id,
+                runtime_authority=runtime, plan=plan)
+        else:
+            profile = prepared_runtime_invocation_profile(intent, original_event_id=marker.original_event_id, runtime_authority=runtime)
+            try:
+                require_handoff_version_pins(profile)
+            except ValueError:
+                raise HandoffIneligible("selected materials lack version pins") from None
         _require(runtime.status is RegisteredRuntimeAuthorityStatus.ACTIVE
                  and marker.target_fingerprint == profile.target_fingerprint, "runtime selection changed")
         receipt = stores.execution.command_receipt_for_idempotency(run_id, marker.command.idempotency_key)
@@ -198,10 +297,17 @@ def inspect_handoff(stores, workspace_id, run_id, activity_id, attempt, dispatch
         installation = stores.workspace_permissions.installation_receipt()
         _require(installation is not None, "workspace authority unavailable")
         binding = stores.workspace_permissions.get(installation.installation_id, workspace_id, successor)
-        _require(binding is not None and PolicyScope.EXECUTION_OPERATE in binding.scopes, "worker unavailable")
-        material_fingerprint = _original_material_fingerprint(stores, intent, marker, profile, receipt,
-            request.identity.session_id, lock=lock_runtime)
-        proposal = dict(profile="prepared-replacement-handoff.v1", status="approval-required",
+        if ordinary:
+            _require(binding is not None and set(SIGNED_CHECK_SCOPES).issubset(binding.scopes), "worker unavailable")
+            selection = dict(route_fingerprint=_ordinary_route(stores, plan, intent, profile, marker, lock=lock_runtime))
+            proposal_profile = "prepared-ordinary-verification-handoff.v1"
+        else:
+            _require(binding is not None and PolicyScope.EXECUTION_OPERATE in binding.scopes, "worker unavailable")
+            selection = dict(material_registration_fingerprint=_original_material_fingerprint(stores, intent, marker, profile,
+                receipt, request.identity.session_id, lock=lock_runtime),
+                configuration_fingerprint=configuration_invocation_selection_fingerprint(intent.configuration_instances))
+            proposal_profile = "prepared-replacement-handoff.v1"
+        proposal = dict(profile=proposal_profile, status="approval-required",
             workspace_id=workspace_id, run_id=run_id, activity_id=activity_id, attempt=attempt,
             original_dispatch_id=dispatch_id, next_worker_id=next_worker_id, next_worker_identity=successor.descriptor(),
             original_worker_id=claim.worker_id, original_generation=claim.generation,
@@ -212,7 +318,6 @@ def inspect_handoff(stores, workspace_id, run_id, activity_id, attempt, dispatch
             approval_request_id=request.approval_request_id, approval_decision_id=request.approval_decision_id,
             base_graph_id=plan.base_graph_id, desired_graph_id=plan.desired_graph_id,
             desired_revision=plan.desired_graph_revision, permission_revision=binding.revision,
-            material_registration_fingerprint=material_fingerprint,
-            configuration_fingerprint=configuration_invocation_selection_fingerprint(intent.configuration_instances))
+            **selection)
         proposal["proposal_fingerprint"] = hashlib.sha256(rfc8785.dumps(proposal)).hexdigest()
         return proposal

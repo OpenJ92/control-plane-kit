@@ -9,6 +9,7 @@ from control_plane_kit_core.identity import IdentityContractError, PrincipalIden
 from control_plane_kit_core.operations.lifecycle import LifecycleOperationKind
 from control_plane_kit_core.policies import PolicyScope
 from control_plane_kit_operations._execution_lease_recovery_support import locked_recovery_approval
+from control_plane_kit_operations.execution_invocations import ExecutionInvocationKind, HANDOFF_PROFILES
 from control_plane_kit_operations.execution_leases import ExecutionLeaseFence
 from control_plane_kit_operations.prepared_runtime_invocations import handoff_dispatch_command_key
 from control_plane_kit_operations.records import OperationActionRecord
@@ -17,13 +18,12 @@ from control_plane_kit_operations.workspace_permissions import (
 )
 
 
-_PROFILE = "prepared-runtime-replacement-handoff-v1"
 _HISTORY_KIND = LifecycleOperationKind.RECORD_RECOVERY_DECISION
 _ORIGINAL_BINDINGS = (
     "request_id", "plan_id", "session_id", "original_worker_id", "original_generation",
     "original_command_fingerprint", "original_request_fingerprint",
-    "target_fingerprint", "original_event_id", "runtime_registration_id", "configuration_fingerprint",
-    "base_graph_id", "desired_graph_id", "desired_revision", "material_registration_fingerprint",
+    "target_fingerprint", "original_event_id", "runtime_registration_id",
+    "base_graph_id", "desired_graph_id", "desired_revision",
 )
 
 
@@ -41,7 +41,7 @@ def load_handoff(stores, dispatch_id):
         return None
     payload = row.payload
     actor = payload.get("approved_by")
-    if (row.action_type is not _HISTORY_KIND or payload.get("profile") != _PROFILE
+    if (row.action_type is not _HISTORY_KIND or payload.get("profile") not in HANDOFF_PROFILES.values()
             or payload.get("handoff_id") != handoff_id or payload.get("original_dispatch_id") != dispatch_id
             or payload.get("session_id") != row.session_id or row.idempotency_key is None
             or payload.get("idempotency_key_digest") != sha256(row.idempotency_key.encode()).hexdigest()
@@ -85,7 +85,7 @@ class PreparedReplacementHandoffApprovalService:
             raise ValueError("invalid replacement handoff approval")
         workspace = context.workspace_id
         actor = context.principal.identity
-        intent = dict(profile=_PROFILE, handoff_id=handoff_id, workspace_id=workspace,
+        intent = dict(handoff_id=handoff_id, workspace_id=workspace,
             run_id=run_id, activity_id=activity_id, attempt=attempt,
             original_dispatch_id=dispatch_id, next_worker_id=next_worker.subject_id,
             next_worker_identity=next_worker.descriptor(), approved_by=actor.descriptor(),
@@ -100,10 +100,12 @@ class PreparedReplacementHandoffApprovalService:
                 raise WorkspacePermissionDenied("workspace permission installation is unavailable")
             installation_id = enrollment.installation_id
             intent["installation_id"] = installation_id
-            command_key = stores.execution.prepared_dispatch_command_key(
+            original_command = stores.execution.prepared_handoff_command(
                 workspace, run_id, activity_id, attempt, dispatch_id)
-            if command_key is None:
+            if original_command is None:
                 raise ValueError("original prepared dispatch was not found")
+            command_key, kind = original_command
+            intent["profile"] = HANDOFF_PROFILES[kind]
             successor_key = handoff_dispatch_command_key(handoff_id)
             if command_key == successor_key:
                 raise ValueError("successor execution identity is already occupied")
@@ -157,7 +159,9 @@ class PreparedReplacementHandoffApprovalService:
                 lease_duration_seconds=lease_duration_seconds)
             if claimed is None or claimed.claim is None or claimed.claim.fence != successor:
                 raise ValueError("original replacement fence changed")
-            receipt = dict(intent, **{key: proposal[key] for key in _ORIGINAL_BINDINGS},
+            selection_keys = (("route_fingerprint",) if kind is ExecutionInvocationKind.ORDINARY_VERIFICATION_ACQUISITION
+                              else ("configuration_fingerprint", "material_registration_fingerprint"))
+            receipt = dict(intent, **{key: proposal[key] for key in (*_ORIGINAL_BINDINGS, *selection_keys)},
                 original_command_key_digest=sha256(command_key.encode()).hexdigest(),
                 next_generation=successor.generation, approval_request_id=approval.request_id,
                 approval_decision_id=request.approval_decision_id, approved_at=observation.observed_at,

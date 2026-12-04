@@ -735,7 +735,7 @@ class CpkServerReadService:
 
     def handle(self, request: CpkServerRouteRequest) -> Mapping[str, object]:
         if request.route_id == "read.prepared-replacement-handoff":
-            from control_plane_kit_operations.prepared_replacement_handoff import HandoffIneligible, inspect_handoff
+            from control_plane_kit_operations.prepared_replacement_handoff import HandoffIneligible, read_handoff
             from control_plane_kit_operations.execution_invocations import ExecutionInvocationControlError
             from control_plane_kit_operations.lifecycle import RunLifecycleError
 
@@ -754,7 +754,7 @@ class CpkServerReadService:
             try:
                 with self._unit_of_work_factory() as uow:
                     uow.stores.connection.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
-                    result = inspect_handoff(uow.stores, **values)
+                    result = read_handoff(uow.stores, **values)
                 return {key: value for key, value in result.items() if key != "original_command_key"}
             except HandoffIneligible as error:
                 raise CpkServerHandoffConflict(error) from None

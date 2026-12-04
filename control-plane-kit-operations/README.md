@@ -64,6 +64,22 @@ The Operations entry points are `read.prepared-replacement-handoff`,
 that expose those operations is a separate release step.
 
 
+### Handing off a planned HTTP health check
+
+For a managed HTTP check, use the same preview and approval operations with the
+original acquisition ID. The preview reports `prepared-ordinary-verification-handoff.v1`.
+Approval links the previous worker to a named successor and advances the lease by
+one generation. Repeating the read after approval shows both workers, their generations
+and the current claim. An approval receipt by itself cannot send a request.
+
+If the original worker acquired the check before expiry, keep its admitted,
+pending record and investigate the outcome. If the handoff commits first, the old
+worker's previously opened port is fenced. The successor can acquire the original
+slot once after Operations rechecks its current grants, receiver, graph and
+registered route. The signed request and recording its result belong to the next
+execution step. Neither approval nor acquisition advances Current.
+
+
 ## Operator Program
 
 Operations owns the durable spine:
