@@ -436,17 +436,19 @@ class PostgresExecutionStore:
         return self._connection.execute(_INVOCATION_SELECT + " WHERE " + where + order_by + " LIMIT %s",
             (*parameters, limit)).fetchall()
 
-    def ordinary_verification_invocations(self, marker, profile):
-        """Read only the original bounded family, including one overflow witness."""
+    def ordinary_verification_invocations(self, marker, profile, *, receipt_identity_reader=None):
+        """Read the whole attempt's bounded verification family, including an overflow witness."""
         from control_plane_kit_operations.ordinary_verification_invocations import OrdinaryVerificationInvocationProfile
         _invocation_record(marker)
         if (marker.kind is not ExecutionInvocationKind.ORDINARY_VERIFICATION_ACQUISITION
                 or type(profile) is not OrdinaryVerificationInvocationProfile
                 or profile.target_fingerprint != marker.target_fingerprint):
             raise ExecutionInvocationConflict()
-        where = ("run_id=%s AND command_key=%s AND activity_id=%s AND attempt=%s"
-            " AND kind IN ('ordinary-verification-acquisition','ordinary-verification-check','secret-resolution')")
-        parameters = (marker.command.run_id, marker.command.idempotency_key, marker.activity_id, marker.attempt)
+        where = "run_id=%s AND activity_id=%s AND attempt=%s"
+        link = _verification_handoff(self, marker) if profile.http_sample else None
+        if link is None:
+            where += " AND kind IN ('ordinary-verification-acquisition','ordinary-verification-check','secret-resolution')"
+        parameters = (marker.command.run_id, marker.activity_id, marker.attempt)
         rows = self._verification_invocation_rows(where, parameters, limit=profile.family_bound + 1,
             order='invocation_id COLLATE "C"')
         if len(rows) > profile.family_bound:
@@ -459,10 +461,10 @@ class PostgresExecutionStore:
         # A caller may hold the planned marker after its outcome was recorded.
         # Validate the retained acquisition and its immutable identity once.
         acquisition = acquisitions[0]
-        family = _require_invocation_owners(self, acquisition)
+        family = _require_invocation_owners(self, acquisition, receipt_identity_reader=receipt_identity_reader)
         for record in records:
             if record is not acquisition:
-                _require_invocation_owners(self, record, family=family)
+                _require_invocation_owners(self, record, family=family, receipt_identity_reader=receipt_identity_reader)
         return records
 
     def replace_command_invocation(self, expected: ExecutionInvocationRecord,
@@ -1946,15 +1948,49 @@ class _VerificationFamily:
     identity: EffectAttemptIdentity
     intent: EffectAttemptIntentRecord
     profile: OrdinaryVerificationInvocationProfile
+    fence: ExecutionLeaseFence
 
     def require_member(self, record):
         marker = self.marker
         if (record.kind not in (ExecutionInvocationKind.SECRET_RESOLUTION, ExecutionInvocationKind.ORDINARY_VERIFICATION_CHECK)
-                or record.command != marker.command or record.workspace_id != marker.workspace_id
+                or record.command.run_id != marker.command.run_id or record.workspace_id != marker.workspace_id
                 or record.activity_id != marker.activity_id or record.attempt != marker.attempt
                 or record.original_event_id != marker.original_event_id
                 or record.request_fingerprint != marker.request_fingerprint):
             raise ExecutionInvocationConflict(record.invocation_id)
+
+
+def _verification_handoff(store, marker):
+    from control_plane_kit_operations.prepared_replacement_handoff_approval import load_handoff
+    from .configuration_evidence import _active_read
+    from .stores import PostgresStoreBundle
+
+    read = _active_read(store._connection)
+    key = ("committed-verification-handoff", marker.invocation_id)
+    if read is not None and key in read.sources:
+        return read.sources[key]
+    link = load_handoff(PostgresStoreBundle(store._connection), marker.invocation_id)
+    if read is not None and link is not None:
+        read.sources[key] = link
+    return link
+
+
+def _require_verification_suffix_owner(marker, record, parent, request, fence, link):
+    """The acquisition remains A's. After an approved HTTP transfer only B may own its suffix."""
+    from control_plane_kit_operations.prepared_runtime_invocations import require_handoff_worker
+
+    if link is None:
+        if record.command != marker.command:
+            raise ExecutionInvocationConflict(record.invocation_id)
+        return
+    if (parent.managed_intent is None or parent.intent_fingerprint != record.command.intent_fingerprint
+            or parent.managed_intent.workspace_id != marker.workspace_id
+            or parent.initial_run.admission.request_id != request.identity.request_id):
+        raise ExecutionInvocationConflict(record.invocation_id)
+    require_handoff_worker(link, handoff_id="prepared-handoff:" + marker.invocation_id,
+        marker=marker, request_id=request.identity.request_id, plan_id=parent.initial_run.plan_id,
+        original_fence=fence, next_fence=ExecutionLeaseFence(parent.worker_id, parent.claim_generation),
+        subject=parent.managed_intent.actor, command_key=record.command.idempotency_key)
 
 
 def _require_handoff_resolution_owner(store, record, parent, request, attempt, intent, marker, grant):
@@ -2020,6 +2056,8 @@ def _require_invocation_owners(store, record, *, fresh=False, receipt_identity_r
     from .effect_attempt_store import EffectAttemptStore
     from .secret_provider_store import SecretUseAuthorizationStore
     try:
+        if family is not None:
+            family.require_member(record)
         from .ingress_invocation_store import require_ingress_invocation_owner
         if require_ingress_invocation_owner(store._connection, record, fresh=fresh,
                 receipt_identity_reader=receipt_identity_reader):
@@ -2027,8 +2065,13 @@ def _require_invocation_owners(store, record, *, fresh=False, receipt_identity_r
         if fresh and receipt_identity_reader is not None:
             raise ExecutionInvocationConflict(record.invocation_id)
         if family is not None:
-            family.require_member(record)
             parent, request, identity, intent = family.parent, family.request, family.identity, family.intent
+            if record.command != family.marker.command:
+                parent = (store.command_receipt_for_idempotency(record.command.run_id, record.command.idempotency_key)
+                    if receipt_identity_reader is None else receipt_identity_reader(store._connection,
+                        record.command.run_id, record.command.idempotency_key))
+                if parent is None:
+                    raise ExecutionInvocationConflict(record.invocation_id)
         else:
             parent = (store.command_receipt_for_idempotency(record.command.run_id, record.command.idempotency_key)
                 if receipt_identity_reader is None else receipt_identity_reader(store._connection,
@@ -2092,7 +2135,7 @@ def _require_invocation_owners(store, record, *, fresh=False, receipt_identity_r
                     original_event_id=record.original_event_id, request_fingerprint=record.request_fingerprint,
                     kind=ExecutionInvocationKind.ORDINARY_VERIFICATION_ACQUISITION,
                         receipt_identity_reader=receipt_identity_reader)
-                if original is None or original.command != record.command:
+                if original is None:
                     raise ExecutionInvocationConflict(record.invocation_id)
             if family is not None:
                 profile = family.profile
@@ -2106,7 +2149,10 @@ def _require_invocation_owners(store, record, *, fresh=False, receipt_identity_r
             if record.target_fingerprint not in targets:
                 raise ExecutionInvocationConflict(record.invocation_id)
             if original is record:
-                return _VerificationFamily(record, parent, request, identity, intent, profile)
+                return _VerificationFamily(record, parent, request, identity, intent, profile, attempt.state.fence)
+            _require_verification_suffix_owner(original, record, parent, request,
+                family.fence if family is not None else attempt.state.fence,
+                _verification_handoff(store, original) if profile.http_sample else None)
         if record.kind is ExecutionInvocationKind.RECONCILIATION_OBSERVATION:
             from .runtime_observation_source import original_observation_source
             original, _, _, target = original_observation_source(store._connection, intent,
@@ -2116,6 +2162,7 @@ def _require_invocation_owners(store, record, *, fresh=False, receipt_identity_r
 
         if record.kind is ExecutionInvocationKind.SECRET_RESOLUTION:
             authorized = SecretUseAuthorizationStore(store._connection).get(record.workspace_id, record.authorization_id)
+            successor_verification = False
             if record.attempt is not None:
                 from control_plane_kit_operations.ordinary_verification_invocations import (
                     ordinary_verification_candidate, ordinary_verification_invocation_profile,
@@ -2131,7 +2178,7 @@ def _require_invocation_owners(store, record, *, fresh=False, receipt_identity_r
                             original_event_id=record.original_event_id, request_fingerprint=record.request_fingerprint,
                             kind=ExecutionInvocationKind.ORDINARY_VERIFICATION_ACQUISITION,
                             receipt_identity_reader=receipt_identity_reader)
-                        if original is None or original.command != record.command:
+                        if original is None:
                             raise ExecutionInvocationConflict(record.invocation_id)
                         runtime = RuntimeAuthorityStore(store._connection).get_registration(
                             record.workspace_id, intent.intent.authority_ref, original.runtime_registration_id)
@@ -2140,12 +2187,18 @@ def _require_invocation_owners(store, record, *, fresh=False, receipt_identity_r
                     roles = tuple(role for role in profile.secret_roles
                         if role[1].reference == authorized.reference and role[1].intent == authorized.intent
                         and (None if role[0] is None else role[0].probe_id) == authorized.probe_id)
+                    link = _verification_handoff(store, original) if profile.http_sample else None
+                    _require_verification_suffix_owner(original, record, parent, request,
+                        family.fence if family is not None else attempt.state.fence, link)
+                    successor_verification = link is not None
                     if profile.http_sample:
                         from .stores import PostgresStoreBundle
                         from control_plane_kit_operations.http_sample_secret_uses import require_http_sample_use_owner
                         require_http_sample_use_owner(PostgresStoreBundle(store._connection),
                             authorized=authorized, marker=original, attempt=identity, request=request,
-                            actor_subject=parent.managed_intent.actor.subject_id)
+                            actor_subject=parent.managed_intent.actor.subject_id,
+                            successor_grant_floor=None if link is None else max(
+                                encode_postgres_timestamp(link["approved_at"]), encode_postgres_timestamp(parent.admitted_at)))
                     elif len(roles) != 1:
                         raise ExecutionInvocationConflict(record.invocation_id)
                     else:
@@ -2155,7 +2208,8 @@ def _require_invocation_owners(store, record, *, fresh=False, receipt_identity_r
                             actor_subject=parent.managed_intent.actor.subject_id, session_id=request.identity.session_id,
                             requested_at=authorized.requested_at, actor_scopes=())
                         require_ordinary_verification_authorization(authorized, command)
-            if record.attempt is not None and authorized.effect_id == record.original_event_id:
+            if (record.attempt is not None and authorized.effect_id == record.original_event_id
+                    and not successor_verification):
                 original_marker = store.original_final_invocation(identity,
                     original_event_id=record.original_event_id, request_fingerprint=record.request_fingerprint,
                     kind=ExecutionInvocationKind.PREPARED_RUNTIME_DISPATCH,
@@ -2212,7 +2266,10 @@ def validate_execution_invocation_rows(connection, *, receipt_identity_reader=No
                 () if after is None else (after,)).fetchall()
             for row in rows:
                 record = _invocation_row(row)
-                _require_invocation_owners(store, record, receipt_identity_reader=receipt_identity_reader)
+                family = _require_invocation_owners(store, record, receipt_identity_reader=receipt_identity_reader)
+                if (isinstance(family, _VerificationFamily) and family.profile.http_sample
+                        and _verification_handoff(store, record) is not None):
+                    store.ordinary_verification_invocations(record, family.profile, receipt_identity_reader=receipt_identity_reader)
                 after = record.invocation_id
             if len(rows) < 100:
                 return
