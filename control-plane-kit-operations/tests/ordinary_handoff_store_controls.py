@@ -30,29 +30,32 @@ def assert_handoff_store_ownership(case, command, locator):
         expected_worker = case.worker.subject_id if call is acquisition else case.b.subject_id
         case.assertEqual(commands[call["command_id"]]["worker_id"], expected_worker)
 
-    # Keep an otherwise valid command by the same worker and same generation.
-    # Repoint only the check at the unrelated command, updating its deterministic
-    # ID and descriptor too. Every independent reader must refuse the false join.
-    # The enclosing disposable unit of work rolls the two changes back.
-    with case.unit_of_work() as uow:
-        stores = uow.stores
-        store = stores.execution
-        rows = store.ordinary_verification_invocations(marker, case.old_port.profile)
-        check, = [row for row in rows if row.kind is ExecutionInvocationKind.ORDINARY_VERIFICATION_CHECK]
-        case.assertEqual(check.command.idempotency_key, command.execution.idempotency_key.value)
-        receipt = store.command_receipt_for_idempotency(case.run_id, check.command.idempotency_key)
-        unrelated = store.add_command_receipt(replace(receipt, idempotency_key="unrelated-verification-command"))
-        forged = replace(check, command=replace(check.command, idempotency_key=unrelated.idempotency_key))
-        changed = stores.connection.execute("UPDATE cpk_execution_command_invocations SET invocation_id=%s, "
-            "command_key=%s, descriptor=%s WHERE invocation_id=%s", (forged.invocation_id,
-            unrelated.idempotency_key, Jsonb(forged.descriptor()), check.invocation_id))
-        case.assertEqual(changed.rowcount, 1)
-        with case.assertRaises(ExecutionInvocationConflict):
-            store.ordinary_verification_invocations(marker, case.old_port.profile)
-        with case.assertRaises(ExecutionInvocationConflict):
-            store.command_invocation(forged.command, forged.invocation_id)
-        with case.assertRaises(RunGraphReadError) as rejected:
-            RunGraphSnapshot(stores).read(case.workspace, case.run_id, marker.activity_id)
-        case.assertEqual(rejected.exception.category, "unavailable")
-        with case.assertRaises(CurrentRowDrift):
-            validate_execution_invocation_rows(stores.connection)
+    # Exercise both sides of the link. Rebinding a check to an unrelated
+    # command by B must fail. Moving A's acquisition onto B's actual command
+    # must also fail even though every remaining reference would then match B.
+    for corrupt_acquisition in (False, True):
+        with case.subTest(corrupt_acquisition=corrupt_acquisition), case.unit_of_work() as uow:
+            stores = uow.stores
+            store = stores.execution
+            rows = store.ordinary_verification_invocations(marker, case.old_port.profile)
+            check, = [row for row in rows if row.kind is ExecutionInvocationKind.ORDINARY_VERIFICATION_CHECK]
+            case.assertEqual(check.command.idempotency_key, command.execution.idempotency_key.value)
+            if corrupt_acquisition:
+                old, forged = marker, replace(marker, command=check.command)
+            else:
+                receipt = store.command_receipt_for_idempotency(case.run_id, check.command.idempotency_key)
+                unrelated = store.add_command_receipt(replace(receipt, idempotency_key="unrelated-verification-command"))
+                old, forged = check, replace(check, command=replace(check.command, idempotency_key=unrelated.idempotency_key))
+            changed = stores.connection.execute("UPDATE cpk_execution_command_invocations SET invocation_id=%s, "
+                "command_key=%s,parent_fingerprint=%s,descriptor=%s WHERE invocation_id=%s", (forged.invocation_id,
+                forged.command.idempotency_key, forged.command.intent_fingerprint, Jsonb(forged.descriptor()), old.invocation_id))
+            case.assertEqual(changed.rowcount, 1)
+            with case.assertRaises(ExecutionInvocationConflict):
+                store.ordinary_verification_invocations(forged if corrupt_acquisition else marker, case.old_port.profile)
+            with case.assertRaises(ExecutionInvocationConflict):
+                store.command_invocation(forged.command, forged.invocation_id)
+            with case.assertRaises(RunGraphReadError) as rejected:
+                RunGraphSnapshot(stores).read(case.workspace, case.run_id, marker.activity_id)
+            case.assertEqual(rejected.exception.category, "unavailable")
+            with case.assertRaises(CurrentRowDrift):
+                validate_execution_invocation_rows(stores.connection)

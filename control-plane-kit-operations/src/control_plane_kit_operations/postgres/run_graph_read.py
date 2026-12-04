@@ -223,7 +223,11 @@ def _invocations(store, read, where, params, request, planned, attempts, command
                     or attempt.state.request_fingerprint != call.request_fingerprint):
                 raise _Unavailable
             marker = families.get((call.activity_id, call.attempt))
-            if marker is not None and call is not marker:
+            if call is marker:
+                fence = attempt.state.fence
+                if (receipt.worker_id, receipt.claim_generation) != (fence.worker_id, fence.generation):
+                    raise _Unavailable
+            elif marker is not None:
                 link = links.get(marker.invocation_id)
                 if call.kind in (ExecutionInvocationKind.ORDINARY_VERIFICATION_CHECK, ExecutionInvocationKind.SECRET_RESOLUTION):
                     _require_verification_suffix_owner(marker, call, receipt, request, attempt.state.fence, link)

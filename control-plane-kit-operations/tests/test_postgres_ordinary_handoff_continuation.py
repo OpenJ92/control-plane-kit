@@ -56,6 +56,12 @@ class _DeclaredSampleAdapter:
 
 
 class _OrdinaryHandoffContinuationFixture(_OrdinaryHealthHandoffFixture):
+    def history_events(self, history):
+        # The recovery fixture seeds run-a with this creation time. Its opening
+        # event must agree for the public Run Graph to validate the journal.
+        opened, *later = super().history_events(history)
+        return (replace(opened, occurred_at="2026-08-15T03:59:10Z"), *later)
+
     def coordinator(self, adapter, *, unit_of_work=None):
         unit_of_work = unit_of_work or self.unit_of_work
         support, registration = self.sample_support()
@@ -202,20 +208,33 @@ class PostgresOrdinaryHandoffContinuationTests(_OrdinaryHandoffContinuationFixtu
         self.assertEqual(result.status.value, row.result.status.value)
         self.assertEqual(len(adapter.sends), 1)
 
-    def test_retired_signing_key_after_resolution_prevents_send(self):
+    def test_revoked_signing_key_after_resolution_prevents_send(self):
         from control_plane_kit_core.policies import PolicyScope
         from control_plane_kit_operations.delegation_signing_keys import (
-            DelegationSigningKeyRegistrationService, RetireDelegationSigningKeyCommand,
+            DelegationSigningKeyRegistrationService, RevokeDelegationSigningKeyCommand,
         )
 
         command, locator = self.prepared_command()
-        def retire():
-            key = self.sample_keys["transit"]
-            DelegationSigningKeyRegistrationService(self.unit_of_work).retire(RetireDelegationSigningKeyCommand(
+        key = self.sample_keys["transit"]
+
+        def revoke_key():
+            DelegationSigningKeyRegistrationService(self.unit_of_work).revoke(RevokeDelegationSigningKeyCommand(
                 self.workspace, key.purpose, key.issuer, key.key_id, "supervisor", now(),
-                (PolicyScope.DELEGATION_KEY_RETIRE,)))
-        adapter = _DeclaredSampleAdapter(self.sample_support()[0], before_send=retire)
+                (PolicyScope.DELEGATION_KEY_REVOKE,)))
+
+        adapter = _DeclaredSampleAdapter(self.sample_support()[0], before_send=revoke_key)
         with self.assertRaises(operations.ExecutionInvocationConflict):
             asyncio.run(self.coordinator(adapter).execute_handoff(command, **locator))
         self.assertEqual(adapter.sends, [])
         self.assertEqual(self.historical()[0].state.status.value, "started")
+        with self.unit_of_work() as uow:
+            stored_key = uow.stores.delegation_signing_keys.get_by_registration(
+                self.workspace, key.purpose, key.registration_id)
+            self.assertEqual(stored_key.status.value, "revoked")
+            receipt = uow.stores.execution.command_receipt_for_idempotency(
+                self.run_id, command.execution.idempotency_key.value)
+            self.assertEqual(receipt.status.value, "incomplete")
+            family = uow.stores.execution.ordinary_verification_invocations(self.marker, self.old_port.profile)
+            self.assertEqual(sorted(row.kind.value for row in family), [
+                "ordinary-verification-acquisition", "secret-resolution", "secret-resolution"])
+            self.assertTrue(all(row.outcome.value == "returned" for row in family))

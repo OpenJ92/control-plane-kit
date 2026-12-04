@@ -2112,6 +2112,8 @@ def _require_invocation_owners(store, record, *, fresh=False, receipt_identity_r
             from .runtime_authority_store import RuntimeAuthorityStore
             from control_plane_kit_operations.ordinary_verification_invocations import ordinary_verification_invocation_profile
             if record.kind is ExecutionInvocationKind.ORDINARY_VERIFICATION_ACQUISITION:
+                if (parent.worker_id, parent.claim_generation) != (attempt.state.fence.worker_id, attempt.state.fence.generation):
+                    raise ExecutionInvocationConflict(record.invocation_id)
                 original = record
                 # The original attempt has one acquisition, even across commands.
                 from .configuration_evidence import _active_read
