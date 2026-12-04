@@ -8,14 +8,17 @@ from control_plane_kit_core.operations import EffectAttemptStatus
 
 from control_plane_kit_operations._execution_lease_recovery_support import locked_recovery_approval
 from control_plane_kit_operations.effect_attempts import EffectAttemptEventEvidence
-from control_plane_kit_operations.execution_invocations import ExecutionInvocationConflict
+from control_plane_kit_operations.execution_invocations import ExecutionInvocationConflict, ExecutionInvocationKind
 from control_plane_kit_operations.lifecycle import RunLifecycleError
 from control_plane_kit_operations.receiver_execution_scopes import MAX_EFFECT_ROWS, ReceiverScopeCapacity
 from control_plane_kit_operations.read_services.run_graph import RunGraphReadError, project_run_graph
 
 from . import effect_attempt_store
 from .configuration_evidence import _Capacity, _Unavailable, _composed_read
-from .execution import _INVOCATION_READ_COLUMNS, _RECEIPT_READ_COLUMNS, _command_receipt, _invocation_row
+from .execution import (
+    _INVOCATION_READ_COLUMNS, _RECEIPT_READ_COLUMNS, _command_receipt, _invocation_row,
+    _require_verification_suffix_owner, _verification_handoff,
+)
 from .temporal import decode_postgres_timestamp
 
 
@@ -89,7 +92,7 @@ class RunGraphSnapshot:
         attempts = _attempts(stores, read, where, params, events, workspace_id, request)
         _require_attempt_events(events, attempts, activity_id)
         commands = _commands(read, run, planned)
-        calls = _invocations(read, where, params, workspace_id, planned, attempts, commands)
+        calls = _invocations(stores.execution, read, where, params, request, planned, attempts, commands)
         return project_run_graph(workspace_id=workspace_id, run=run, request=request, plan=plan,
             events=events, snapshot_at=snapshot_at, latest_run_id=latest_run_id,
             attempts=tuple(summary for _, summary in attempts.values()),
@@ -183,14 +186,34 @@ def _commands(read, run, planned):
     return commands
 
 
-def _invocations(read, where, params, workspace_id, planned, attempts, commands):
+def _invocations(store, read, where, params, request, planned, attempts, commands):
     rows = read.bounded_rows("cpk_execution_command_invocations", _INVOCATION_READ_COLUMNS,
         where, params, maximum=MAX_EFFECT_ROWS, point=False, order="command_key,invocation_id")
+    calls = tuple(_invocation_row(row) for row in rows)
+    families = {}
+    for call in calls:
+        if call.kind is ExecutionInvocationKind.ORDINARY_VERIFICATION_ACQUISITION:
+            coordinate = call.activity_id, call.attempt
+            if coordinate in families:
+                raise _Unavailable
+            families[coordinate] = call
+    # Obtain the decisions for this read-only snapshot in a single indexed
+    # set lookup. A run with only original workers needs no per-attempt lookups.
+    candidates = {"prepared-handoff:" + marker.invocation_id: marker for marker in families.values()}
+    links = {}
+    if candidates:
+        found = read.bounded_rows("cpk_operation_actions", (("action_id", "text", 100),),
+            "action_id=ANY(%s)", (list(candidates),), maximum=len(candidates), order="action_id")
+        for action_id, in found:
+            marker = candidates[action_id]
+            link = _verification_handoff(store, marker)
+            if link is None:
+                raise _Unavailable
+            links[marker.invocation_id] = link
     result = []
-    for row in rows:
-        call = _invocation_row(row)
+    for call in calls:
         receipt, command = commands[call.command.idempotency_key]
-        if (call.workspace_id != workspace_id or call.activity_id not in planned
+        if (call.workspace_id != request.identity.workspace_id or call.activity_id not in planned
                 or call.command.run_id != receipt.run_id
                 or call.command.intent_fingerprint != receipt.intent_fingerprint):
             raise _Unavailable
@@ -198,6 +221,19 @@ def _invocations(read, where, params, workspace_id, planned, attempts, commands)
             attempt, _ = attempts[(call.activity_id, call.attempt)]
             if (attempt.original_start_event.event_id != call.original_event_id
                     or attempt.state.request_fingerprint != call.request_fingerprint):
+                raise _Unavailable
+            marker = families.get((call.activity_id, call.attempt))
+            if call is marker:
+                fence = attempt.state.fence
+                if (receipt.worker_id, receipt.claim_generation) != (fence.worker_id, fence.generation):
+                    raise _Unavailable
+            elif marker is not None:
+                link = links.get(marker.invocation_id)
+                if call.kind in (ExecutionInvocationKind.ORDINARY_VERIFICATION_CHECK, ExecutionInvocationKind.SECRET_RESOLUTION):
+                    _require_verification_suffix_owner(marker, call, receipt, request, attempt.state.fence, link)
+                elif link is not None:
+                    raise _Unavailable
+            elif marker is None and call.kind is ExecutionInvocationKind.ORDINARY_VERIFICATION_CHECK:
                 raise _Unavailable
         result.append(dict(invocation_id=call.invocation_id, command_id=command["command_id"],
                            activity_id=call.activity_id, attempt=call.attempt, kind=call.kind.value,

@@ -1885,7 +1885,7 @@ class CpkServerExecutionService:
             payload = _arguments(request)
             if (set(payload) != {"workspace_id", "run_id", "claim_generation", "dispatch_id", "handoff_id"}
                     or set(request.path_parameters) & set(request.payload)):
-                raise CpkServerApplicationError(400, "invalid replacement handoff command")
+                raise CpkServerApplicationError(400, "invalid handoff command")
             handoff_id = _text(payload, "handoff_id")
             dispatch_id = _text(payload, "dispatch_id")
             if (len(dispatch_id) != 64 or any(ch not in "0123456789abcdef" for ch in dispatch_id)
@@ -1895,14 +1895,15 @@ class CpkServerExecutionService:
                 fence=ExecutionLeaseFence(context.actor_id, _claim_generation(payload)),
                 idempotency_key=IdempotencyKey(handoff_dispatch_command_key(handoff_id)), max_effects=1)
             from control_plane_kit_operations.coordinator import ExecutionCoordinatorConflict, ExecutionCoordinatorDenied
-            from control_plane_kit_operations.execution_invocations import ExecutionInvocationControlError
+            from control_plane_kit_operations.execution_invocations import ExecutionInvocationControlError, ExecutionInvocationDenied
+            from control_plane_kit_operations.effect_attempt_fold import EffectAttemptFoldDenied, EffectAttemptFoldConflict
             try:
                 result = await self._service.execute_handoff(ExecuteManagedActivityRun(command, context),
                     original_dispatch_id=dispatch_id, handoff_id=handoff_id)
-            except ExecutionCoordinatorDenied:
-                raise CpkServerApplicationError(403, "worker permission denied for linked replacement") from None
-            except (ExecutionCoordinatorConflict, ExecutionInvocationControlError, ValueError):
-                raise CpkServerApplicationError(409, "linked replacement could not proceed") from None
+            except (ExecutionCoordinatorDenied, ExecutionInvocationDenied, EffectAttemptFoldDenied):
+                raise CpkServerApplicationError(403, "worker permission denied for handoff") from None
+            except (ExecutionCoordinatorConflict, ExecutionInvocationControlError, EffectAttemptFoldConflict, ValueError):
+                raise CpkServerApplicationError(409, "handoff could not proceed") from None
             return result.descriptor()
         if request.route_id not in ("command.deployment.execute", "command.deployment.reobserve-connector"):
             return self.handle(request)

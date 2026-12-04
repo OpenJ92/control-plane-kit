@@ -139,12 +139,13 @@ from control_plane_kit_core.node_health_read_results import NodeHealthReadOutcom
 from control_plane_kit_core.receiver_health_read_results import ReceiverHealthReadResult
 from control_plane_kit_operations.health_effect_attempt_start import StartHealthEffectAttempt
 from control_plane_kit_operations.execution_invocation_service import (
-    BoundExecutionInvocations, ExecutionInvocationService, _BoundOrdinaryVerificationInvocations, _BoundHandoffInvocations,
+    BoundExecutionInvocations, ExecutionInvocationService, _BoundHandoffInvocations,
+    _BoundOrdinaryVerificationHandoff, _BoundOrdinaryVerificationInvocations,
 )
 from control_plane_kit_operations.execution_invocations import (
     ExecutionInvocationControlError, ExecutionInvocationDenied, ExecutionInvocationPlanned,
     ExecutionInvocationConflict, ExecutionInvocationDisposition, ExecutionInvocationOutcome,
-    ExecutionInvocationKind, ExecutionInvocationEvidenceLimit,
+    ExecutionInvocationKind, ExecutionInvocationEvidenceLimit, SIGNED_CHECK_SCOPES,
 )
 from control_plane_kit_operations.ordinary_verification_invocations import (
     ordinary_verification_candidate, ordinary_verification_invocation_profile,
@@ -851,14 +852,15 @@ class RuntimeInterpreterDispatcher:
         if not adapter_is_qualified(interpreter, request, arm):
             return _unsupported_runtime_result(request, "runtime.secret-version-unsupported",
                 "runtime adapter is not qualified for exact consumer versions", runtime_kind=runtime_kind)
-        if type(invocations) is _BoundOrdinaryVerificationInvocations and not interpreter.ordinary_verification_invocations:
+        ordinary = type(invocations) in (_BoundOrdinaryVerificationInvocations, _BoundOrdinaryVerificationHandoff)
+        if ordinary and not interpreter.ordinary_verification_invocations:
             raise ExecutionInvocationConflict()
         interpreter = registered_adapter(interpreter)
         if not callable(getattr(interpreter, arm, None)):
             return _unsupported_runtime_result(request, "runtime.authority-interpreter-unsupported",
                 "runtime adapter does not implement the required arm", runtime_kind=runtime_kind)
         try:
-            if type(invocations) is _BoundOrdinaryVerificationInvocations:
+            if ordinary:
                 request, invocations = invocations.service.authorize_ordinary_verification(
                     invocations, request, self.secret_use_authorizer)
             elif type(invocations) is _BoundHandoffInvocations:
@@ -1164,7 +1166,7 @@ class ExecutionCoordinator:
 
     async def execute_handoff(self, command: ExecuteManagedActivityRun, *,
                               original_dispatch_id: str, handoff_id: str) -> ExecutionCoordinatorResult:
-        """Continue only the named pending replacement, under its linked successor."""
+        """Execute the one operation named by the approved handoff on its original attempt."""
         from ._configuration_preparation import _configuration_accounting
         from .postgres.configuration_evidence import _joined_read
         from .prepared_replacement_handoff_approval import load_handoff
@@ -1174,32 +1176,38 @@ class ExecutionCoordinator:
         execution = command.execution
         if (type(command) is not ExecuteManagedActivityRun or type(self._permission_policy) is not CurrentWorkspaceEffectPolicy
                 or execution.max_effects != 1 or execution.idempotency_key.value != handoff_dispatch_command_key(handoff_id)):
-            raise ExecutionCoordinatorDenied("linked replacement requires one authorized worker command")
+            raise ExecutionCoordinatorDenied("linked handoff requires one authorized worker command")
         with _configuration_accounting(execution.run_id, active=True):
             with self._unit_of_work_factory() as uow, _joined_read(uow.stores.connection):
                 stores = uow.stores
                 link = load_handoff(stores, original_dispatch_id)
                 if link is None or link["handoff_id"] != handoff_id or link["run_id"] != execution.run_id:
-                    raise ExecutionCoordinatorDenied("linked replacement approval is unavailable")
+                    raise ExecutionCoordinatorDenied("linked handoff approval is unavailable")
                 request, run = _locked_request_and_run(stores, execution)
                 identity = EffectAttemptIdentity(RunId(run.run_id), link["activity_id"], link["attempt"])
                 attempt = stores.effect_attempts.get(identity)
                 original = stores.effect_attempt_intents.get(identity)
+                ordinary = ordinary_verification_candidate(original.intent)
+                kind = (ExecutionInvocationKind.ORDINARY_VERIFICATION_ACQUISITION if ordinary
+                        else ExecutionInvocationKind.PREPARED_RUNTIME_DISPATCH)
                 marker = stores.execution.original_final_invocation(identity,
                     original_event_id=attempt.original_start_event.event_id,
                     request_fingerprint=attempt.state.request_fingerprint,
-                    kind=ExecutionInvocationKind.PREPARED_RUNTIME_DISPATCH)
+                    kind=kind)
                 if marker is None or marker.invocation_id != original_dispatch_id:
                     raise ExecutionCoordinatorConflict("original dispatch is unavailable")
                 require_handoff_worker(link, handoff_id=handoff_id, marker=marker, request_id=request.identity.request_id,
                     plan_id=run.plan_id, original_fence=attempt.state.fence, next_fence=execution.fence,
                     subject=command.context.principal.identity, command_key=execution.idempotency_key.value)
-                authority = stores.runtime_authorities.get_registration(marker.workspace_id,
-                    original.intent.authority_ref, marker.runtime_registration_id)
-                profile = prepared_runtime_invocation_profile(original.intent, original_event_id=marker.original_event_id,
-                    runtime_authority=authority)
-                scopes = ((PolicyScope.EXECUTION_OPERATE, PolicyScope.SECRET_PROVIDER_USE) if profile.required_uses
-                    else (PolicyScope.EXECUTION_OPERATE,))
+                if ordinary:
+                    scopes = SIGNED_CHECK_SCOPES
+                else:
+                    authority = stores.runtime_authorities.get_registration(marker.workspace_id,
+                        original.intent.authority_ref, marker.runtime_registration_id)
+                    profile = prepared_runtime_invocation_profile(original.intent,
+                        original_event_id=marker.original_event_id, runtime_authority=authority)
+                    scopes = ((PolicyScope.EXECUTION_OPERATE, PolicyScope.SECRET_PROVIDER_USE)
+                        if profile.required_uses else (PolicyScope.EXECUTION_OPERATE,))
                 decision = self._permission_policy.evaluate_in_unit_of_work(uow, command.context, required_scopes=scopes)
                 if not decision.allowed:
                     raise ExecutionCoordinatorDenied("current worker authorization is required")
@@ -1214,14 +1222,18 @@ class ExecutionCoordinator:
                 projection = project_activity_journal(plan.plan, activity_journal_events(events))
                 schedule = derive_schedule(plan.plan, projection.state)
                 if (projection.uncertain or schedule.failed or tuple(item.activity_id for item in schedule.running)
-                        != (activity.activity_id,) or original.intent.retained_image_predecessor is None
+                        != (activity.activity_id,) or (not ordinary and original.intent.retained_image_predecessor is None)
                         or attempt.state.status is not EffectAttemptStatus.STARTED or attempt.state.recovery_decision is not None
                         or not self._runtime_profile_ready(original.intent)):
-                    raise ExecutionCoordinatorConflict("original replacement is not available for continuation")
+                    raise ExecutionCoordinatorConflict("original activity is not available for continuation")
                 material = stores.configuration_preparation._material(stores, request, run, activity, read)
-                fresh, _ = stores.configuration_preparation._proposal(stores, identity, material, activity, read)
+                if ordinary:
+                    from .runtime_effects import _runtime_effect_intent_for_material
+                    fresh = _runtime_effect_intent_for_material(material, activity)
+                else:
+                    fresh, _ = stores.configuration_preparation._proposal(stores, identity, material, activity, read)
                 if fresh != original.intent:
-                    raise ExecutionCoordinatorConflict("replacement material differs from the approved original")
+                    raise ExecutionCoordinatorConflict("activity material differs from the approved original")
                 realization = ActivityRealizationContext(activity, request, run, plan, base, desired,
                     registered_products=material.registered_products, authority=execution.authority, fence=execution.fence,
                     intent_event=attempt.original_start_event, image_pull_authorities=material.image_pull_authorities,
@@ -1234,14 +1246,18 @@ class ExecutionCoordinator:
                 request_fingerprint=original.request_fingerprint)
             start = StartEffectAttempt(request.identity.request_id, transition, original.intent,
                 execution.authority, execution.fence)
-            bound = self._invocation_service.bind_handoff(command_context=EffectCommandContext(command.context, reference),
+            binding = dict(command_context=EffectCommandContext(command.context, reference),
                 start=start, attempt=attempt, dispatch_id=original_dispatch_id, handoff_id=handoff_id)
+            if ordinary:
+                bound = self._invocation_service.bind_ordinary_handoff(**binding, for_execution=True)
+            else:
+                bound = self._invocation_service.bind_handoff(**binding)
             effect = runtime_effect_request_for_intent(original.intent,
                 effect_id=attempt.original_start_event.event_id, secret_resolution_grants=())
-            # The interpreter rechecks predecessor ownership and consumes the same
-            # marker. No database transaction spans its call to the external runtime.
+            # The adapter consumes the original invocation outside the database transaction.
             result = self._adapter.execute_runtime(realization, effect, invocations=bound)
-            final = self._invocation_service.inspect_runtime_dispatch(bound)
+            final = (self._invocation_service.inspect_ordinary_verification(bound, result) if ordinary
+                     else self._invocation_service.inspect_runtime_dispatch(bound))
             if final.disposition is not ExecutionInvocationDisposition.ADMITTED or final.outcome in (
                     None, ExecutionInvocationOutcome.PENDING):
                 raise ExecutionInvocationConflict(final.invocation_id)

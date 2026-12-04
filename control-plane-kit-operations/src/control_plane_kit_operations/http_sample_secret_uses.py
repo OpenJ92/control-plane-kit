@@ -5,6 +5,7 @@ caller must load the original context under its current command/run guards,
 observe the lease, commit, and return only after successful physical UoW exit.
 """
 import re
+from datetime import datetime
 
 from control_plane_kit_core.delegation_keys import DelegationKeyPurpose
 from control_plane_kit_core.policies import PolicyScope
@@ -162,7 +163,8 @@ def read_http_sample_uses(stores, *, context):
     return _checked(read)
 
 
-def require_http_sample_use_owner(stores, *, authorized, marker, attempt, request, actor_subject):
+def require_http_sample_use_owner(stores, *, authorized, marker, attempt, request, actor_subject,
+                                 successor_grant_floor=None):
     """Validate a recorded role's owner, never its check-level meaning or authority."""
     registration_id = _registration_id(authorized)
     purposes = tuple(purpose for _, purpose in _ROLES
@@ -175,12 +177,18 @@ def require_http_sample_use_owner(stores, *, authorized, marker, attempt, reques
         attempt=attempt, operation_id=request.identity.request_id, session_id=request.identity.session_id,
         actor_subject=actor_subject, effect_id=marker.original_event_id,
         request_fingerprint=marker.request_fingerprint, target_digest=target_digest, purpose=purpose)
+    if successor_grant_floor is None:
+        _require(authorized.requested_at == marker.created_at)
+    else:
+        # The grant is issued when B reaches the check. Its immutable timestamp
+        # must follow both B's command admission and the operator's decision.
+        _require(datetime.fromisoformat(authorized.requested_at) >= successor_grant_floor)
     _require((authorized.workspace_id, authorized.run_id, authorized.activity_id, authorized.effect_id,
         authorized.operation_id, authorized.session_id, authorized.actor_subject, authorized.reference,
-        authorized.correlation_id, authorized.requested_at) == (
+        authorized.correlation_id) == (
         marker.workspace_id, attempt.run_id.value, attempt.activity_id, marker.original_event_id,
         request.identity.request_id, request.identity.session_id, actor_subject, key.private_key_reference,
-        correlation, marker.created_at))
+        correlation))
 
 
 __all__ = ["HttpSampleSecretUseConflict", "http_sample_authorization_command",

@@ -129,9 +129,9 @@ class EffectAttemptFoldService:
 
     def execute_handoff(self, command, bound):
         """Fold the external result against the historical attempt under B's fence."""
-        from .execution_invocation_service import _BoundHandoffInvocations
-        if not _valid_fold_command(command) or type(bound) is not _BoundHandoffInvocations:
-            raise InvalidOperationCommand("linked replacement fold is invalid")
+        from .execution_invocation_service import _BoundHandoffInvocations, _BoundOrdinaryVerificationHandoff
+        if not _valid_fold_command(command) or type(bound) not in (_BoundHandoffInvocations, _BoundOrdinaryVerificationHandoff):
+            raise InvalidOperationCommand("linked handoff fold is invalid")
         return _execute_fold(self, command, None, handoff=bound)
 
     def execute_observed(
@@ -269,10 +269,18 @@ def _execute_fold_once(
 
     with self._unit_of_work_factory() as unit_of_work, ExitStack() as evidence_contexts:
         stores = unit_of_work.stores
+        from .execution_invocation_service import _BoundOrdinaryVerificationHandoff
+        health_handoff = type(handoff) is _BoundOrdinaryVerificationHandoff
         if handoff is not None:
             # Same serialization order as approval and final admission.
             for ref in (handoff.marker.command, handoff.context.receipt):
                 stores.execution.lock_command_idempotency(ref.run_id, ref.idempotency_key)
+            if health_handoff:
+                # Acquire the receiver lifecycle lock before any request or run row.
+                # Validate the observation in the same transaction that records it.
+                from .postgres.configuration_evidence import _joined_read
+                evidence_contexts.enter_context(_joined_read(stores.connection))
+                handoff.service.require_handoff_fold(unit_of_work, handoff, command, handoff.started.attempt)
         health_prefix = None
         health_locator = None
         configuration_locator = None
@@ -373,8 +381,11 @@ def _execute_fold_once(
             raise EffectAttemptFoldConflict(_REPLAY_ERROR)
         if handoff is None:
             _require_transition_authority(command, fence, attempt, guarded is not None)
+        elif health_handoff:
+            if attempt != handoff.started.attempt:
+                raise EffectAttemptFoldConflict(_SERIALIZATION_ERROR)
         else:
-            handoff.service.require_handoff_fold(stores, handoff, command, attempt)
+            handoff.service.require_handoff_fold(unit_of_work, handoff, command, attempt)
         next_state = _fold(command, attempt)
         if next_state == attempt.state:
             replay_error = None
@@ -479,7 +490,7 @@ def _execute_fold_once(
                 observation = (native_clock if native is not None else health_clock
                     if health is not None else _observation(stores, command.request_id))
                 invalid_truth = observation.request != request
-                denied = (guarded is not None or native is not None or health is not None) and observation.expired
+                denied = (guarded is not None or native is not None or health is not None or health_handoff) and observation.expired
             if (
                 not invalid_truth
                 and not denied

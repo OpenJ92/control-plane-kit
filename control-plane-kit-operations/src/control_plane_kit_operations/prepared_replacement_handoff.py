@@ -144,7 +144,7 @@ def _original_material_fingerprint(stores, intent, marker, profile, receipt, ses
     return _material_fingerprint(bindings)
 
 
-def _ordinary_slot_is_exclusive(read, marker):
+def _ordinary_slot_is_exclusive(read, marker, completed_successor_slots=()):
     coordinates = (marker.command.run_id, marker.activity_id, marker.attempt)
     # Rotation changes the lease for the entire run. A different live effect or
     # pending dispatch must be reconciled before this particular slot can move.
@@ -152,10 +152,10 @@ def _ordinary_slot_is_exclusive(read, marker):
         "SELECT EXISTS (SELECT FROM cpk_effect_attempts WHERE run_id=%s "
         "AND (activity_id,attempt)<>(%s,%s) AND status IN ('started','uncertain')) "
         "OR EXISTS (SELECT FROM cpk_execution_command_invocations WHERE run_id=%s "
-        "AND invocation_id<>%s AND (disposition='planned' OR outcome IN ('pending','unknown') "
+        "AND invocation_id<>%s AND invocation_id<>ALL(%s::text[]) AND (disposition='planned' OR outcome IN ('pending','unknown') "
         "OR (activity_id,attempt)=(%s,%s))) "
         "OR EXISTS (SELECT FROM cpk_effect_attempt_outcomes WHERE run_id=%s AND activity_id=%s AND attempt=%s)",
-        (*coordinates, marker.command.run_id, marker.invocation_id, marker.activity_id, marker.attempt,
+        (*coordinates, marker.command.run_id, marker.invocation_id, list(completed_successor_slots), marker.activity_id, marker.attempt,
          *coordinates), records=1, octets=1, cells=1)
     _require(len(rows) == 1 and rows[0][0] is False, "another effect or invocation requires review")
 
@@ -196,7 +196,7 @@ def _ordinary_route(stores, plan, intent, profile, marker, *, lock, support=None
         registrations=[[p.registration_id, p.reference.descriptor()] for p in products]))).hexdigest()
 
 
-def verify_ordinary_handoff_target(stores, *, link, marker, intent, runtime, profile, support):
+def verify_ordinary_handoff_target(stores, *, link, marker, intent, runtime, profile, support, successor_command=None):
     """Fence admission to the same approved graph, HTTP route and original open slot."""
     with _joined_read(stores.connection) as read:
         _, _, plan = _target(stores, read, marker.workspace_id, marker.command.run_id)
@@ -205,7 +205,19 @@ def verify_ordinary_handoff_target(stores, *, link, marker, intent, runtime, pro
                  and profile.target_fingerprint == marker.target_fingerprint, "verification selection changed")
         fingerprint = _ordinary_route(stores, plan, intent, profile, marker, lock=True, support=support)
         _require(fingerprint == link.get("route_fingerprint"), "verification route changed")
-        _ordinary_slot_is_exclusive(read, marker)
+        completed = ()
+        if successor_command is not None:
+            from .prepared_runtime_invocations import handoff_dispatch_command_key
+            _require(successor_command.run_id == marker.command.run_id
+                     and successor_command.idempotency_key == handoff_dispatch_command_key(link["handoff_id"]),
+                     "successor command changed")
+            family = stores.execution.ordinary_verification_invocations(marker, profile)
+            completed = tuple(row.invocation_id for row in family
+                if row.command == successor_command and row.kind in (
+                    ExecutionInvocationKind.SECRET_RESOLUTION, ExecutionInvocationKind.ORDINARY_VERIFICATION_CHECK)
+                and row.disposition is ExecutionInvocationDisposition.ADMITTED and row.outcome is not None
+                and row.outcome.value in ("returned", "failed"))
+        _ordinary_slot_is_exclusive(read, marker, completed)
 
 
 def read_handoff(stores, workspace_id, run_id, activity_id, attempt, dispatch_id, next_worker_id):

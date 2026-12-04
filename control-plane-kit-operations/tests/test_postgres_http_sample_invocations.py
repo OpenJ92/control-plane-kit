@@ -52,6 +52,7 @@ class _SampleGatewayDecoder:
 
 
 class _HttpSampleFixture(_ManagedPermissionStartFixture):
+    sample_key = staticmethod(public_key)
     health_plan_compiler = staticmethod(compile_http_sample_bootstrap_activity_plan)
     health_plan_profile = PlanDerivationProfile.MANAGED_HTTP_SAMPLE_BOOTSTRAP_V1
 
@@ -111,7 +112,7 @@ class _HttpSampleFixture(_ManagedPermissionStartFixture):
         sample = HttpVerificationSampleReceiverConfiguration(
             workload.target, workload.declaration.identity().value,
             HttpVerificationSampleVerifierConfiguration(DelegationKeyPurpose.WORKLOAD_HTTP_VERIFICATION_SAMPLE,
-                "cpk-server", (public_key("workload", key_id="sample-workload"),)),
+                "cpk-server", (self.sample_key("workload", key_id="sample-workload"),)),
             (HttpVerificationSampleCheckBinding(check.check_id, http_verification_check_digest(check)),))
         artifact = ConfigurationArtifact("http-samples", "/etc/test/http-samples.json", ConfigurationMediaType.JSON,
             HttpVerificationSampleReceiverConfigurationCodec().encode_canonical_bytes(sample).decode(),
@@ -120,7 +121,7 @@ class _HttpSampleFixture(_ManagedPermissionStartFixture):
             json.dumps(dict(target=gateway.target.descriptor(),
                 purpose=DelegationKeyPurpose.GATEWAY_HTTP_VERIFICATION_SAMPLE_TRANSIT.value,
                 issuer="cpk-server", audience="gateway:workspace-a:gateway",
-                keys=[dict(key_id="sample-transit", pem=public_key("transit").public_key_pem)])),
+                keys=[dict(key_id="sample-transit", pem=self.sample_key("transit", key_id="sample-transit").public_key_pem)])),
             ConfigurationFileMode.READ_ONLY)
         routes = ConfigurationArtifact("gateway-health-targets", "/etc/cpk/gateway/health-targets.json", ConfigurationMediaType.JSON,
             ReceiverManagementRoutesCodec().encode_bytes(ReceiverManagementRoutes(gateway.target, (
@@ -228,7 +229,7 @@ class _HttpSampleFixture(_ManagedPermissionStartFixture):
             service.register_reference(RegisterSecretReferenceCommand("workspace-a", reference, provider.registration_id,
                 (intent,), "operator-a", self.clock(), (PolicyScope.SECRET_PROVIDER_REGISTER,)))
             owner.register(RegisterDelegationSigningKeyCommand("workspace-a", purpose, "cpk-server",
-                public_key(family, key_id="sample-" + family), reference, "operator-a", self.clock(),
+                self.sample_key(family, key_id="sample-" + family), reference, "operator-a", self.clock(),
                 (PolicyScope.DELEGATION_KEY_REGISTER,)))
             self.sample_keys[family] = owner.activate(ActivateDelegationSigningKeyCommand("workspace-a", purpose,
                 "cpk-server", "sample-" + family, "operator-a", self.clock(), (PolicyScope.DELEGATION_KEY_ACTIVATE,)))
