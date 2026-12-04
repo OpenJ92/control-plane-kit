@@ -19,7 +19,7 @@ from tests.ordinary_handoff_refusal_cases import OrdinaryHandoffRefusalCases
 from tests.test_postgres_http_sample_invocations import _HttpSampleFixture
 
 
-class PostgresOrdinaryHealthHandoffTests(OrdinaryHandoffRefusalCases, _HttpSampleFixture, unittest.TestCase):
+class _OrdinaryHealthHandoffFixture(_HttpSampleFixture):
     def setUp(self):
         self.connection_labels = local()
         super().setUp()
@@ -77,6 +77,8 @@ class PostgresOrdinaryHealthHandoffTests(OrdinaryHandoffRefusalCases, _HttpSampl
                 stores.execution.command_receipt_for_idempotency(self.run_id, self.marker.command.idempotency_key),
                 tuple(stores.execution.events_for_run(self.run_id)), stores.workspaces.get(self.workspace))
 
+
+class PostgresOrdinaryHealthHandoffTests(OrdinaryHandoffRefusalCases, _OrdinaryHealthHandoffFixture, unittest.TestCase):
     def competing_workers(self, proposals):
         # Genuine service transactions queue on the same lock as the old process.
         # PostgreSQL exposes the actual wait chain; thread scheduling is immaterial.
