@@ -9,6 +9,7 @@ import re
 
 import rfc8785
 
+from control_plane_kit_core.policies import PolicyScope
 from control_plane_kit_operations._temporal import validate_canonical_utc_timestamp
 from control_plane_kit_operations.effect_permissions import ExecutionCommandReference
 from control_plane_kit_operations.records import OperationsRecordError
@@ -63,6 +64,15 @@ class ExecutionInvocationKind(StrEnum):
     INGRESS_CUSTODY_WRITE = "ingress-custody-write"
     INGRESS_CUSTODY_REVOKE = "ingress-custody-revoke"
     INGRESS_PROVIDER_REMOVE = "ingress-provider-remove"
+
+
+SIGNED_CHECK_SCOPES = (PolicyScope.EXECUTION_OPERATE, PolicyScope.NODE_CONTROL_READ,
+    PolicyScope.NODE_CONTROL_EXECUTE, PolicyScope.DELEGATION_KEY_USE, PolicyScope.SECRET_PROVIDER_USE)
+
+HANDOFF_PROFILES = {
+    ExecutionInvocationKind.PREPARED_RUNTIME_DISPATCH: "prepared-runtime-replacement-handoff-v1",
+    ExecutionInvocationKind.ORDINARY_VERIFICATION_ACQUISITION: "prepared-ordinary-verification-handoff-v1",
+}
 
 
 class ExecutionInvocationDisposition(StrEnum):

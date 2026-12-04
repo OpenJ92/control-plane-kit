@@ -141,7 +141,10 @@ def handoff_dispatch_command_key(handoff_id):
 def require_handoff_worker(link, *, handoff_id, marker, request_id, plan_id,
                            original_fence, next_fence, subject, command_key):
     """Join the authenticated successor to an immutable original invocation."""
-    expected = dict(handoff_id=handoff_id, original_dispatch_id=marker.invocation_id,
+    from .execution_invocations import HANDOFF_PROFILES
+    if marker.kind not in HANDOFF_PROFILES:
+        raise ValueError("unsupported handoff invocation")
+    expected = dict(profile=HANDOFF_PROFILES[marker.kind], handoff_id=handoff_id, original_dispatch_id=marker.invocation_id,
         original_command_key_digest=hashlib.sha256(marker.command.idempotency_key.encode("utf-8")).hexdigest(),
         original_command_fingerprint=marker.command.intent_fingerprint, original_request_fingerprint=marker.request_fingerprint,
         target_fingerprint=marker.target_fingerprint, workspace_id=marker.workspace_id,
