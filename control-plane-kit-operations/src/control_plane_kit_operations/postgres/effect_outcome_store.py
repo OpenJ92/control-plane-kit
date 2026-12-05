@@ -39,6 +39,7 @@ from control_plane_kit_core.types import Protocol
 from control_plane_kit_core.verification import (
     VerificationCompleted,
 )
+from control_plane_kit_operations._verification_descriptors import verification_completed_from_descriptor
 from control_plane_kit_operations.effect_attempts import EffectAttemptRecord
 from control_plane_kit_operations.effect_outcome_evidence import (
     EffectAttemptOutcome,
@@ -51,7 +52,7 @@ from control_plane_kit_operations.effect_outcome_evidence import (
     NativeConnectionOutcome,
     ObservedEffectOutcome,
     _observed_configuration_candidate,
-    effect_outcome_observation_records, verification_completed_from_descriptor,
+    effect_outcome_observation_records,
 )
 from control_plane_kit_operations.postgres.effect_attempt_intent_store import (
     EffectAttemptIntentStore,

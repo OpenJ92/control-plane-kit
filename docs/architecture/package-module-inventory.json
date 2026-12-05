@@ -967,6 +967,28 @@
       "motivation": "Fresh semantic invocation admission and original result classification under the existing command owner; no provider calls or parallel execution loop."
     },
     {
+      "module": "control_plane_kit_operations._verification_descriptors",
+      "destination": "control_plane_kit_operations._verification_descriptors",
+      "source": "control-plane-kit-operations/src/control_plane_kit_operations/_verification_descriptors.py",
+      "owner": "operation",
+      "role": "durable-control-plane-operation",
+      "semantic_roles": ["transformations", "validation"],
+      "movement": "remain",
+      "migration_prerequisites": [],
+      "canonical_public_exports": [],
+      "internal_dependencies": ["control_plane_kit_core.verification"],
+      "known_package_consumers": [
+        "control_plane_kit_operations.execution_invocations",
+        "control_plane_kit_operations.postgres.effect_outcome_store"
+      ],
+      "optional_external_dependencies": [],
+      "protecting_tests": [
+        "tests/test_execution_invocation_records.py",
+        "tests/test_postgres_effect_outcome_store.py"
+      ],
+      "motivation": "Decode stored verification results identically when reading per-check receipts and final effect outcomes."
+    },
+    {
       "module": "control_plane_kit_operations.execution_invocations",
       "destination": "control_plane_kit_operations.execution_invocations",
       "source": "control-plane-kit-operations/src/control_plane_kit_operations/execution_invocations.py",
@@ -993,6 +1015,7 @@
         "ExecutionInvocationPage"
       ],
       "internal_dependencies": [
+        "control_plane_kit_operations._verification_descriptors",
         "control_plane_kit_operations._temporal",
         "control_plane_kit_operations.effect_permissions",
         "control_plane_kit_operations.health_effect_preparations",
@@ -12765,6 +12788,7 @@
       ],
       "destination": "control_plane_kit_operations.postgres.effect_outcome_store",
       "internal_dependencies": [
+        "control_plane_kit_operations._verification_descriptors",
         "control_plane_kit_operations.postgres.activity_history",
         "control_plane_kit_core.operations",
         "control_plane_kit_core.probe_intents",

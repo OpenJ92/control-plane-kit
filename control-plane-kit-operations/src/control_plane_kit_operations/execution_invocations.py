@@ -12,6 +12,7 @@ import rfc8785
 from control_plane_kit_core.policies import PolicyScope
 from control_plane_kit_core.verification import (HttpVerificationEvidence, VerificationCapability,
     VerificationCompleted, VerificationIdentity)
+from control_plane_kit_operations._verification_descriptors import verification_completed_from_descriptor
 from control_plane_kit_operations._temporal import validate_canonical_utc_timestamp
 from control_plane_kit_operations.effect_permissions import ExecutionCommandReference
 from control_plane_kit_operations.records import OperationsRecordError
@@ -303,7 +304,6 @@ class ExecutionInvocationRecord:
         try:
             values = dict(payload)
             if "verification_verdict" in values:
-                from .effect_outcome_evidence import verification_completed_from_descriptor
                 values["verification_verdict"] = verification_completed_from_descriptor(values["verification_verdict"])
             identity, slot = values.pop("invocation_id"), values.pop("slot_key")
             command = values.pop("command")
