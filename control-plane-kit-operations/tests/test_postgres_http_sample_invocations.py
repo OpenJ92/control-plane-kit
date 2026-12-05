@@ -55,6 +55,7 @@ class _HttpSampleFixture(_ManagedPermissionStartFixture):
     sample_key = staticmethod(public_key)
     health_plan_compiler = staticmethod(compile_http_sample_bootstrap_activity_plan)
     health_plan_profile = PlanDerivationProfile.MANAGED_HTTP_SAMPLE_BOOTSTRAP_V1
+    sample_checks = (HttpCheck(check_id="ready", provider_socket="http", path="/ready"),)
 
     def seed_execution_request(self):
         from control_plane_kit_core.policies import PolicyScope
@@ -108,12 +109,12 @@ class _HttpSampleFixture(_ManagedPermissionStartFixture):
                           health_reads=(NodeHealthReadKind.LIVENESS, NodeHealthReadKind.READINESS))
         workload = replace(workload, declaration=replace(workload.declaration, surface=surface))
         selected["workload"] = replace(selected["workload"], content=codec.encode_bytes(workload).decode())
-        check = HttpCheck(check_id="ready", provider_socket="http", path="/ready")
         sample = HttpVerificationSampleReceiverConfiguration(
             workload.target, workload.declaration.identity().value,
             HttpVerificationSampleVerifierConfiguration(DelegationKeyPurpose.WORKLOAD_HTTP_VERIFICATION_SAMPLE,
                 "cpk-server", (self.sample_key("workload", key_id="sample-workload"),)),
-            (HttpVerificationSampleCheckBinding(check.check_id, http_verification_check_digest(check)),))
+            tuple(HttpVerificationSampleCheckBinding(check.check_id, http_verification_check_digest(check))
+                  for check in self.sample_checks))
         artifact = ConfigurationArtifact("http-samples", "/etc/test/http-samples.json", ConfigurationMediaType.JSON,
             HttpVerificationSampleReceiverConfigurationCodec().encode_canonical_bytes(sample).decode(),
             ConfigurationFileMode.READ_ONLY)
@@ -138,7 +139,7 @@ class _HttpSampleFixture(_ManagedPermissionStartFixture):
                                                               artifact.target_path),)
                 default = codec.decode_bytes(contract.configuration_artifacts[0].content.encode())
                 default = replace(default, declaration=workload.declaration)
-                contract = replace(contract, verification=VerificationContract((check,)), control_surfaces=(surface,),
+                contract = replace(contract, verification=VerificationContract(self.sample_checks), control_surfaces=(surface,),
                     configuration_artifacts=(replace(contract.configuration_artifacts[0],
                                                      content=codec.encode_bytes(default).decode()),))
                 node = replace(node, configuration_artifacts=(selected["workload"],),

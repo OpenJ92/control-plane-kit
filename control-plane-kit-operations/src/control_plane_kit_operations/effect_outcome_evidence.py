@@ -934,8 +934,12 @@ def _require_correlated_outcome(workspace_id, outcome, attempt_value):
             valid = (start_kind in ("step_started", "step_compensation_started")
                 or (start_kind == "step_observation_restarted"
                     and outcome.__class__ is ExecutionEffectOutcome
-                    and outcome.status in (EffectAttemptStatus.UNSUPPORTED, EffectAttemptStatus.UNCERTAIN)
-                    and not outcome.endpoint_observations))
+                    and ((outcome.status in (EffectAttemptStatus.UNSUPPORTED, EffectAttemptStatus.UNCERTAIN)
+                          and not outcome.endpoint_observations)
+                         or (state.identity.attempt == 2 and outcome.endpoint_observations
+                             and all(type(item) is VerificationCompleted
+                                     and item.capability is VerificationCapability.HTTP
+                                     for item in outcome.endpoint_observations)))))
         expected_latest_kind = (
             "step_compensation_" if compensation else "step_"
         ) + outcome.status.value

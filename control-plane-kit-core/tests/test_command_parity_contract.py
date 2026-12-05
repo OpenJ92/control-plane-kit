@@ -180,6 +180,11 @@ class CommandParityContractTests(unittest.TestCase):
                     ApprovalPolicy.REQUIRES_CURRENT_APPROVAL,
                 ),
                 (
+                    "deployment.reobserve-health", "command.deployment.reobserve-health",
+                    "reobserve_health", ControlPlaneServiceRole.EXECUTION,
+                    CommandIdempotencyPolicy.REQUIRED, ApprovalPolicy.REQUIRES_CURRENT_APPROVAL,
+                ),
+                (
                     "desired-graph.set",
                     "command.desired-graph.set",
                     "set_desired_graph",
@@ -234,6 +239,11 @@ class CommandParityContractTests(unittest.TestCase):
                     ControlPlaneServiceRole.LIFECYCLE,
                     CommandIdempotencyPolicy.REQUIRED,
                     ApprovalPolicy.REQUIRES_CURRENT_APPROVAL,
+                ),
+                (
+                    "health-reobservation.approve", "command.health-reobservation.approve",
+                    "approve_health_reobservation", ControlPlaneServiceRole.APPROVAL,
+                    CommandIdempotencyPolicy.REQUIRED, ApprovalPolicy.DECIDES_APPROVAL,
                 ),
                 (
                     "image-pull-authority.register",

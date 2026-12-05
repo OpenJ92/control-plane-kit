@@ -86,6 +86,11 @@ EXACT_IMPORT_SURFACE = (
     ),
     architecture_testing.ImportSurfaceEntry(
         "control_plane_kit_core.planning",
+        "WaitForHealthy",
+        None,
+    ),
+    architecture_testing.ImportSurfaceEntry(
+        "control_plane_kit_core.planning",
         "activity_operation_from_descriptor",
         None,
     ),
@@ -255,6 +260,7 @@ EXACT_CALL_SURFACE = (
     architecture_testing.ResolvedCallTarget("len"),
     architecture_testing.ResolvedCallTarget("len"),
     architecture_testing.ResolvedCallTarget("rfc8785.dumps"),
+    architecture_testing.ResolvedCallTarget("type"),
     architecture_testing.ResolvedCallTarget("type"),
     architecture_testing.ResolvedCallTarget("type"),
     architecture_testing.ResolvedCallTarget("type"),

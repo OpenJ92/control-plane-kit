@@ -10,6 +10,7 @@ import rfc8785
 
 from control_plane_kit_core.policies import PolicyScope
 from control_plane_kit_core.operations import EffectAttemptStatus
+from control_plane_kit_core.operations.lifecycle import ActivityEventKind
 from control_plane_kit_core.planning import ManagementBootstrapStage, ObserveManagementBootstrap
 from control_plane_kit_operations.effect_attempt_start import ExistingAttempt, NewlyStarted
 from control_plane_kit_operations.effect_permissions import (
@@ -60,7 +61,7 @@ from control_plane_kit_operations.effect_attempt_reconciliation import (
 )
 from control_plane_kit_operations.effect_attempts import EffectAttemptRecord
 from control_plane_kit_operations.effect_attempt_intent_evidence import EffectAttemptIntentRecord
-from control_plane_kit_operations.effect_attempt_start import StartEffectAttempt, _valid_start_command
+from control_plane_kit_operations.effect_attempt_start import HealthReobservationStart, StartEffectAttempt, _valid_start_command
 from control_plane_kit_operations.runtime_secret_uses import OperationalSecretUse, secret_authorization_command
 from control_plane_kit_operations.secret_providers import (
     AuthorizedSecretUse, AuthorizedSecretVersionUse, authorize_secret_use_in_unit_of_work, authorize_runtime_secret_command,
@@ -187,7 +188,7 @@ class _BoundOrdinaryAcquisitionHandoff(_RuntimeInvocationContext):
 
 
 def _handoff_read(uow, bound):
-    if type(bound) in (_BoundHandoffInvocations, _BoundOrdinaryAcquisitionHandoff, _BoundOrdinaryVerificationHandoff):
+    if type(bound) in (_BoundHandoffInvocations, _BoundOrdinaryAcquisitionHandoff, *_SIGNED_RECOVERY_PORTS):
         from .postgres.configuration_evidence import _joined_read
         return _joined_read(uow.stores.connection)
     return nullcontext()
@@ -237,7 +238,13 @@ class _BoundOrdinaryVerificationHandoff(_BoundOrdinaryVerificationInvocations):
     recording_only: bool = field(default=False, kw_only=True)
 
 
-_ORDINARY_PORTS = (_BoundOrdinaryVerificationInvocations, _BoundOrdinaryVerificationHandoff)
+@dataclass(frozen=True, slots=True, repr=False)
+class _BoundHealthReobservation(_BoundOrdinaryVerificationInvocations):
+    """Owns its fresh acquisition and every child check under a separate approval."""
+
+
+_SIGNED_RECOVERY_PORTS = (_BoundOrdinaryVerificationHandoff, _BoundHealthReobservation)
+_ORDINARY_PORTS = (_BoundOrdinaryVerificationInvocations, *_SIGNED_RECOVERY_PORTS)
 
 
 @dataclass(frozen=True, slots=True, repr=False)
@@ -517,10 +524,10 @@ class ExecutionInvocationService:
                 stores.execution.command_receipt_for_idempotency(reference.run_id,
                     reference.idempotency_key, for_update=True)
                 self._binding(stores, bound, fresh=False)
-                if type(bound) is _BoundOrdinaryVerificationHandoff:
+                if type(bound) in _SIGNED_RECOVERY_PORTS:
                     # Admission tied the check to this permit. Its locked durable row below
                     # verifies the command, original attempt, authorization and target again.
-                    _require(permit.check == check and not bound.recording_only)
+                    _require(permit.check == check and not getattr(bound, 'recording_only', False))
                 elif type(bound) in _ORDINARY_PORTS:
                     _, _, _, authorizations, _ = self._ordinary_history(stores, bound)
                     if permit.record.kind is Kind.SECRET_RESOLUTION:
@@ -556,8 +563,9 @@ class ExecutionInvocationService:
 
 
     def _runtime_material(self, stores, context, start, started, *, handoff_id=None, handoff_kind=Kind.PREPARED_RUNTIME_DISPATCH):
-        _require(type(context) is EffectCommandContext and type(start) is StartEffectAttempt
-            and _valid_start_command(start) and type(started) is (NewlyStarted if handoff_id is None else ExistingAttempt))
+        reobservation = type(start) is HealthReobservationStart
+        _require(type(context) is EffectCommandContext and not (reobservation and handoff_id is not None)
+            and _valid_start_command(start, reobservation=reobservation) and type(started) is (NewlyStarted if handoff_id is None else ExistingAttempt))
         context.__post_init__()
         started.__post_init__()
         attempt = started.attempt
@@ -565,6 +573,11 @@ class ExecutionInvocationService:
         _require(context.receipt.run_id == identity.run_id.value
             and identity == start.transition.identity
             and attempt.state.request_fingerprint == start.transition.request_fingerprint)
+        if reobservation:
+            from .coordinator import health_reobservation_command_key
+            _require(attempt.original_start_event.kind is ActivityEventKind.STEP_OBSERVATION_RESTARTED
+                and attempt.state.prior_attempt == start.transition.prior_attempt and ordinary_verification_candidate(start.intent)
+                and context.receipt.idempotency_key == health_reobservation_command_key(start.authorization_id))
         if handoff_id is None:
             _require(attempt.state.fence.worker_id == start.fence.worker_id
                 and attempt.state.fence.generation == start.fence.generation)
@@ -626,6 +639,9 @@ class ExecutionInvocationService:
                     require_http_sample_execution_support(self._http_sample_support, self._http_sample_registration)
                 bound_type = (_BoundOrdinaryVerificationInvocations if ordinary_verification_candidate(start.intent)
                     else _BoundRuntimeInvocations)
+                if type(start) is HealthReobservationStart:
+                    _require(profile.http_sample and all(check.http_sample for check in profile.checks))
+                    bound_type = _BoundHealthReobservation
                 bound = bound_type(self, command_context, start, started, marker, runtime, profile)
         except Exception:
             failed = True
@@ -723,18 +739,23 @@ class ExecutionInvocationService:
         from control_plane_kit_core.operations.execution import EffectResultKind
         stores = uow.stores
         from .effect_outcome_evidence import ExecutionEffectOutcome
-        _require(type(bound) in (_BoundHandoffInvocations, _BoundOrdinaryVerificationHandoff) and bound.service is self
+        _require(type(bound) in (_BoundHandoffInvocations, *_SIGNED_RECOVERY_PORTS) and bound.service is self
             and type(command.outcome) is ExecutionEffectOutcome and command.fence == bound.start.fence
             and command.authority == bound.start.authority and command.request_id == bound.start.request_id
             and attempt == bound.started.attempt and attempt.state.status is EffectAttemptStatus.STARTED
             and attempt.state.recovery_decision is None and command.transition.identity == attempt.state.identity)
-        if type(bound) is _BoundOrdinaryVerificationHandoff:
+        if type(bound) in _SIGNED_RECOVERY_PORTS:
             request, _, decision = self._current_runtime_guard(uow, bound, SIGNED_CHECK_SCOPES)
             if not decision.allowed:
                 raise ExecutionInvocationDenied(bound.marker.invocation_id)
             marker = self._ordinary_result(stores, bound, command.outcome.result)
-            self._verify_ordinary_handoff(stores, bound, marker)
-            if bound.recording_only:
+            if type(bound) is _BoundOrdinaryVerificationHandoff:
+                self._verify_ordinary_handoff(stores, bound, marker)
+            if type(bound) is _BoundHealthReobservation:
+                self._require_recording_signers(uow, bound, decision.effective_scopes,
+                    checks=tuple(bound.profile.check(observation.identity.check_id)
+                                 for observation in command.outcome.result.observations))
+            elif bound.recording_only:
                 self._require_recording_signers(uow, bound, decision.effective_scopes)
             observation = stores.execution.observe_request_lease_for_update(request.identity.request_id)
             _require(observation.request == request and not observation.expired)
@@ -748,10 +769,10 @@ class ExecutionInvocationService:
             _require(command.outcome.result.kind in (EffectResultKind.FAILED, EffectResultKind.UNCERTAIN))
         return marker
 
-    def _require_recording_signers(self, uow, bound, scopes):
+    def _require_recording_signers(self, uow, bound, scopes, *, checks=None):
         from .http_sample_secret_uses import require_retained_http_sample_pair
         context, _ = self._http_sample_context(uow.stores, bound)
-        for check in bound.profile.checks:
+        for check in (bound.profile.checks if checks is None else checks):
             require_retained_http_sample_pair(uow, context=dict(context, check_id=check.check_id), actor_scopes=scopes)
 
     def require_recorded_handoff_outcome(self, uow, bound):
@@ -883,6 +904,14 @@ class ExecutionInvocationService:
                 bound.start.intent.authority_ref, marker.runtime_registration_id)
             _require(runtime.status.value == "active"
                 and replace(runtime, status=bound.runtime.status) == bound.runtime)
+        if decision.allowed and type(bound) is _BoundHealthReobservation:
+            from .health_reobservation import load_health_reobservation, validate_health_reobservation
+            receipt = load_health_reobservation(stores, bound.start.authorization_id)
+            _require(receipt is not None and receipt["workspace_id"] == marker.workspace_id
+                and receipt["run_id"] == reference.run_id and receipt["activity_id"] == marker.activity_id
+                and receipt["attempt"] + 1 == marker.attempt and receipt["next_generation"] == bound.start.fence.generation
+                and receipt["next_worker_identity"] == original.principal.identity.descriptor())
+            validate_health_reobservation(stores, receipt, lock=True, admitted=True)
         return request, original, decision
 
     @staticmethod
@@ -1013,7 +1042,7 @@ class ExecutionInvocationService:
         try:
             _require(type(bound) is not _BoundOrdinaryVerificationHandoff or not bound.recording_only)
             self._require_ordinary_support(bound)
-            with self._unit_of_work_factory() as uow:
+            with self._unit_of_work_factory() as uow, _handoff_read(uow, bound):
                 stores = uow.stores
                 self._lock_ordinary_command(stores, bound)
                 marker, checks, resolutions, authorizations, _ = self._ordinary_history(stores, bound)
@@ -1391,18 +1420,25 @@ class ExecutionInvocationService:
             raise ExecutionInvocationPlanned(marker.invocation_id)
         if bound.profile.http_sample and result is not None:
             from control_plane_kit_core.verification import VerificationCompleted
+            if type(bound) is _BoundHealthReobservation:
+                reached = tuple(checks[check.target_fingerprint] for check in bound.profile.checks
+                                if check.target_fingerprint in checks)
+                verdicts = tuple(row.verification_verdict for row in reached if self._returned(row))
+                _require(all(type(verdict) is VerificationCompleted for verdict in verdicts)
+                    and verdicts == result.observations)
             for observation in result.observations:
                 if type(observation) is VerificationCompleted:
                     check = bound.profile.check(observation.identity.check_id)
                     row = checks.get(check.target_fingerprint)
                     _require(row is not None and (row.verification_verdict == observation
-                        or (not getattr(bound, "recording_only", False) and row.verification_verdict is None)))
+                        or (type(bound) is not _BoundHealthReobservation and not getattr(bound, "recording_only", False)
+                            and row.verification_verdict is None)))
         if result is not None and result.kind is EffectResultKind.SUCCEEDED:
             _require(self._returned(marker)
                 and all(self._returned(checks.get(check.target_fingerprint)) for check in bound.profile.checks)
                 and all(value is not None and self._returned(resolutions.get(value.authorization_id))
                     for _, value in authorizations))
-            if type(bound) is _BoundOrdinaryVerificationHandoff:
+            if type(bound) in _SIGNED_RECOVERY_PORTS:
                 from control_plane_kit_core.verification import (VerificationCapability, VerificationCompleted,
                     VerificationIdentity, VerificationOutcome)
                 _require(result.effect_id == marker.original_event_id

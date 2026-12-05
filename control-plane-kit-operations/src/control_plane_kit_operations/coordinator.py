@@ -36,7 +36,7 @@ from control_plane_kit_core.planning import (
     ReconcileNode,
     RemovePublicIngress,
     RemoveSocketConnection,
-    SwitchSocketConnection,
+    SwitchSocketConnection, WaitForHealthy,
 )
 from control_plane_kit_core.configuration_installation import (
     configuration_installation_receipt_for_result,
@@ -109,6 +109,7 @@ from control_plane_kit_operations.effect_attempt_start import (
     EffectAttemptStartNotFound,
     EffectAttemptStartResult,
     ExistingAttempt,
+    HealthReobservationStart,
     NewlyStarted,
     StartEffectAttempt,
 )
@@ -140,12 +141,12 @@ from control_plane_kit_core.receiver_health_read_results import ReceiverHealthRe
 from control_plane_kit_operations.health_effect_attempt_start import StartHealthEffectAttempt
 from control_plane_kit_operations.execution_invocation_service import (
     BoundExecutionInvocations, ExecutionInvocationService, _BoundHandoffInvocations,
-    _BoundOrdinaryVerificationHandoff, _BoundOrdinaryVerificationInvocations,
+    _ORDINARY_PORTS,
 )
 from control_plane_kit_operations.execution_invocations import (
     ExecutionInvocationControlError, ExecutionInvocationDenied, ExecutionInvocationPlanned,
     ExecutionInvocationConflict, ExecutionInvocationDisposition, ExecutionInvocationOutcome,
-    ExecutionInvocationKind, ExecutionInvocationEvidenceLimit, SIGNED_CHECK_SCOPES,
+    ExecutionInvocationKind, ExecutionInvocationRecord, ExecutionInvocationEvidenceLimit, SIGNED_CHECK_SCOPES,
 )
 from control_plane_kit_operations.ordinary_verification_invocations import (
     ordinary_verification_candidate, ordinary_verification_invocation_profile,
@@ -224,6 +225,13 @@ class ExecutionCoordinatorNotFound(ExecutionCoordinatorError):
 
 class ExecutionCoordinatorConflict(ExecutionCoordinatorError):
     """Raised when durable state rejects coordinator progress."""
+
+
+def health_reobservation_command_key(authorization_id: str) -> str:
+    import re
+    if type(authorization_id) is not str or not re.fullmatch(r"health-reobservation:[a-f0-9]{64}", authorization_id):
+        raise ExecutionCoordinatorConflict("invalid health reobservation identity")
+    return "reobservation-" + authorization_id.removeprefix("health-reobservation:")
 
 
 class ExecutionCommandPreparationFailure(ExecutionCoordinatorConflict):
@@ -530,7 +538,7 @@ class ActivityRealizationContext:
                 pass
             case candidate if (
                 candidate is ActivityEventKind.STEP_OBSERVATION_RESTARTED
-                and is_native_connection_operation(self.activity.operation)
+                and (is_native_connection_operation(self.activity.operation) or type(self.activity.operation) is WaitForHealthy)
             ):
                 pass
             case _:
@@ -852,7 +860,7 @@ class RuntimeInterpreterDispatcher:
         if not adapter_is_qualified(interpreter, request, arm):
             return _unsupported_runtime_result(request, "runtime.secret-version-unsupported",
                 "runtime adapter is not qualified for exact consumer versions", runtime_kind=runtime_kind)
-        ordinary = type(invocations) in (_BoundOrdinaryVerificationInvocations, _BoundOrdinaryVerificationHandoff)
+        ordinary = type(invocations) in _ORDINARY_PORTS
         if ordinary and not interpreter.ordinary_verification_invocations:
             raise ExecutionInvocationConflict()
         interpreter = registered_adapter(interpreter)
@@ -1163,6 +1171,145 @@ class ExecutionCoordinator:
                     phase="execution-invocation", preparation_exit_acknowledged=True)
             status = self._record_preparation_failure(command.execution, self._managed_provenance(command), failure)
         raise ExecutionCommandPreparationFailure(failure.category, diagnostic_status=status, phase=failure.phase)
+
+    async def reobserve_health(self, command: ExecuteManagedActivityRun, *, authorization_id: str):
+        """Execute exactly the new observation named by the operator's authorization."""
+        from ._configuration_preparation import _configuration_accounting
+        if (type(command) is not ExecuteManagedActivityRun
+                or type(self._permission_policy) is not CurrentWorkspaceEffectPolicy
+                or self._invocation_service is None or command.execution.max_effects != 1
+                or command.execution.idempotency_key.value != health_reobservation_command_key(authorization_id)):
+            raise ExecutionCoordinatorDenied("one authorized health observation is required")
+        execution = command.execution
+        provenance = self._managed_provenance(command)
+        with _configuration_accounting(execution.run_id, active=True):
+            admitted = self._admit_health_reobservation(command, authorization_id, provenance)
+            if type(admitted) is ExecutionCoordinatorResult:
+                return admitted
+            context, start, attempt, realization = admitted
+            bound = self._invocation_service.bind_runtime(command_context=context, start=start,
+                started=NewlyStarted(attempt))
+            effect = runtime_effect_request_for_intent(start.intent, effect_id=attempt.original_start_event.event_id)
+            result = self._adapter.execute_runtime(realization, effect, invocations=bound)
+            result = _admit_runtime_result(effect, _admit_managed_installation_result(realization, effect, result))
+            outcome = ExecutionEffectOutcome(attempt.state.identity, attempt.state.request_fingerprint, result)
+            fold = FoldEffectAttempt(start.request_id, effect_outcome_transition(outcome), execution.authority,
+                execution.fence, failure=effect_outcome_failure(outcome), outcome=outcome)
+            self._fold_service.execute_handoff(fold, bound)
+            observed = self._classify_health_reobservation(command, realization)
+            self._complete_command(execution, observed, provenance)
+            return observed
+
+    def _classify_health_reobservation(self, command, realization):
+        """Classify the folded journal; preparing another effect is a separate command."""
+        from .execution_invocation_service import _capture_invocation_limit
+        from .postgres.configuration_evidence import _joined_read
+
+        execution = command.execution
+        with self._unit_of_work_factory() as uow, _capture_invocation_limit(), _joined_read(uow.stores.connection):
+            stores = uow.stores
+            stores.graphs.lock_receiver_lifecycle(command.context.workspace_id)
+            request, run = _locked_request_and_run(stores, execution)
+            decision = self._permission_policy.evaluate_in_unit_of_work(
+                uow, command.context, required_scopes=SIGNED_CHECK_SCOPES)
+            if not decision.allowed:
+                raise ExecutionCoordinatorDenied("current worker authorization is required")
+            (plan, _, _), events, _ = stores.configuration_preparation._snapshot(request, run)
+            if request.identity != realization.request.identity or plan != realization.plan_record:
+                raise ExecutionCoordinatorConflict("health observation plan changed after fold")
+            lease = stores.execution.observe_request_lease_for_update(request.identity.request_id)
+            if lease.expired or lease.request != request:
+                raise ExecutionCoordinatorDenied("health observation lease expired")
+            projection = project_activity_journal(plan.plan, activity_journal_events(events))
+            schedule = derive_schedule(plan.plan, projection.state)
+        return self._classify_journal(run, projection, schedule, execution.authority, execution.fence, 1)
+
+    def _admit_health_reobservation(self, command, authorization_id, provenance):
+        from .health_reobservation import load_health_reobservation, validate_health_reobservation
+        from .postgres.configuration_evidence import _joined_read
+        from .runtime_effects import _runtime_effect_intent_for_material
+        execution = command.execution
+        key = execution.idempotency_key.value
+        fingerprint = _execution_command_fingerprint(execution, provenance)
+        with self._unit_of_work_factory() as uow, _joined_read(uow.stores.connection):
+            stores = uow.stores
+            stores.execution.lock_command_idempotency(execution.run_id, key)
+            receipt = load_health_reobservation(stores, authorization_id)
+            if (receipt is None or receipt["run_id"] != execution.run_id
+                    or receipt["workspace_id"] != command.context.workspace_id
+                    or receipt["next_worker_identity"] != command.context.principal.identity.descriptor()
+                    or receipt["next_generation"] != execution.fence.generation):
+                raise ExecutionCoordinatorDenied("health observation approval is unavailable for this worker")
+            receiver_guard = stores.graphs.lock_receiver_lifecycle(receipt["workspace_id"])
+            request, run = _locked_request_and_run(stores, execution)
+            decision = self._permission_policy.evaluate_in_unit_of_work(uow, command.context, required_scopes=SIGNED_CHECK_SCOPES)
+            if not decision.allowed:
+                raise ExecutionCoordinatorDenied("current worker authorization is required")
+            previous = stores.execution.command_receipt_for_idempotency(execution.run_id, key, for_update=True)
+            if previous is not None:
+                if previous.intent_fingerprint != fingerprint:
+                    raise ExecutionCoordinatorConflict("health observation command conflicts with previous intent")
+                # A duplicate can read a completed receipt. An incomplete command
+                # may already have submitted the check: it never sends again.
+                if previous.status is ExecutionCommandReceiptStatus.COMPLETED:
+                    return _coordinator_result(previous.result)
+                return ExecutionCoordinatorResult(run, CoordinatorStatus.UNCERTAIN, activity_id=receipt["activity_id"])
+            try:
+                marker, intent, _ = validate_health_reobservation(stores, receipt, lock=True)
+            except (KeyError, ValueError):
+                raise ExecutionCoordinatorConflict("health reobservation source changed") from None
+            (plan, base, desired), events, read = stores.configuration_preparation._snapshot(request, run)
+            activity = plan.plan.activity(intent.activity_id)
+            material = stores.configuration_preparation._material(stores, request, run, activity, read)
+            if _runtime_effect_intent_for_material(material, activity) != intent:
+                raise ExecutionCoordinatorConflict("approved observation material changed")
+            from .effect_attempt_start_interpreter import _require_fresh_effect_receiver_permission
+            _require_fresh_effect_receiver_permission(stores, request, receiver_guard, intent, compensation=False)
+            prior = EffectAttemptIdentity(RunId(run.run_id), marker.activity_id, marker.attempt)
+            identity = EffectAttemptIdentity(prior.run_id, prior.activity_id, prior.attempt + 1)
+            transition = EffectAttemptTransition(EffectAttemptTransitionKind.STARTED, identity,
+                request_fingerprint=marker.request_fingerprint, prior_attempt=prior)
+            state = fold_effect_attempt(None, transition, fence=EffectAttemptFence(execution.fence.worker_id,
+                execution.fence.generation))
+            clock = stores.execution.observe_request_lease_for_update(request.identity.request_id)
+            if clock.expired or clock.request != request:
+                raise ExecutionCoordinatorDenied("health observation lease expired")
+            event = ActivityEventRecord(self._id_factory(), run.run_id, stores.execution.next_event_ordinal(run.run_id),
+                ActivityEventKind.STEP_OBSERVATION_RESTARTED, clock.observed_at, activity_id=prior.activity_id,
+                evidence=BoundedEvidence.from_mapping({"effect_attempt": EffectAttemptEventEvidence(
+                    identity.attempt, effect_attempt_state_fingerprint(state)).descriptor()}))
+            projection = project_activity_journal(plan.plan, activity_journal_events((*events, event)))
+            if projection.uncertain or tuple(item.event_id for item in projection.in_flight) != (event.event_id,):
+                raise ExecutionCoordinatorConflict("journal does not identify one fresh observation")
+            attempt = EffectAttemptRecord(state, event, event)
+            saved_intent = EffectAttemptIntentRecord(identity, event, intent)
+            command_receipt = ExecutionCommandReceiptRecord(run.run_id, key, fingerprint, execution.authority.worker_id,
+                execution.authority.scopes, execution.fence.generation, 1, clock.observed_at, run, managed_intent=provenance)
+            context = EffectCommandContext(command.context, ExecutionCommandReference(run.run_id, key, fingerprint))
+            runtime = stores.runtime_authorities.get_registration(marker.workspace_id, intent.authority_ref,
+                marker.runtime_registration_id)
+            profile = ordinary_verification_invocation_profile(intent, original_event_id=event.event_id,
+                runtime_authority=runtime, plan=plan)
+            planned = ExecutionInvocationRecord(context.receipt, marker.workspace_id, prior.activity_id,
+                ExecutionInvocationKind.ORDINARY_VERIFICATION_ACQUISITION, profile.target_fingerprint,
+                event.occurred_at, attempt=identity.attempt, original_event_id=event.event_id,
+                request_fingerprint=marker.request_fingerprint, runtime_registration_id=runtime.registration_id)
+            start = HealthReobservationStart(request.identity.request_id, transition, intent,
+                execution.authority, execution.fence, authorization_id)
+            realization = ActivityRealizationContext(activity, request, run, plan, base, desired,
+                registered_products=material.registered_products, authority=execution.authority, fence=execution.fence,
+                intent_event=event, image_pull_authorities=material.image_pull_authorities,
+                runtime_authorities=material.runtime_authorities, runtime_authority_deliveries=material.runtime_authority_deliveries,
+                ingress_authorities=material.ingress_authorities, ingress_resources=material.ingress_resources,
+                generated_ingress_secrets=material.generated_ingress_secrets)
+            if (stores.execution.add_event(event) != event
+                    or stores.effect_attempt_intents.insert(saved_intent) != saved_intent
+                    or stores.effect_attempts.insert_absent(attempt) != attempt
+                    or stores.execution.add_command_receipt(command_receipt) != command_receipt
+                    or stores.execution.add_command_invocation(planned) != planned):
+                raise ExecutionCoordinatorConflict("health observation admission acknowledgement changed")
+            uow.commit()
+        return context, start, attempt, realization
 
     async def execute_handoff(self, command: ExecuteManagedActivityRun, *,
                               original_dispatch_id: str, handoff_id: str) -> ExecutionCoordinatorResult:
@@ -1943,6 +2090,11 @@ class ExecutionCoordinator:
             # Keep replay of historical ordinary receipts, including a matching
             # legacy key. Newly issued handoff keys belong only to the linked action.
             import re
+            if re.fullmatch(r"reobservation-[0-9a-f]{64}", command.idempotency_key.value):
+                from .health_reobservation import load_health_reobservation
+                aid = "health-reobservation:" + command.idempotency_key.value.removeprefix("reobservation-")
+                if receipt is None or load_health_reobservation(stores, aid) is not None:
+                    raise ExecutionCoordinatorDenied("health reobservation key belongs to its approved command")
             dedicated = re.fullmatch(r"handoff-([0-9a-f]{64})", command.idempotency_key.value)
             if dedicated is not None:
                 from .prepared_replacement_handoff_approval import load_handoff
@@ -2682,7 +2834,10 @@ class ExecutionCoordinator:
         if type(context) is _ConfigurationReplayContext:
             return ExecutionCoordinatorResult(context.run, CoordinatorStatus.IN_FLIGHT,
                 effects_attempted, context.original.identity.activity_id)
-        run = context.run
+        return self._classify_journal(context.run, context.projection, context.schedule,
+            context.authority, context.fence, effects_attempted)
+
+    def _classify_journal(self, run, projection, schedule, authority, fence, effects_attempted):
         if run.status is ActivityRunStatus.CLAIMED:
             raise ExecutionCoordinatorConflict("activity run must be started")
         if run.status is ActivityRunStatus.PAUSED:
@@ -2716,16 +2871,16 @@ class ExecutionCoordinator:
                 effects_attempted,
             )
 
-        if context.projection.uncertain:
+        if projection.uncertain:
             return ExecutionCoordinatorResult(
                 run,
                 CoordinatorStatus.UNCERTAIN,
                 effects_attempted,
-                activity_id=context.projection.uncertain[0].activity_id,
+                activity_id=projection.uncertain[0].activity_id,
             )
-        if context.schedule.failed:
+        if schedule.failed:
             failed_activity_ids = [
-                value.activity_id.value for value in context.schedule.failed
+                value.activity_id.value for value in schedule.failed
             ]
             failure_details = (
                 {"activity_id": failed_activity_ids[0]}
@@ -2742,8 +2897,8 @@ class ExecutionCoordinator:
                 result = self._lifecycle.execute(
                     FailActivityRun(
                         run.run_id,
-                        context.authority,
-                        context.fence,
+                        authority,
+                        fence,
                         IdempotencyKey(f"coordinator:{run.run_id}:fail"),
                         failure,
                     )
@@ -2756,19 +2911,19 @@ class ExecutionCoordinator:
                 CoordinatorStatus.FAILED,
                 effects_attempted,
             )
-        if context.schedule.running:
+        if schedule.running:
             return ExecutionCoordinatorResult(
                 run,
                 CoordinatorStatus.IN_FLIGHT,
                 effects_attempted,
-                activity_id=context.schedule.running[0].activity_id.value,
+                activity_id=schedule.running[0].activity_id.value,
             )
-        if context.schedule.successful:
+        if schedule.successful:
             result = self._lifecycle.execute(
                 CompleteActivityRun(
                     run.run_id,
-                    context.authority,
-                    context.fence,
+                    authority,
+                    fence,
                     IdempotencyKey(f"coordinator:{run.run_id}:complete"),
                     BoundedEvidence.from_mapping({"result": "all-activities-succeeded"}),
                 )
@@ -2778,14 +2933,14 @@ class ExecutionCoordinator:
                 CoordinatorStatus.COMPLETED,
                 effects_attempted,
             )
-        if context.schedule.ready:
+        if schedule.ready:
             return ExecutionCoordinatorResult(
                 run,
                 CoordinatorStatus.PROGRESSED,
                 effects_attempted,
-                activity_id=context.schedule.ready[0].activity_id.value,
+                activity_id=schedule.ready[0].activity_id.value,
             )
-        if context.schedule.blocked or context.schedule.waiting:
+        if schedule.blocked or schedule.waiting:
             return ExecutionCoordinatorResult(
                 run,
                 CoordinatorStatus.BLOCKED,

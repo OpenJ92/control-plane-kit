@@ -17,7 +17,7 @@ from . import effect_attempt_store
 from .configuration_evidence import _Capacity, _Unavailable, _composed_read
 from .execution import (
     _INVOCATION_READ_COLUMNS, _RECEIPT_READ_COLUMNS, _command_receipt, _invocation_row,
-    _require_verification_suffix_owner, _verification_handoff,
+    _require_reobservation_origin, _require_verification_suffix_owner, _verification_handoff,
 )
 from .temporal import decode_postgres_timestamp
 
@@ -227,6 +227,8 @@ def _invocations(store, read, where, params, request, planned, attempts, command
                 fence = attempt.state.fence
                 if (receipt.worker_id, receipt.claim_generation) != (fence.worker_id, fence.generation):
                     raise _Unavailable
+                if call.attempt > 1:
+                    _require_reobservation_origin(store, call, receipt, attempt.state.prior_attempt)
             elif marker is not None:
                 link = links.get(marker.invocation_id)
                 if call.kind in (ExecutionInvocationKind.ORDINARY_VERIFICATION_CHECK, ExecutionInvocationKind.SECRET_RESOLUTION):

@@ -1073,6 +1073,7 @@ _OPERATOR_READ_PROJECTIONS = (
     ),
     ("read.products", "read.products", "list_registered_products", "RegisteredProductsReadResponse"),
     ("read.product-detail", "read.product-detail", "get_registered_product", "RegisteredProductDetailReadResponse"),
+    ("read.health-reobservation", "read.health-reobservation", "preview_health_reobservation", "HealthReobservationProposal"),
     ("read.prepared-replacement-handoff", "read.prepared-replacement-handoff", "preview_prepared_replacement_handoff", "PreparedReplacementHandoffProposal"),
     ("read.product-topology-preview", "read.product-topology-preview", "preview_product_topology", "ProductTopologyPreviewResponse"),
     (
@@ -1410,6 +1411,16 @@ _OPERATOR_COMMANDS = (
         "PrepareDeploymentProgramRequest",
         "DeploymentPreparationResponse",
         ApprovalPolicy.SUBMITS_FOR_APPROVAL,
+    ),
+    (
+        "health-reobservation.approve", "command.health-reobservation.approve",
+        "approve_health_reobservation", ControlPlaneServiceRole.APPROVAL,
+        "ApproveHealthReobservation", "HealthReobservationReceipt", ApprovalPolicy.DECIDES_APPROVAL,
+    ),
+    (
+        "deployment.reobserve-health", "command.deployment.reobserve-health",
+        "reobserve_health", ControlPlaneServiceRole.EXECUTION,
+        "ReobserveHealthRequest", "ExecutionRunResponse", ApprovalPolicy.REQUIRES_CURRENT_APPROVAL,
     ),
     (
         "prepared-replacement-handoff.approve", "command.prepared-replacement-handoff.approve",

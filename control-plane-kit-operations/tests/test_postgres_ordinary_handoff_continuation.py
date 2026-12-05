@@ -7,7 +7,7 @@ from uuid import uuid4
 
 import control_plane_kit_operations as operations
 from control_plane_kit_core.identity import AuthenticatedPrincipal
-from control_plane_kit_core.runtime_effects import RuntimeEffectResult
+from control_plane_kit_core.runtime_effects import RuntimeEffectFailure, RuntimeEffectResult
 from control_plane_kit_core.verification import (
     HttpVerificationEvidence, VerificationCapability, VerificationCompleted, VerificationIdentity, VerificationOutcome,
 )
@@ -22,8 +22,9 @@ from tests.test_postgres_ordinary_health_handoff import _OrdinaryHealthHandoffFi
 class _DeclaredSampleAdapter:
     """Observe calls at the registered adapter boundary; transport qualification belongs to Servers."""
     def __init__(self, support, *, before_send=None, after_send=None, observation_node=None,
-                 persist_verdict=False, after_check_return=None):
+                 persist_verdict=False, after_check_return=None, check_ids=("ready",), fail_check=None):
         self.http_sample_support = support
+        self.check_ids, self.fail_check = check_ids, fail_check
         self.calls = []
         self.sends = []
         self.before_send = before_send
@@ -40,29 +41,36 @@ class _DeclaredSampleAdapter:
         permit = invocations.admit("ordinary-verification-acquisition")
         invocations.acquire_http_sample_route()
         invocations.record_outcome(permit, "returned")
-        check = invocations.for_check("ready")
-        prepared = check.prepare_http_sample().sender_input
-        for grant in (prepared.transit_grant, prepared.workload_grant):
-            resolution = check.admit("secret-resolution", authorization_id=grant.authorization_id)
-            check.record_outcome(resolution, "returned")
-        if self.before_send:
-            self.before_send()
-        transport = check.admit("ordinary-verification-check")
-        self.sends.append(transport.record.invocation_id)
-        if self.after_send:
-            self.after_send()
-        observation = VerificationCompleted(VerificationIdentity(self.observation_node or request.operation.target.node_id,
-            request.source.desired_graph_id, prepared.check.check_id), VerificationCapability.HTTP,
-            VerificationOutcome.PASSED, 1, HttpVerificationEvidence(200, 0))
-        if self.persist_verdict:
-            check.record_outcome(transport, "returned", verification_verdict=observation)
-        else:
-            check.record_outcome(transport, "returned")
+        observations = []
+        for check_id in self.check_ids:
+            check = invocations.for_check(check_id)
+            prepared = check.prepare_http_sample().sender_input
+            for grant in (prepared.transit_grant, prepared.workload_grant):
+                resolution = check.admit("secret-resolution", authorization_id=grant.authorization_id)
+                check.record_outcome(resolution, "returned")
+            if self.before_send:
+                self.before_send()
+            transport = check.admit("ordinary-verification-check")
+            self.sends.append(transport.record.invocation_id)
+            if self.after_send:
+                self.after_send()
+            observation = VerificationCompleted(VerificationIdentity(self.observation_node or request.operation.target.node_id,
+                request.source.desired_graph_id, prepared.check.check_id), VerificationCapability.HTTP,
+                VerificationOutcome.FAILED if self.fail_check == check_id else VerificationOutcome.PASSED,
+                1, HttpVerificationEvidence(503 if self.fail_check == check_id else 200, 0))
+            if self.persist_verdict:
+                check.record_outcome(transport, "returned", verification_verdict=observation)
+            else:
+                check.record_outcome(transport, "returned")
+            observations.append(observation)
+            if self.fail_check == check_id:
+                return RuntimeEffectResult.failed(request.effect_id, RuntimeEffectFailure("verification-failed",
+                    "verification failed"), observations=tuple(observations))
         if self.after_check_return:
             self.after_check_return()
         return RuntimeEffectResult.succeeded(request.effect_id,
             evidence={"action": "verified-healthy", "node_id": request.operation.target.node_id},
-            observations=(observation,))
+            observations=tuple(observations))
 
 
 class _OrdinaryHandoffContinuationFixture(_OrdinaryHealthHandoffFixture):

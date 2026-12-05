@@ -61,6 +61,16 @@ class StartEffectAttempt:
 
 
 @dataclass(frozen=True)
+class HealthReobservationStart(StartEffectAttempt):
+    """Execution input for a separately approved successor to a signed check."""
+    authorization_id: str
+
+    def __post_init__(self):
+        if not _valid_start_command(self, reobservation=True):
+            raise InvalidOperationCommand("health reobservation start is invalid")
+
+
+@dataclass(frozen=True)
 class NewlyStarted:
     """One attempt newly committed by this invocation."""
 
@@ -98,8 +108,8 @@ class ExistingAttempt:
 EffectAttemptStartResult = NewlyStarted | ExistingAttempt
 
 
-def _valid_start_command(command: object) -> bool:
-    if type(command) is not StartEffectAttempt:
+def _valid_start_command(command: object, *, reobservation=False) -> bool:
+    if type(command) is not (HealthReobservationStart if reobservation else StartEffectAttempt):
         return False
     transition = command.transition
     intent = command.intent
@@ -114,7 +124,7 @@ def _valid_start_command(command: object) -> bool:
         or type(transition.identity.activity_id) is not str
         or type(transition.identity.attempt) is not int
         or type(transition.request_fingerprint) is not str
-        or not _valid_start_transition(transition)
+        or not _valid_start_transition(transition, reobservation=reobservation)
         or type(intent) is not RuntimeEffectIntent
         or type(intent.source) is not RuntimeEffectIntentSource
         or type(intent.source.run_id) is not RunId
@@ -158,7 +168,7 @@ def _valid_start_command(command: object) -> bool:
     return True
 
 
-def _valid_start_transition(transition: EffectAttemptTransition) -> bool:
+def _valid_start_transition(transition: EffectAttemptTransition, *, reobservation=False) -> bool:
     identity = transition.identity
     try:
         reconstructed_identity = EffectAttemptIdentity(
@@ -178,8 +188,9 @@ def _valid_start_transition(transition: EffectAttemptTransition) -> bool:
         return False
     return (
         transition.kind is EffectAttemptTransitionKind.STARTED
-        and identity.attempt == 1
-        and transition.prior_attempt is None
+        and ((identity.attempt == 1 and transition.prior_attempt is None and not reobservation)
+             or (identity.attempt == 2 and reobservation and transition.prior_attempt
+                 == EffectAttemptIdentity(identity.run_id, identity.activity_id, 1)))
         and reconstructed == transition
     )
 

@@ -80,6 +80,32 @@ registered route. The signed request and recording its result belong to the next
 execution step. Neither approval nor acquisition advances Current.
 
 
+### Taking fresh samples after the signed checks returned
+
+An HTTP call can return before CPK records whether the product passed its
+check. If every declared signed check returned and none has a recorded
+verdict, an operator can request fresh samples on the same run and activity.
+The original attempt retains its history.
+
+1. Use `read.health-reobservation` with the workspace, run, activity, original
+   attempt, acquisition dispatch ID and proposed worker. The proposal identifies
+   the exact checks, route, graph revision and successor generation. The old
+   lease must have expired and the approved plan must still match Current and
+   Desired.
+2. Approve that proposal with `command.health-reobservation.approve`. The
+   operator supplies the proposal fingerprint and an idempotency key. CPK
+   records the approval and moves the lease in one transaction. The worker
+   still needs current workspace, signing and provider permissions. The fresh
+   samples use the signing authority currently admitted by the saved products.
+3. The approved worker uses `command.deployment.reobserve-health` with the
+   authorization ID and claim generation. The new attempt follows the checks
+   declared on the product. Each recorded verdict belongs to this attempt.
+   An incomplete command requires inspection. Repeating the worker request
+   cannot send the same observation again.
+4. Read the run to inspect both attempts. Once the run succeeds, submit the
+   ordinary `command.graph.advance-current` against the verified graph revision.
+   The separate command records when the deployment became Current.
+
 ## Operator Program
 
 Operations owns the durable spine:

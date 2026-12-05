@@ -304,6 +304,7 @@ EXACT_CALL_SURFACE = (
     architecture_testing.ResolvedCallTarget("_verification_subject"),
     architecture_testing.ResolvedCallTarget("admitted.add"),
     architecture_testing.ResolvedCallTarget("all"),
+    architecture_testing.ResolvedCallTarget("all"),
     architecture_testing.ResolvedCallTarget("any"),
     architecture_testing.ResolvedCallTarget("bool"),
     architecture_testing.ResolvedCallTarget(
@@ -384,6 +385,7 @@ EXACT_CALL_SURFACE = (
     architecture_testing.ResolvedCallTarget("tuple"),
     architecture_testing.ResolvedCallTarget("tuple"),
     architecture_testing.ResolvedCallTarget("tuple"),
+    architecture_testing.ResolvedCallTarget("type"),
     architecture_testing.ResolvedCallTarget("type"),
     architecture_testing.ResolvedCallTarget("type"),
     architecture_testing.ResolvedCallTarget("type"),

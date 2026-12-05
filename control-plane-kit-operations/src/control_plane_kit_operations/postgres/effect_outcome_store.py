@@ -41,6 +41,7 @@ from control_plane_kit_core.verification import (
 )
 from control_plane_kit_operations._verification_descriptors import verification_completed_from_descriptor
 from control_plane_kit_operations.effect_attempts import EffectAttemptRecord
+from control_plane_kit_operations.execution_invocations import ExecutionInvocationControlError
 from control_plane_kit_operations.effect_outcome_evidence import (
     EffectAttemptOutcome,
     EffectAttemptOutcomeRecord,
@@ -630,13 +631,42 @@ def _require_verification_membership(
             from .activity_history import PostgresActivityHistoryStore
             with _joined_read(connection):
                 original_plan = PostgresActivityHistoryStore(connection).get_plan(intent_record.intent.source.plan_id)
+        if (attempt.original_start_event.kind.value == "step_observation_restarted"
+                and not is_native_connection_operation(intent_record.intent.operation)):
+            _require_signed_reobservation(connection, intent_record, attempt, outcome)
         _require_intent_membership(outcome, attempt, observations, workspace_id, request_id, intent_record,
             original_plan=original_plan)
         valid = True
-    except (KeyError, RuntimeEffectContractError, OperationsRecordError, ValueError):
+    except (KeyError, RuntimeEffectContractError, OperationsRecordError, ExecutionInvocationControlError, ValueError):
         pass
     if not valid:
         raise OperationsRecordError(error_message) from None
+
+
+def _require_signed_reobservation(connection, original, attempt, outcome):
+    """Join the retained result to the separately approved command and its own signed verdicts."""
+    from control_plane_kit_operations.execution_invocations import ExecutionInvocationKind as Kind
+    from control_plane_kit_operations.ordinary_verification_invocations import ordinary_verification_invocation_profile
+    from .stores import PostgresStoreBundle
+
+    stores = PostgresStoreBundle(connection)
+    marker = stores.execution.original_final_invocation(original.identity,
+        original_event_id=attempt.original_start_event.event_id, request_fingerprint=original.request_fingerprint,
+        kind=Kind.ORDINARY_VERIFICATION_ACQUISITION)
+    if marker is None or type(outcome) is not ExecutionEffectOutcome:
+        raise OperationsRecordError("health reobservation evidence is unavailable")
+    runtime = stores.runtime_authorities.get_registration(marker.workspace_id, original.intent.authority_ref,
+        marker.runtime_registration_id)
+    profile = ordinary_verification_invocation_profile(original.intent, original_event_id=marker.original_event_id,
+        runtime_authority=runtime, plan=stores.activity_history.get_plan(original.intent.source.plan_id))
+    rows = stores.execution.ordinary_verification_invocations(marker, profile)
+    reached = {row.target_fingerprint: row for row in rows if row.kind is Kind.ORDINARY_VERIFICATION_CHECK}
+    verdicts = tuple(reached[c.target_fingerprint].verification_verdict for c in profile.checks
+        if c.target_fingerprint in reached and reached[c.target_fingerprint].outcome.value == "returned")
+    if (not profile.http_sample or not all(c.http_sample for c in profile.checks)
+            or any(type(item) is not VerificationCompleted for item in verdicts) or verdicts != outcome.result.observations
+            or (outcome.status.value == "succeeded" and len(verdicts) != len(profile.checks))):
+        raise OperationsRecordError("health reobservation verdicts do not match the declared check results")
 
 
 def _require_intent_membership(outcome, attempt, observations, workspace_id, request_id, intent_record,
@@ -647,8 +677,10 @@ def _require_intent_membership(outcome, attempt, observations, workspace_id, req
         raise OperationsRecordError("effect attempt outcome membership is invalid")
     _require_original_installation_outcome(intent_record, attempt, outcome,
         original_plan=original_plan, request=request)
+    from control_plane_kit_core.planning import WaitForHealthy
+    restarted = attempt.original_start_event.kind.value == "step_observation_restarted"
     native = (type(outcome) is NativeConnectionEffectOutcome
-              or attempt.original_start_event.kind.value == "step_observation_restarted")
+              or (restarted and type(intent_record.intent.operation) is not WaitForHealthy))
     if not native and not any(type(item) is VerificationCompleted for item in outcome.endpoint_observations):
         return
     expected = effect_outcome_observation_records(outcome, attempt, workspace_id=workspace_id,

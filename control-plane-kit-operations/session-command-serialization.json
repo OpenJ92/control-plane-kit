@@ -212,6 +212,14 @@
       "session_rule": "serializes the original and successor command keys, session action key and receiver lifecycle before locking the request, run and session, as in lease recovery. Fresh approval requires OPEN under lock, rechecks the approved target and observes the database lease before rotating it and appending one action. Exact replay checks current approval permission and returns the committed receipt."
     },
     {
+      "command": "approve-health-reobservation",
+      "service": "HealthReobservationApprovalService.approve",
+      "writer": "health_reobservation.py:HealthReobservationApprovalService.approve",
+      "source": "health_reobservation.py",
+      "roles": ["command-identity", "session-lifecycle", "dependent-truth", "action-ordinal"],
+      "session_rule": "Serialize the worker command keys and session action key before locking the receiver lifecycle, request, run and session. Fresh approval verifies the open session and pinned health evidence under lock, then rotates the expired lease and records the approval in one transaction. Exact replay rechecks the operator's approval permission."
+    },
+    {
       "command": "retry-failed-activity-run",
       "service": "ActivityRunRetryCommandService.execute",
       "writer": "activity_run_retry_interpreter.py:ActivityRunRetryCommandService.execute",

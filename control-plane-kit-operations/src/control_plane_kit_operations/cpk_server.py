@@ -454,6 +454,7 @@ _ROUTE_AUTHORIZATION_POLICIES: dict[str, RouteAuthorizationPolicy] = {
     "read.ingress-authority-detail": RouteAuthorizationPolicy(
         required_scopes=(PolicyScope.INGRESS_AUTHORITY_READ,)
     ),
+    "read.health-reobservation": _WORKSPACE_READ,
     "read.prepared-replacement-handoff": _WORKSPACE_READ,
     "read.products": _WORKSPACE_READ,
     "read.product-detail": _WORKSPACE_READ,
@@ -552,6 +553,10 @@ _ROUTE_AUTHORIZATION_POLICIES: dict[str, RouteAuthorizationPolicy] = {
     "command.approval.request": RouteAuthorizationPolicy(
         required_scopes=(PolicyScope.PLAN_REQUEST,)
     ),
+    "command.health-reobservation.approve": RouteAuthorizationPolicy(
+        any_scopes=(PolicyScope.PLAN_APPROVE, PolicyScope.PLAN_APPROVE_DESTRUCTIVE),
+        principal_kinds=(PrincipalKind.OPERATOR,),
+    ),
     "command.prepared-replacement-handoff.approve": RouteAuthorizationPolicy(
         any_scopes=(PolicyScope.PLAN_APPROVE, PolicyScope.PLAN_APPROVE_DESTRUCTIVE),
         principal_kinds=(PrincipalKind.OPERATOR,),
@@ -574,6 +579,7 @@ _ROUTE_AUTHORIZATION_POLICIES: dict[str, RouteAuthorizationPolicy] = {
     "command.prepared-replacement-handoff.execute": _WORKER_OPERATION,
     "command.deployment.execute": _WORKER_OPERATION,
     "command.deployment.reobserve-connector": _WORKER_OPERATION,
+    "command.deployment.reobserve-health": _WORKER_OPERATION,
     "command.graph.advance-current": _WORKER_OPERATION,
     "command.recovery.decide": _WORKER_OPERATION,
 }
@@ -734,11 +740,19 @@ class CpkServerReadService:
         self._clock = clock
 
     def handle(self, request: CpkServerRouteRequest) -> Mapping[str, object]:
-        if request.route_id == "read.prepared-replacement-handoff":
+        if request.route_id in ("read.prepared-replacement-handoff", "read.health-reobservation"):
             from control_plane_kit_operations.prepared_replacement_handoff import HandoffIneligible, read_handoff
             from control_plane_kit_operations.execution_invocations import ExecutionInvocationControlError
             from control_plane_kit_operations.lifecycle import RunLifecycleError
 
+            from control_plane_kit_operations.workspace_permissions import WorkspacePermissionDenied
+
+            read_proposal = read_handoff
+            subject = "replacement"
+            if request.route_id == "read.health-reobservation":
+                from control_plane_kit_operations.health_reobservation import read_health_reobservation
+                read_proposal = read_health_reobservation
+                subject = "health re-observation"
             context = _trusted_context(request)
             values = _arguments(request)
             fields = {"run_id", "activity_id", "attempt", "dispatch_id", "next_worker_id"}
@@ -754,14 +768,17 @@ class CpkServerReadService:
             try:
                 with self._unit_of_work_factory() as uow:
                     uow.stores.connection.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
-                    result = read_handoff(uow.stores, **values)
+                    result = read_proposal(uow.stores, **values)
                 return {key: value for key, value in result.items() if key != "original_command_key"}
+            except WorkspacePermissionDenied:
+                raise CpkServerApplicationError(403, "workspace permission required for proposal") from None
             except HandoffIneligible as error:
                 raise CpkServerHandoffConflict(error) from None
             except KeyError:
-                raise CpkServerApplicationError(404, "replacement not found") from None
+                raise CpkServerApplicationError(404, f"{subject} not found") from None
             except (ValueError, RunLifecycleError, ExecutionInvocationControlError):
-                raise CpkServerApplicationError(409, "replacement handoff unavailable") from None
+                raise CpkServerApplicationError(409, f"{subject} proposal unavailable" if subject != "replacement"
+                                                else "replacement handoff unavailable") from None
         if request.route_id == "read.workspaces":
             _inventory_operator(request.principal)
             if (type(request) is not _AdmittedRouteRequest or not request.dynamic_admission
@@ -1611,9 +1628,10 @@ def _handle_delegation_signing_key_command(
 
 
 class CpkServerApprovalService:
-    def __init__(self, service: ApprovalCommandService, *, handoff=None, retirement=None) -> None:
+    def __init__(self, service: ApprovalCommandService, *, handoff=None, retirement=None, health_reobservation=None) -> None:
         self._service = service
         self._handoff = handoff
+        self._health_reobservation = health_reobservation
         self._retirement = retirement
 
     def _retire_competitor(
@@ -1650,18 +1668,23 @@ class CpkServerApprovalService:
         context = _trusted_context(request)
         if request.route_id == "command.prepared-replacement-handoff.retire-competitor":
             return self._retire_competitor(request, context)
-        if request.route_id == "command.prepared-replacement-handoff.approve":
+        if request.route_id in ("command.prepared-replacement-handoff.approve", "command.health-reobservation.approve"):
             from control_plane_kit_operations.workspace_permissions import WorkspacePermissionDenied
             from control_plane_kit_operations.execution_invocations import ExecutionInvocationControlError
             from control_plane_kit_operations.lifecycle import RunLifecycleError
 
-            if self._handoff is None:
+            approval = self._handoff
+            name = "replacement handoff"
+            if request.route_id == "command.health-reobservation.approve":
+                approval = self._health_reobservation
+                name = "health re-observation"
+            if approval is None:
                 raise _service_not_configured(request)
             payload = _arguments(request)
             required = {"workspace_id", "run_id", "activity_id", "attempt", "dispatch_id",
                         "proposal_fingerprint", "idempotency_key", "next_worker_identity"}
             if set(payload) != required or set(request.path_parameters) & set(request.payload):
-                raise CpkServerApplicationError(400, "invalid replacement handoff approval")
+                raise CpkServerApplicationError(400, f"invalid {name} approval")
             try:
                 successor = _administration_identity(payload["next_worker_identity"])
                 prepared = dict(run_id=_text(payload, "run_id"),
@@ -1670,19 +1693,20 @@ class CpkServerApprovalService:
                     proposal_fingerprint=_text(payload, "proposal_fingerprint"),
                     idempotency_key=_text(payload, "idempotency_key"))
             except ValueError:
-                raise CpkServerApplicationError(400, "invalid replacement handoff approval") from None
+                raise CpkServerApplicationError(400, f"invalid {name} approval") from None
             try:
-                result = self._handoff.approve(context, **prepared)
+                result = approval.approve(context, **prepared)
                 return {key: value for key, value in result.items()
                         if key not in ("original_command_key", "idempotency_key")}
             except WorkspacePermissionDenied:
                 failure = (403, "workspace approval permission required")
             except KeyError:
-                failure = (404, "replacement not found")
+                failure = (404, "replacement not found" if approval is self._handoff else "health re-observation not found")
             except (ValueError, RunLifecycleError, ExecutionInvocationControlError):
-                failure = (409, "replacement handoff approval refused")
+                failure = (409, f"{name} approval refused")
             except Exception:
-                failure = (503, "handoff approval outcome unavailable; check with the same approval key")
+                subject = "handoff" if approval is self._handoff else "health re-observation"
+                failure = (503, f"{subject} approval outcome unavailable; check with the same approval key")
             raise CpkServerApplicationError(*failure)
         if request.route_id == "command.approval.request":
             payload = _arguments(request)
@@ -1878,6 +1902,42 @@ class CpkServerExecutionService:
         self._secret_material_provision = secret_material_provision
 
     async def handle_async(self, request: CpkServerRouteRequest) -> Mapping[str, object]:
+        if request.route_id == "command.deployment.reobserve-health":
+            from control_plane_kit_operations.coordinator import (
+                ExecutionCoordinatorConflict, ExecutionCoordinatorDenied, health_reobservation_command_key,
+            )
+            from control_plane_kit_operations.execution_invocations import ExecutionInvocationControlError, ExecutionInvocationDenied
+            from control_plane_kit_operations.effect_attempt_fold import EffectAttemptFoldConflict, EffectAttemptFoldDenied
+            from control_plane_kit_operations.lifecycle import RunLifecycleDenied, RunLifecycleError
+            from control_plane_kit_operations.workspace_permissions import WorkspacePermissionDenied
+
+            payload = _arguments(request)
+            if (set(payload) != {"workspace_id", "run_id", "claim_generation", "authorization_id"}
+                    or set(request.path_parameters) & set(request.payload)):
+                raise CpkServerApplicationError(400, "invalid health re-observation command")
+            context = _trusted_context(request)
+            authorization = _text(payload, "authorization_id")
+            try:
+                key = health_reobservation_command_key(authorization)
+            except ExecutionCoordinatorConflict:
+                raise CpkServerApplicationError(400, "invalid health re-observation authorization") from None
+            command = ExecuteActivityRun(run_id=_text(payload, "run_id"), authority=_worker_authority(context),
+                fence=ExecutionLeaseFence(context.actor_id, _claim_generation(payload)),
+                idempotency_key=IdempotencyKey(key), max_effects=1)
+            try:
+                result = await self._service.reobserve_health(ExecuteManagedActivityRun(command, context),
+                    authorization_id=authorization)
+            except (ExecutionCoordinatorDenied, ExecutionInvocationDenied, EffectAttemptFoldDenied,
+                    WorkspacePermissionDenied, RunLifecycleDenied):
+                failure = (403, "worker permission denied for health re-observation")
+            except (ExecutionCoordinatorConflict, ExecutionInvocationControlError, EffectAttemptFoldConflict,
+                    RunLifecycleError, ValueError):
+                failure = (409, "health re-observation could not proceed")
+            except Exception:
+                failure = (503, "health re-observation outcome unavailable; inspect the run before continuing")
+            else:
+                return result.descriptor()
+            raise CpkServerApplicationError(*failure)
         if request.route_id == "command.prepared-replacement-handoff.execute":
             from control_plane_kit_operations.prepared_runtime_invocations import handoff_dispatch_command_key
 
@@ -2680,6 +2740,7 @@ def cpk_server_services(
     """Return the complete service map required by cpk-server composition."""
     from control_plane_kit_operations.competing_execution_retirement import CompetingExecutionRetirementService
     from control_plane_kit_operations.prepared_replacement_handoff_approval import PreparedReplacementHandoffApprovalService
+    from control_plane_kit_operations.health_reobservation import HealthReobservationApprovalService
 
     unsupported = {
         role: CpkServerUnsupportedService(role)
@@ -2716,6 +2777,7 @@ def cpk_server_services(
         ),
         ControlPlaneServiceRole.APPROVAL: CpkServerApprovalService(approval,
             handoff=PreparedReplacementHandoffApprovalService(unit_of_work_factory, installation_id=None),
+            health_reobservation=HealthReobservationApprovalService(unit_of_work_factory, installation_id=None),
             retirement=CompetingExecutionRetirementService(unit_of_work_factory)),
         ControlPlaneServiceRole.ADMISSION: CpkServerAdmissionService(admission),
         ControlPlaneServiceRole.LIFECYCLE: CpkServerLifecycleService(
