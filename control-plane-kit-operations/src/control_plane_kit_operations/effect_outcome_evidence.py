@@ -1255,6 +1255,11 @@ def _authoritative_http_check(
     if not valid:
         _OutcomeError.OBSERVATION.raised
     check = checks[0]
+    require_declared_http_verdict(completion, check)
+    return check
+
+
+def require_declared_http_verdict(completion: VerificationCompleted, check: HttpCheck) -> None:
     if completion.attempts > check.policy.maximum_attempts:
         _OutcomeError.OBSERVATION.raised
     evidence = completion.evidence
@@ -1279,7 +1284,6 @@ def _authoritative_http_check(
     ):
         _OutcomeError.OBSERVATION.raised
     _http_verification_category(completion, check)
-    return check
 
 
 def _http_verification_record(

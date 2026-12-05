@@ -29,6 +29,29 @@ class ExecutionInvocationRecordTests(unittest.TestCase):
         with self.assertRaises(OperationsRecordError):
             replace(check, attempt=None, original_event_id=None, request_fingerprint=None)
 
+    def test_per_check_verdict_survives_round_trip_with_unchanged_invocation_identity(self):
+        from control_plane_kit_core.verification import (
+            HttpVerificationEvidence, VerificationCapability, VerificationCompleted,
+            VerificationIdentity, VerificationOutcome,
+        )
+        planned = self.planned()
+        check = replace(planned.decided(Decision(1), planned.created_at),
+            kind=Kind.ORDINARY_VERIFICATION_CHECK, runtime_registration_id=None)
+        verdict = VerificationCompleted(VerificationIdentity("node", "graph", "live"),
+            VerificationCapability.HTTP, VerificationOutcome.PASSED, 1, HttpVerificationEvidence(200, 8))
+        returned = check.completed(Outcome.RETURNED, planned.created_at, verification_verdict=verdict)
+        self.assertEqual(returned.invocation_id, check.invocation_id)
+        self.assertEqual(ExecutionInvocationRecord.from_descriptor(returned.descriptor()), returned)
+        legacy = check.completed(Outcome.RETURNED, planned.created_at)
+        self.assertIsNone(ExecutionInvocationRecord.from_descriptor(legacy.descriptor()).verification_verdict)
+        for bad in (dict(returned.descriptor(), verification_verdict=None),
+                dict(legacy.descriptor(), verification_verdict={"raw_body": "untrusted"})):
+            with self.assertRaises(OperationsRecordError):
+                ExecutionInvocationRecord.from_descriptor(bad)
+        for candidate in (check, planned):
+            with self.assertRaises(OperationsRecordError):
+                replace(candidate, verification_verdict=verdict)
+
     def planned(self):
         return ExecutionInvocationRecord(ExecutionCommandReference("run-a", "execute-\x7f-a", "a" * 64),
             "workspace-a", "start-runtime", Kind.PREPARED_RUNTIME_DISPATCH, "b" * 64,

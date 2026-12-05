@@ -278,7 +278,9 @@ def _execute_fold_once(
             if health_handoff:
                 # Acquire the receiver lifecycle lock before any request or run row.
                 # Validate the observation in the same transaction that records it.
+                from .execution_invocation_service import _capture_invocation_limit
                 from .postgres.configuration_evidence import _joined_read
+                evidence_contexts.enter_context(_capture_invocation_limit())
                 evidence_contexts.enter_context(_joined_read(stores.connection))
                 handoff.service.require_handoff_fold(unit_of_work, handoff, command, handoff.started.attempt)
         health_prefix = None

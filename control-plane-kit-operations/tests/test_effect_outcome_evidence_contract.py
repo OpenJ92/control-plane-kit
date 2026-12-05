@@ -290,6 +290,7 @@ EXACT_CALL_SURFACE = (
     architecture_testing.UnresolvedCallTarget(),
     architecture_testing.UnresolvedCallTarget(),
     architecture_testing.ResolvedCallTarget("_HTTP_VERIFICATION_ROWS.get"),
+    architecture_testing.ResolvedCallTarget("require_declared_http_verdict"),
     architecture_testing.ResolvedCallTarget("_authoritative_http_check"),
     architecture_testing.ResolvedCallTarget("_http_verification_category"),
     architecture_testing.ResolvedCallTarget("_http_verification_category"),

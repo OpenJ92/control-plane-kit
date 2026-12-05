@@ -364,6 +364,7 @@ class PostgresEffectOutcomeStoreContractTests(
         self.assertEqual(
             tuple(row["internal_dependencies"]),
             (
+                "control_plane_kit_operations._verification_descriptors",
                 "control_plane_kit_operations.postgres.activity_history",
                 "control_plane_kit_core.operations",
                 "control_plane_kit_core.probe_intents",

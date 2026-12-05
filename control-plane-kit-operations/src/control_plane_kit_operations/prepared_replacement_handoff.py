@@ -40,7 +40,7 @@ def _require(condition, message):
         raise HandoffIneligible(message)
 
 
-def _target(stores, read, workspace_id, run_id):
+def _target(stores, read, workspace_id, run_id, *, recorded_outcome=False):
     run = stores.execution.get_run(run_id)
     request = stores.execution.get_request(run.admission.request_id)
     if request.identity.workspace_id != workspace_id:
@@ -51,7 +51,8 @@ def _target(stores, read, workspace_id, run_id):
     latest = stores.execution.get_latest_run_for_request(request.identity.request_id)
     _require(session.workspace_id == workspace_id and session.status is OperationSessionStatus.OPEN
              and run.plan_id == plan.plan_id
-             and request.claim is not None and latest.run_id == run_id and run.status is ActivityRunStatus.RUNNING
+             and request.claim is not None and latest.run_id == run_id and (run.status is ActivityRunStatus.RUNNING
+                 or (recorded_outcome and run.status is ActivityRunStatus.SUCCEEDED))
              and plan.status is ActivityPlanStatus.PLANNED, "run or plan is no longer current")
     pins = (workspace.current_graph_id, workspace.current_realized_projection_id,
             workspace.desired_graph_id, workspace.desired_realized_projection_id, workspace.desired_graph_revision)
@@ -144,7 +145,7 @@ def _original_material_fingerprint(stores, intent, marker, profile, receipt, ses
     return _material_fingerprint(bindings)
 
 
-def _ordinary_slot_is_exclusive(read, marker, completed_successor_slots=()):
+def _ordinary_slot_is_exclusive(read, marker, completed_successor_slots=(), *, recorded_event_id=None):
     coordinates = (marker.command.run_id, marker.activity_id, marker.attempt)
     # Rotation changes the lease for the entire run. A different live effect or
     # pending dispatch must be reconciled before this particular slot can move.
@@ -154,9 +155,10 @@ def _ordinary_slot_is_exclusive(read, marker, completed_successor_slots=()):
         "OR EXISTS (SELECT FROM cpk_execution_command_invocations WHERE run_id=%s "
         "AND invocation_id<>%s AND invocation_id<>ALL(%s::text[]) AND (disposition='planned' OR outcome IN ('pending','unknown') "
         "OR (activity_id,attempt)=(%s,%s))) "
-        "OR EXISTS (SELECT FROM cpk_effect_attempt_outcomes WHERE run_id=%s AND activity_id=%s AND attempt=%s)",
+        "OR EXISTS (SELECT FROM cpk_effect_attempt_outcomes WHERE run_id=%s AND activity_id=%s AND attempt=%s "
+        "AND direct_event_id IS DISTINCT FROM %s)",
         (*coordinates, marker.command.run_id, marker.invocation_id, list(completed_successor_slots), marker.activity_id, marker.attempt,
-         *coordinates), records=1, octets=1, cells=1)
+         *coordinates, recorded_event_id), records=1, octets=1, cells=1)
     _require(len(rows) == 1 and rows[0][0] is False, "another effect or invocation requires review")
 
 
@@ -196,10 +198,12 @@ def _ordinary_route(stores, plan, intent, profile, marker, *, lock, support=None
         registrations=[[p.registration_id, p.reference.descriptor()] for p in products]))).hexdigest()
 
 
-def verify_ordinary_handoff_target(stores, *, link, marker, intent, runtime, profile, support, successor_command=None):
+def verify_ordinary_handoff_target(stores, *, link, marker, intent, runtime, profile, support, successor_command=None,
+                                   recorded_event_id=None):
     """Fence admission to the same approved graph, HTTP route and original open slot."""
     with _joined_read(stores.connection) as read:
-        _, _, plan = _target(stores, read, marker.workspace_id, marker.command.run_id)
+        _, _, plan = _target(stores, read, marker.workspace_id, marker.command.run_id,
+            recorded_outcome=recorded_event_id is not None)
         _require(support is not None and runtime.status is RegisteredRuntimeAuthorityStatus.ACTIVE
                  and runtime.registration_id == marker.runtime_registration_id
                  and profile.target_fingerprint == marker.target_fingerprint, "verification selection changed")
@@ -217,7 +221,7 @@ def verify_ordinary_handoff_target(stores, *, link, marker, intent, runtime, pro
                     ExecutionInvocationKind.SECRET_RESOLUTION, ExecutionInvocationKind.ORDINARY_VERIFICATION_CHECK)
                 and row.disposition is ExecutionInvocationDisposition.ADMITTED and row.outcome is not None
                 and row.outcome.value in ("returned", "failed"))
-        _ordinary_slot_is_exclusive(read, marker, completed)
+        _ordinary_slot_is_exclusive(read, marker, completed, recorded_event_id=recorded_event_id)
 
 
 def read_handoff(stores, workspace_id, run_id, activity_id, attempt, dispatch_id, next_worker_id):
