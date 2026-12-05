@@ -128,9 +128,9 @@ class EffectAttemptFoldService:
         return _execute_fold(self, command, None)
 
     def execute_handoff(self, command, bound):
-        """Fold the external result against the historical attempt under B's fence."""
-        from .execution_invocation_service import _BoundHandoffInvocations, _BoundOrdinaryVerificationHandoff
-        if not _valid_fold_command(command) or type(bound) not in (_BoundHandoffInvocations, _BoundOrdinaryVerificationHandoff):
+        """Fold the external result against the attempt and fence of the supplied approval."""
+        from .execution_invocation_service import _BoundHandoffInvocations, _SIGNED_RECOVERY_PORTS
+        if not _valid_fold_command(command) or type(bound) not in (_BoundHandoffInvocations, *_SIGNED_RECOVERY_PORTS):
             raise InvalidOperationCommand("linked handoff fold is invalid")
         return _execute_fold(self, command, None, handoff=bound)
 
@@ -269,8 +269,8 @@ def _execute_fold_once(
 
     with self._unit_of_work_factory() as unit_of_work, ExitStack() as evidence_contexts:
         stores = unit_of_work.stores
-        from .execution_invocation_service import _BoundOrdinaryVerificationHandoff
-        health_handoff = type(handoff) is _BoundOrdinaryVerificationHandoff
+        from .execution_invocation_service import _SIGNED_RECOVERY_PORTS
+        health_handoff = type(handoff) in _SIGNED_RECOVERY_PORTS
         if handoff is not None:
             # Same serialization order as approval and final admission.
             for ref in (handoff.marker.command, handoff.context.receipt):
@@ -382,6 +382,10 @@ def _execute_fold_once(
         if guarded is None and type(command.outcome) is ObservedEffectOutcome:
             raise EffectAttemptFoldConflict(_REPLAY_ERROR)
         if handoff is None:
+            if attempt.original_start_event.kind is ActivityEventKind.STEP_OBSERVATION_RESTARTED:
+                from control_plane_kit_core.planning import WaitForHealthy
+                if type(stores.effect_attempt_intents.get(identity).intent.operation) is WaitForHealthy:
+                    raise EffectAttemptFoldDenied("fresh health observation requires its signed check evidence")
             _require_transition_authority(command, fence, attempt, guarded is not None)
         elif health_handoff:
             if attempt != handoff.started.attempt:

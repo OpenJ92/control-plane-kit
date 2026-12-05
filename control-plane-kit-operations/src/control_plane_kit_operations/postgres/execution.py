@@ -1975,6 +1975,32 @@ def _verification_handoff(store, marker):
     return link
 
 
+def _require_reobservation_origin(store, marker, parent, prior):
+    """Recover the fresh acquisition's immutable approval independently of current grants."""
+    from .configuration_evidence import _active_read
+    from .stores import PostgresStoreBundle
+    from control_plane_kit_operations.health_reobservation import load_health_reobservation
+
+    auth = "health-reobservation:" + marker.command.idempotency_key.removeprefix("reobservation-")
+    if not marker.command.idempotency_key.startswith("reobservation-") or prior is None:
+        raise ExecutionInvocationConflict(marker.invocation_id)
+    read = _active_read(store._connection)
+    key = ("committed-health-reobservation", auth)
+    link = read.sources.get(key) if read is not None else None
+    if link is None:
+        link = load_health_reobservation(PostgresStoreBundle(store._connection), auth)
+        if read is not None and link is not None:
+            read.sources[key] = link
+    if (link is None or link["run_id"] != prior.run_id.value or link["activity_id"] != prior.activity_id
+            or link["attempt"] != prior.attempt or link["attempt"] + 1 != marker.attempt
+            or link["workspace_id"] != marker.workspace_id or link["original_event_id"] == marker.original_event_id
+            or link["original_request_fingerprint"] != marker.request_fingerprint
+            or link["runtime_registration_id"] != marker.runtime_registration_id
+            or link["next_worker_identity"] != parent.managed_intent.actor.descriptor()
+            or link["next_generation"] != parent.claim_generation):
+        raise ExecutionInvocationConflict(marker.invocation_id)
+
+
 def _require_verification_suffix_owner(marker, record, parent, request, fence, link):
     """The acquisition remains A's. After an approved HTTP transfer only B may own its suffix."""
     from control_plane_kit_operations.prepared_runtime_invocations import require_handoff_worker
@@ -2138,6 +2164,8 @@ def _require_invocation_owners(store, record, *, fresh=False, receipt_identity_r
             if record.kind is ExecutionInvocationKind.ORDINARY_VERIFICATION_ACQUISITION:
                 if (parent.worker_id, parent.claim_generation) != (attempt.state.fence.worker_id, attempt.state.fence.generation):
                     raise ExecutionInvocationConflict(record.invocation_id)
+                if record.attempt > 1:
+                    _require_reobservation_origin(store, record, parent, attempt.state.prior_attempt)
                 original = record
                 # The original attempt has one acquisition, even across commands.
                 from .configuration_evidence import _active_read

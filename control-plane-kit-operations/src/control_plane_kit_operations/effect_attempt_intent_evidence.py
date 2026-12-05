@@ -15,7 +15,7 @@ from control_plane_kit_core.operations import (
     RunId,
 )
 from control_plane_kit_core.planning import (
-    ActivityId,
+    ActivityId, WaitForHealthy,
     activity_operation_from_descriptor,
 )
 from control_plane_kit_core.runtime_authority import (
@@ -73,7 +73,7 @@ def _canonical_runtime_effect_intent(
         and event_kind is not ActivityEventKind.STEP_STARTED
         and event_kind is not ActivityEventKind.STEP_COMPENSATION_STARTED
         and not (event_kind is ActivityEventKind.STEP_OBSERVATION_RESTARTED
-            and is_native_connection_operation(intent.operation))
+            and (is_native_connection_operation(intent.operation) or type(intent.operation) is WaitForHealthy))
     ):
         return b""
     return rfc8785.dumps(descriptor)

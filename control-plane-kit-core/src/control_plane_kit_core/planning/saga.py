@@ -13,6 +13,7 @@ from control_plane_kit_core.planning.activity_plan import (
     Compensate,
     PlannedActivity,
     ReviewChange,
+    WaitForHealthy,
 )
 from control_plane_kit_core.planning.management_observations import (
     ManagementBootstrapStage, ObserveManagementBootstrap,
@@ -983,6 +984,7 @@ def project_activity_journal(
         if type(activity.operation) is ObserveManagementBootstrap
         and activity.operation.stage is ManagementBootstrapStage.CONNECTOR_CONNECTED
     }
+    health_ids = {item.activity_id.value for item in plan.activities if type(item.operation) is WaitForHealthy}
     native_attempts: dict[str, int | None] = {}
     waiting_observations: set[str] = set()
 
@@ -999,6 +1001,22 @@ def project_activity_journal(
 
         step_id = SagaStepId(event.activity_id)
         native = event.activity_id in native_ids
+        if event.kind is ActivityJournalEventKind.STEP_OBSERVATION_RESTARTED and event.activity_id in health_ids:
+            prior = event_by_step.get(event.activity_id)
+            if (prior is None or prior.kind is not ActivityJournalEventKind.STEP_STARTED
+                    or prior.attempt != 1 or event.attempt != 2 or event.activity_id in uncertain_by_step):
+                raise SagaJournalError("health reobservation requires the original running attempt")
+            # This is a second read of the same outstanding obligation. The step
+            # remains running until its new observation returns.
+            event_by_step[event.activity_id] = event
+            continue
+        active = event_by_step.get(event.activity_id)
+        if (active is not None and active.kind is ActivityJournalEventKind.STEP_OBSERVATION_RESTARTED
+                and event.activity_id in health_ids and event.kind in (
+                    ActivityJournalEventKind.STEP_SUCCEEDED, ActivityJournalEventKind.STEP_FAILED,
+                    ActivityJournalEventKind.STEP_UNSUPPORTED, ActivityJournalEventKind.STEP_UNCERTAIN)
+                and event.attempt != active.attempt):
+            raise SagaJournalError("health result does not match the repeated observation")
         if event.kind in (
             ActivityJournalEventKind.STEP_OBSERVATION_NOT_READY,
             ActivityJournalEventKind.STEP_OBSERVATION_RESTARTED,
