@@ -41,6 +41,7 @@ from control_plane_kit_core.verification import (
 )
 from control_plane_kit_operations._verification_descriptors import verification_completed_from_descriptor
 from control_plane_kit_operations.effect_attempts import EffectAttemptRecord
+from control_plane_kit_operations.execution_invocations import ExecutionInvocationControlError
 from control_plane_kit_operations.effect_outcome_evidence import (
     EffectAttemptOutcome,
     EffectAttemptOutcomeRecord,
@@ -636,7 +637,7 @@ def _require_verification_membership(
         _require_intent_membership(outcome, attempt, observations, workspace_id, request_id, intent_record,
             original_plan=original_plan)
         valid = True
-    except (KeyError, RuntimeEffectContractError, OperationsRecordError, ValueError):
+    except (KeyError, RuntimeEffectContractError, OperationsRecordError, ExecutionInvocationControlError, ValueError):
         pass
     if not valid:
         raise OperationsRecordError(error_message) from None
