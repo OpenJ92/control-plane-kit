@@ -17,7 +17,9 @@
         "validate_retirement_evidence"
       ],
       "internal_dependencies": [
-        "control_plane_kit_operations.postgres.configuration_evidence"
+        "control_plane_kit_core.planning",
+        "control_plane_kit_operations.postgres.configuration_evidence",
+        "control_plane_kit_operations.runtime_management_targets"
       ],
       "known_package_consumers": [
         "control_plane_kit_operations.competing_execution_retirement"
@@ -25,7 +27,8 @@
       "optional_external_dependencies": [],
       "protecting_tests": [
         "tests/test_current_publication_supersession.py",
-        "tests/test_managed_selected_update_execution.py"
+        "tests/test_managed_selected_update_execution.py",
+        "tests/test_retired_observation_call_evidence.py"
       ],
       "motivation": "Verify the original dispatch remains planned and the later run contains only completed management observations."
     },
@@ -13437,14 +13440,15 @@
         "project_management_health_target"
       ],
       "known_package_consumers": [
-        "control_plane_kit_operations.postgres.health_effect_preparation_store",
         "control_plane_kit_operations._health_effect_attempt_start",
-        "control_plane_kit_operations.health_signing_authority",
         "control_plane_kit_operations.coordinator",
         "control_plane_kit_operations.effect_attempt_fold",
         "control_plane_kit_operations.effect_attempt_fold_interpreter",
         "control_plane_kit_operations.effect_attempt_intent_evidence",
-        "control_plane_kit_operations.postgres.effect_outcome_store"
+        "control_plane_kit_operations.health_signing_authority",
+        "control_plane_kit_operations.postgres.competing_execution",
+        "control_plane_kit_operations.postgres.effect_outcome_store",
+        "control_plane_kit_operations.postgres.health_effect_preparation_store"
       ],
       "migration_prerequisites": [],
       "movement": "remain",
