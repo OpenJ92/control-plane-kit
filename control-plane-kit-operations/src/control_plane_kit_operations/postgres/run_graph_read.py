@@ -1,4 +1,5 @@
 """Correlate one run's recorded evidence in its caller's read-only transaction."""
+from dataclasses import replace
 from datetime import datetime
 from hashlib import sha256
 
@@ -7,11 +8,12 @@ import rfc8785
 from control_plane_kit_core.operations import EffectAttemptStatus
 
 from control_plane_kit_operations._execution_lease_recovery_support import locked_recovery_approval
+from control_plane_kit_operations.competing_execution_retirement import load_publication_closure
 from control_plane_kit_operations.effect_attempts import EffectAttemptEventEvidence
 from control_plane_kit_operations.execution_invocations import ExecutionInvocationConflict, ExecutionInvocationKind
 from control_plane_kit_operations.lifecycle import RunLifecycleError
 from control_plane_kit_operations.receiver_execution_scopes import MAX_EFFECT_ROWS, ReceiverScopeCapacity
-from control_plane_kit_operations.read_services.run_graph import RunGraphReadError, project_run_graph
+from control_plane_kit_operations.read_services.run_graph import RunGraphReadError, _PublicationClosure, project_run_graph
 
 from . import effect_attempt_store
 from .configuration_evidence import _Capacity, _Unavailable, _composed_read
@@ -93,11 +95,17 @@ class RunGraphSnapshot:
         _require_attempt_events(events, attempts, activity_id)
         commands = _commands(read, run, planned)
         calls = _invocations(stores.execution, read, where, params, request, planned, attempts, commands)
-        return project_run_graph(workspace_id=workspace_id, run=run, request=request, plan=plan,
+        graph = project_run_graph(workspace_id=workspace_id, run=run, request=request, plan=plan,
             events=events, snapshot_at=snapshot_at, latest_run_id=latest_run_id,
             attempts=tuple(summary for _, summary in attempts.values()),
             commands=tuple(summary for _, summary in commands.values()),
             invocations=calls, activity_id=activity_id)
+        if request.status.value == "abandoned":
+            closure = load_publication_closure(stores, request, run)
+            if closure is not None:
+                return replace(graph, publication_closure=_PublicationClosure(
+                    closure["reason"], closure["original"]["run_id"], closure["publication_action_id"]))
+        return graph
 
 
 def _attempts(stores, read, where, params, events, workspace_id, request):

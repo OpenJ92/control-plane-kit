@@ -16,12 +16,15 @@
       "canonical_public_exports": [
         "validate_retirement_evidence"
       ],
-      "internal_dependencies": [],
+      "internal_dependencies": [
+        "control_plane_kit_operations.postgres.configuration_evidence"
+      ],
       "known_package_consumers": [
         "control_plane_kit_operations.competing_execution_retirement"
       ],
       "optional_external_dependencies": [],
       "protecting_tests": [
+        "tests/test_current_publication_supersession.py",
         "tests/test_managed_selected_update_execution.py"
       ],
       "motivation": "Verify the original dispatch remains planned and the later run contains only completed management observations."
@@ -54,16 +57,20 @@
         "control_plane_kit_operations.plan_derivation",
         "control_plane_kit_operations.postgres.competing_execution",
         "control_plane_kit_operations.postgres.temporal",
+        "control_plane_kit_operations.receiver_lifecycle",
         "control_plane_kit_operations.records",
         "control_plane_kit_operations.workspace_permissions"
       ],
       "known_package_consumers": [
         "control_plane_kit_operations.admission",
+        "control_plane_kit_operations.advancement",
         "control_plane_kit_operations.cpk_server",
+        "control_plane_kit_operations.postgres.run_graph_read",
         "control_plane_kit_operations.prepared_replacement_handoff"
       ],
       "optional_external_dependencies": [],
       "protecting_tests": [
+        "tests/test_current_publication_supersession.py",
         "tests/test_managed_selected_update_execution.py"
       ],
       "motivation": "Record the approved choice between two exact execution histories and fence the later request and approval."
@@ -2429,15 +2436,16 @@
       "internal_dependencies": [
         "control_plane_kit_core.operations",
         "control_plane_kit_operations._execution_lease_recovery_support",
+        "control_plane_kit_operations.competing_execution_retirement",
         "control_plane_kit_operations.effect_attempts",
         "control_plane_kit_operations.execution_invocations",
         "control_plane_kit_operations.lifecycle",
-        "control_plane_kit_operations.receiver_execution_scopes",
-        "control_plane_kit_operations.read_services.run_graph",
-        "control_plane_kit_operations.postgres.effect_attempt_store",
         "control_plane_kit_operations.postgres.configuration_evidence",
+        "control_plane_kit_operations.postgres.effect_attempt_store",
         "control_plane_kit_operations.postgres.execution",
-        "control_plane_kit_operations.postgres.temporal"
+        "control_plane_kit_operations.postgres.temporal",
+        "control_plane_kit_operations.read_services.run_graph",
+        "control_plane_kit_operations.receiver_execution_scopes"
       ],
       "known_package_consumers": [
         "control_plane_kit_operations.postgres.unit_of_work"

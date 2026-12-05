@@ -615,3 +615,21 @@ command replay reports uncertainty without another proof read or provider call.
 Unexpected proof-reader exceptions propagate and retain the existing STARTED
 attempt; current-pin/authority denial likewise adds no retry path. This does not
 activate retained-container support in an external Interpreter.
+
+## Superseded executions in the Run Graph
+
+When a successful run advances Current, Operations can account for an older
+execution on the same approved graph transition. The older Run Graph retains
+its original activities and outcomes. After publication, its optional
+`publication_closure` gives the reason, the run that became Current, and the
+publication action ID. A fresh reader can follow those IDs after a restart.
+
+- `undispatched` means the old lease expired and Operations verified that the
+  worker had no outstanding command or provider call capable of changing the
+  runtime. Operations fenced the request in the transaction that advanced Current.
+- `retired-observations` means an operator had already retired that exact
+  competitor in favor of the successful run. Operations rechecked the completed
+  observations and their provider outcomes before accepting the retirement.
+
+An active worker, an unresolved provider call, or a different approval prevents
+this automatic closure. The older run remains available for inspection.

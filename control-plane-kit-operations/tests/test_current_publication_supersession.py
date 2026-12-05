@@ -3,8 +3,15 @@ import unittest
 from dataclasses import replace
 from uuid import uuid4
 
+import psycopg
+
+import control_plane_kit_operations as operations
+from control_plane_kit_core.identity import AuthenticatedPrincipal, PrincipalIdentity, PrincipalKind
 from control_plane_kit_core.operations import RunId
 from control_plane_kit_core.operations.lifecycle import RecoveryScope
+from control_plane_kit_core.policies import PolicyScope
+from control_plane_kit_operations.effect_attempt_start_interpreter import EffectAttemptStartService
+from control_plane_kit_operations.records import ManagedExecutionCommandIntent
 from control_plane_kit_operations.advancement import CurrentGraphAdvancementConflict
 from control_plane_kit_operations.execution_lease_recovery import (
     RecoveryAuthority, RenewExpiredExecutionClaim,
@@ -14,6 +21,7 @@ from control_plane_kit_operations.execution_lease_recovery_interpreter import (
 )
 from control_plane_kit_operations.lifecycle import ExecutionLeaseDuration, RunLifecycleConflict
 from control_plane_kit_operations.workflows import IdempotencyKey
+from tests.postgres_effect_attempt_coordinator_fixture import RecordingRuntimeAdapter
 from tests.receiver_canonical_acceptance_fixture import ReceiverCanonicalAcceptanceFixture
 
 
@@ -22,6 +30,7 @@ class CurrentPublicationSupersessionTests(ReceiverCanonicalAcceptanceFixture, un
         self.desired_receiver("selected", graph=self.canonical_receiver_graph)
         self.plan_and_admit("older")
         older = self.ready_run("older")
+        late_start = self.native_start_command(older, "older")
         completed, _, plan = self.retained_success("selected")
 
         # A worker still holding a usable lease must keep publication blocked.
@@ -35,11 +44,37 @@ class CurrentPublicationSupersessionTests(ReceiverCanonicalAcceptanceFixture, un
             "UPDATE cpk_execution_requests SET lease_expires_at = clock_timestamp() "
             "WHERE request_id = %s", (older.request.identity.request_id,),
         ).rowcount, 1)
+        # Force failure at transaction commit, after both the pointer and closure
+        # have been written. Inspect all affected tables using a fresh connection.
+        self.connection.execute("""CREATE FUNCTION reject_closure() RETURNS trigger LANGUAGE plpgsql AS $$
+            BEGIN RAISE EXCEPTION 'test rejects publication closure' USING ERRCODE='23514'; END $$""")
+        self.connection.execute("""CREATE CONSTRAINT TRIGGER reject_closure
+            AFTER INSERT ON cpk_operation_actions DEFERRABLE INITIALLY DEFERRED FOR EACH ROW
+            WHEN (NEW.payload->>'profile' = 'superseded-at-current-publication-v1')
+            EXECUTE FUNCTION reject_closure()""")
+        before = self.acceptance_truth()
+        try:
+            with self.assertRaises(psycopg.errors.CheckViolation):
+                self.advance(completed, "publish")
+            self.assertEqual(self.acceptance_truth(), before)
+        finally:
+            self.connection.execute("DROP TRIGGER reject_closure ON cpk_operation_actions")
+            self.connection.execute("DROP FUNCTION reject_closure()")
         advanced = self.advance(completed, "publish")
         self.assertEqual(self.advance(completed, "publish"), replace(advanced, replayed=True))
         with self.unit_of_work() as uow:
             self.assertEqual(uow.stores.workspaces.get("workspace-a").current_graph_id,
                              plan.desired_graph_id)
+
+        from control_plane_kit_operations.postgres.run_graph_read import RunGraphSnapshot
+        with self.unit_of_work() as uow:
+            closure = RunGraphSnapshot(uow.stores).read("workspace-a", older.run.run_id).publication_closure
+            self.assertEqual((closure.reason, closure.superseding_run_id, closure.publication_action_id),
+                             ("undispatched", completed.run.run_id, advanced.action.action_id))
+
+        from control_plane_kit_operations.effect_attempt_start import EffectAttemptStartDenied
+        with self.assertRaises(EffectAttemptStartDenied):
+            EffectAttemptStartService(self.unit_of_work, id_factory=lambda: uuid4().hex).execute(late_start)
 
         renewal = RenewExpiredExecutionClaim(
             older.request.identity.request_id, RunId(older.run.run_id), older.request.claim.fence,
@@ -50,3 +85,54 @@ class CurrentPublicationSupersessionTests(ReceiverCanonicalAcceptanceFixture, un
             id_factory=lambda: uuid4().hex)
         with self.assertRaises(RunLifecycleConflict):
             service.execute(renewal)
+
+    def test_worker_receives_dispatch_permit_before_current(self):
+        self.desired_receiver("selected", graph=self.canonical_receiver_graph)
+        self.plan_and_admit("older")
+        older = self.ready_run("older")
+        completed, _, plan = self.retained_success("selected")
+
+        admin = PrincipalIdentity("issuer", "admin", PrincipalKind.OPERATOR)
+        worker = PrincipalIdentity("issuer", "worker-a", PrincipalKind.WORKER)
+        admin_policy = operations.WorkspaceAdministrationPolicy("instance", (admin,), (admin, worker))
+        admin_context = admin_policy.authorize(AuthenticatedPrincipal(admin))
+        ids = lambda: uuid4().hex
+        grants = operations.WorkspacePermissionCommandService(self.unit_of_work,
+            administration_policy=admin_policy, clock=self.now, id_factory=ids)
+        grants.initialize(admin_context, idempotency_key=IdempotencyKey("init"))
+        grants.grant(operations.GrantWorkspacePermissions(admin_context, "workspace-a", worker,
+            (PolicyScope.EXECUTION_OPERATE,), 0, IdempotencyKey("grant")))
+        worker_context = operations.WorkspaceContextResolver(self.unit_of_work,
+            installation_id="instance").resolve(AuthenticatedPrincipal(worker), "workspace-a")
+        policy = operations.CurrentWorkspaceEffectPolicy("instance",
+            operations.ManagedRuntimeCapabilityPolicy("instance", ()))
+        # Exercise the same start and permit owners used by the coordinator.
+        # No runtime adapter or provider outcome is needed for this ordering.
+        coordinator = self.coordinator(self.unit_of_work, RecordingRuntimeAdapter(), "older")
+        command = self.execution_command(older, "older")
+        self.assertIsNone(coordinator._admit_command(command, ManagedExecutionCommandIntent.from_context(worker_context)))
+        with self.unit_of_work() as uow:
+            receipt = uow.stores.execution.command_receipt_for_idempotency(
+                older.run.run_id, command.idempotency_key.value)
+        binding = operations.EffectCommandContext(worker_context, operations.ExecutionCommandReference(
+            older.run.run_id, receipt.idempotency_key, receipt.intent_fingerprint))
+        start = self.native_start_command(older, "older")
+        started = EffectAttemptStartService(self.unit_of_work, permission_policy=policy, id_factory=ids).execute(
+            start, command_context=binding)
+        invocations = operations.ExecutionInvocationService(self.unit_of_work, permission_policy=policy, clock=self.now)
+        port = invocations.bind_runtime(command_context=binding, start=start, started=started)
+        permit = port.admit("prepared-runtime-dispatch")
+        with self.unit_of_work() as uow:
+            marker = uow.stores.execution.command_invocation(binding.receipt, permit.record.invocation_id)
+            self.assertEqual((marker.disposition.value, marker.outcome.value), ("admitted", "pending"))
+        self.assertEqual(self.connection.execute(
+            "UPDATE cpk_execution_requests SET lease_expires_at = clock_timestamp() WHERE request_id=%s",
+            (older.request.identity.request_id,)).rowcount, 1)
+        with self.assertRaises(CurrentGraphAdvancementConflict):
+            self.advance(completed, "publication-after-dispatch")
+        with self.unit_of_work() as uow:
+            self.assertEqual(uow.stores.workspaces.get("workspace-a").current_graph_id, plan.base_graph_id)
+            self.assertEqual(uow.stores.execution.get_request(older.request.identity.request_id).status.value,
+                             "claimed")
+            self.assertEqual(uow.stores.execution.command_invocation(binding.receipt, permit.record.invocation_id),
+                             marker)

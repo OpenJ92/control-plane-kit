@@ -161,3 +161,154 @@ class CompetingExecutionRetirementService:
                 idempotency_key, permission_fingerprint(receipt)))
             uow.commit()
             return receipt
+
+
+_PUBLICATION_CLOSURE = "superseded-at-current-publication-v1"
+
+
+def _closure_id(run_id):
+    return "publication-closure:" + sha256(run_id.encode()).hexdigest()
+
+
+def _execution_binding(request, run):
+    return dict(request_id=request.identity.request_id, run_id=run.run_id,
+                approval_request_id=request.approval_request_id, plan_id=request.identity.plan_id)
+
+
+def load_publication_closure(stores, request, run):
+    """Read an exact paired publication and closure, including after restart."""
+    row = stores.activity_history.prepared_handoff_action(_closure_id(run.run_id))
+    if row is None:
+        return None
+    receipt = row.payload
+    winner = _canonical_binding(receipt["original"])
+    publication = stores.activity_history.prepared_handoff_action(receipt["publication_action_id"])
+    if (row.action_type is not _KIND or receipt.get("profile") != _PUBLICATION_CLOSURE
+            or type(receipt.get("generation")) is not int or receipt["generation"] < 1
+            or type(receipt.get("worker_id")) is not str or not receipt["worker_id"]
+            or request.status.value != "abandoned" or request.claim is not None
+            or receipt.get("later") != _execution_binding(request, run)
+            or receipt.get("workspace_id") != request.identity.workspace_id
+            or receipt.get("later_decision_id") != request.approval_decision_id
+            or row.intent_fingerprint != permission_fingerprint(receipt)
+            or publication is None or publication.action_type is not LifecycleOperationKind.ADVANCE_CURRENT_GRAPH
+            or publication.session_id != row.session_id or publication.actor_id != row.actor_id
+            or publication.created_at != row.created_at or row.ordinal <= publication.ordinal
+            or publication.payload.get("workspace_id") != request.identity.workspace_id
+            or publication.payload.get("execution_request_id") != winner["request_id"]
+            or publication.payload.get("run_id") != winner["run_id"]
+            or publication.payload.get("plan_id") != winner["plan_id"]
+            or receipt.get("reason") not in ("undispatched", "retired-observations")):
+        raise ValueError("publication closure does not match its advancement")
+    return receipt
+
+
+def _account_competitor(stores, candidate, winners, accepted, successful_run, action):
+    """Use the verified run evidence while holding the workspace guard and the competing request lock."""
+    from control_plane_kit_operations.postgres.competing_execution import (
+        require_undispatched_commands, validate_observation_history,
+    )
+
+    request = candidate.request
+    if len(candidate.runs) != 1 or accepted.identity.request_id == request.identity.request_id:
+        raise ValueError("execution has competing or unresolved runs")
+    retained = candidate.runs[0]
+    run = retained.run
+    if (stores.execution.get_request_for_update(request.identity.request_id) != request
+            or run.status is not ActivityRunStatus.RUNNING
+            or retained.advancement["state"] != "none-recorded"
+            or request.identity.workspace_id != accepted.identity.workspace_id
+            or run.admission.request_id != request.identity.request_id):
+        raise ValueError("execution changed while checking publication")
+    existing = load_publication_closure(stores, request, run)
+    original = _execution_binding(accepted, successful_run) if existing is None else existing["original"]
+    later = _canonical_binding(_execution_binding(request, run))
+    _canonical_binding(original)
+    from control_plane_kit_operations.receiver_lifecycle import _validate_receiver_execution_approval
+    approval, decision = _validate_receiver_execution_approval(stores, request)
+    plan = candidate.original[0]
+    if (type(approval.subject) is not ActivityPlanApprovalSubject or request.identity.plan_id != plan.plan_id
+            or retained.compensations or retained.bindings):
+        raise ValueError("execution approval or compensation evidence conflicts")
+    winner, winning_plan, winning_action = winners[original["run_id"]]
+    if (_plan_pins(winning_plan) != _plan_pins(plan) or winner.identity.request_id != original["request_id"]
+            or (existing is not None and existing["publication_action_id"] != winning_action)
+            or winner.identity.workspace_id != request.identity.workspace_id
+            or original["approval_request_id"] != winner.approval_request_id
+            or original["plan_id"] != winner.identity.plan_id
+            or (existing is not None and existing["original_decision_id"] != winner.approval_decision_id)):
+        raise ValueError("approved graph or workspace differs")
+    retirement = load_retirement(stores, request.approval_request_id)
+    if retirement is not None:
+        if (request.status.value != "abandoned" or request.claim is not None
+                or retirement["original"] != original or retirement["later"] != later
+                or retirement["workspace_id"] != request.identity.workspace_id
+                or retirement["session_id"] != request.identity.session_id
+                or retirement["original_decision_id"] != winner.approval_decision_id
+                or retirement["later_decision_id"] != decision.decision_id):
+            raise ValueError("retirement does not cover this execution")
+        observations = [item.activity_id.value for item in plan.plan.activities
+                        if type(item.operation) in (ObserveManagementBootstrap, ObserveNodeHealth)]
+        validate_observation_history(stores.connection, later, observations)
+        reason = "retired-observations"
+        fence_worker, generation = retirement["retired_worker_id"], retirement["retired_generation"]
+    else:
+        if (encode_postgres_timestamp(request.requested_at) >= encode_postgres_timestamp(winner.requested_at)
+                or retained.attempts or retained.intents or retained.outcomes):
+            raise ValueError("older execution has work requiring inspection")
+        validate_observation_history(stores.connection, later, [])
+        require_undispatched_commands(stores.connection, later)
+        reason = "undispatched"
+        if existing is None:
+            if request.claim is None or request.status.value != "claimed":
+                raise ValueError("no matching closure or expired claim")
+            observed = stores.execution.observe_request_lease_for_update(request.identity.request_id)
+            if observed.request != request or not observed.expired:
+                raise ValueError("older worker still has a usable lease")
+            fence_worker, generation = request.claim.worker_id, request.claim.generation
+            if stores.execution.abandon_request_claim(request.identity.request_id,
+                    expected_fence=request.claim.fence, observed_at=observed.observed_at) is None:
+                raise ValueError("older worker claim changed")
+
+    if existing is not None:
+        if existing["reason"] != reason:
+            raise ValueError("recorded closure disagrees with execution evidence")
+        return
+    receipt = dict(profile=_PUBLICATION_CLOSURE, reason=reason, original=original, later=later,
+                   workspace_id=request.identity.workspace_id, publication_action_id=action.action_id,
+                   original_decision_id=winner.approval_decision_id, later_decision_id=decision.decision_id,
+                   worker_id=fence_worker, generation=generation)
+    history = stores.activity_history
+    history.add_action(OperationActionRecord(_closure_id(run.run_id), action.session_id,
+        history.next_action_ordinal(action.session_id), _KIND, action.actor_id, receipt, action.created_at,
+        None, permission_fingerprint(receipt)))
+
+
+class PublicationClosureConflict(ValueError):
+    """A bounded locator for a competitor that still prevents publication."""
+
+
+def account_publication_history(stores, evidence, request, run, action, verdict):
+    """Resolve only positively identified conflicts from the complete receiver classification."""
+
+    winners = {item.run.run_id: (row.request, row.original[0], item.advancement["receipt"]["action_id"])
+               for row in evidence.requests for item in row.runs if item.advancement["state"] == "accepted"}
+    conflicts = set(verdict.request_ids)
+    for candidate in evidence.requests:
+        if candidate.request.identity.request_id not in conflicts:
+            continue
+        try:
+            _account_competitor(stores, candidate, winners, request, run, action)
+        except (KeyError, ValueError, TypeError, AttributeError) as error:
+            locator = candidate.request.identity.request_id
+            if len(locator.encode()) > 512 or not locator.isprintable():
+                raise PublicationClosureConflict("inspect the competing execution history") from error
+            run_id = candidate.runs[0].run.run_id if len(candidate.runs) == 1 else None
+            if run_id and run_id.isprintable() and len(run_id.encode()) <= 512:
+                raise PublicationClosureConflict(
+                    f"execution {locator} blocks Current; inspect run {run_id} for its lease and dispatch history"
+                ) from error
+            raise PublicationClosureConflict(f"inspect competing execution {locator} before advancing Current") from error
+        conflicts.remove(candidate.request.identity.request_id)
+    if conflicts:
+        raise PublicationClosureConflict("competing execution history is incomplete")

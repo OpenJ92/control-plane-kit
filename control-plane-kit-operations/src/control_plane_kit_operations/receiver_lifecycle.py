@@ -296,6 +296,7 @@ def _validate_receiver_execution_approval(stores, request):
         _require(type(subject) is GatewayKeyRotationApprovalSubject)
         from control_plane_kit_operations._gateway_child_association import _require_retained_gateway_child
         _require_retained_gateway_child(stores, request, approval, decision)
+    return approval, decision
 
 
 def _require(condition):

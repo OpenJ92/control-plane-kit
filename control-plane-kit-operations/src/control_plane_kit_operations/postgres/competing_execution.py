@@ -1,8 +1,15 @@
 """Narrow evidence for retiring an expired, observational-only competing run."""
 
 
+def _evidence_rows(connection, sql, params, *, records=1, cells=1, octets=1):
+    from .configuration_evidence import _active_read
+    read = _active_read(connection)
+    if read is None:
+        return connection.execute(sql, params).fetchall()
+    return read.query(sql, params, records=records, cells=cells, octets=octets)
+
+
 def validate_retirement_evidence(connection, original, later, observation_ids):
-    run = later["run_id"]
     # Only the original has reached a still-undispatched replacement. Its exact
     # claims and provider identity are revalidated separately at handoff.
     pending = connection.execute("""
@@ -15,12 +22,18 @@ def validate_retirement_evidence(connection, original, later, observation_ids):
     if not pending:
         raise ValueError("original dispatch is missing or already admitted")
 
+    validate_observation_history(connection, later, observation_ids)
+
+
+def validate_observation_history(connection, later, observation_ids):
+    run = later["run_id"]
     # Limit the decoded journal to the permitted observations. Any other
     # operation, retry, recovery, partial event pair or excess row fails closed.
-    events = connection.execute("""
+    events = _evidence_rows(connection, """
         SELECT ordinal, event_type, payload->>'activity_id' FROM cpk_activity_events
         WHERE run_id = %s ORDER BY ordinal LIMIT %s
-        """, (run, 3 + 2 * len(observation_ids))).fetchall()
+        """, (run, 3 + 2 * len(observation_ids)), records=3 + 2 * len(observation_ids),
+        cells=3, octets=256 * (3 + 2 * len(observation_ids)))
     if events[:2] != [(1, "run_opened", None), (2, "run_started", None)] or len(events) % 2:
         raise ValueError("later run has an incomplete observation history")
     observed = []
@@ -33,7 +46,7 @@ def validate_retirement_evidence(connection, original, later, observation_ids):
         observed.append(activity)
     # A pending *command* without a provider invocation can be fenced. An
     # admitted operation with a missing/ambiguous result cannot.
-    settled = connection.execute("""
+    settled = _evidence_rows(connection, """
         SELECT (SELECT count(*) FROM cpk_effect_attempts WHERE run_id = %(run)s) = %(n)s
         AND NOT EXISTS (
             SELECT 1 FROM cpk_effect_attempts a
@@ -52,6 +65,23 @@ def validate_retirement_evidence(connection, original, later, observation_ids):
         AND NOT EXISTS (SELECT 1 FROM cpk_configuration_claims WHERE run_id = %(run)s)
         AND NOT EXISTS (SELECT 1 FROM cpk_runtime_effect_origins WHERE run_id = %(run)s)
         AND NOT EXISTS (SELECT 1 FROM cpk_ingress_invocation_contexts WHERE run_id = %(run)s)
-        """, dict(run=run, n=len(observed), observed=observed, request=later["request_id"])).fetchone()[0]
+        """, dict(run=run, n=len(observed), observed=observed, request=later["request_id"]))[0][0]
     if not settled:
         raise ValueError("later run has unresolved or mutating effect evidence")
+
+
+def require_undispatched_commands(connection, binding):
+    # Only the known, completed zero-effect answer may survive on the empty
+    # journal. SQL NULL (including a missing result field) must refuse.
+    conflict = _evidence_rows(connection, """
+        SELECT EXISTS (SELECT 1 FROM cpk_execution_command_receipts WHERE run_id = %(run_id)s
+            AND (receipt_status = 'completed' AND completed_at IS NOT NULL
+                 AND result->>'status' = 'unsupported'
+                 AND result->'effects_attempted' = '0'::jsonb
+                 AND initial_run->>'run_id' = %(run_id)s
+                 AND initial_run->>'plan_id' = %(plan_id)s
+                 AND initial_run->>'request_id' = %(request_id)s
+                 AND result->'run' = initial_run) IS NOT TRUE)
+        """, binding)[0][0]
+    if conflict:
+        raise ValueError("worker command is pending or its effect is uncertain")

@@ -588,6 +588,9 @@ def _finish_receiver_advancement(stores, request, run, guard, prepared, action, 
     from control_plane_kit_operations.receiver_lifecycle import (
         _retained_receiver_material, _receiver_sources,
     )
+    from control_plane_kit_operations.competing_execution_retirement import (
+        PublicationClosureConflict, account_publication_history,
+    )
     from control_plane_kit_operations.receiver_execution_scopes import classify_receiver_scope_evidence
     before, after, origins, scopes, original, derived, _ = prepared
     plan, base, desired = original
@@ -595,9 +598,9 @@ def _finish_receiver_advancement(stores, request, run, guard, prepared, action, 
         # Read the REAL tentative receipt through unchanged bounded accounting.
         # Every prior/other run remains visible; there is no own-run exclusion.
         evidence = stores.execution.receiver_scope_evidence(request.identity.workspace_id, scopes, guard)
-        if classify_receiver_scope_evidence(evidence).disposition not in (
-                "nonconflicting", "requires-fresh-gate-closure"):
-            raise ValueError("conflicting receiver history")
+        initial = classify_receiver_scope_evidence(evidence)
+        if initial.disposition not in ("nonconflicting", "requires-fresh-gate-closure", "conflict"):
+            raise CurrentGraphAdvancementConflict("receiver history is incomplete")
         if (stores.execution.get_request(request.identity.request_id) != request
                 or stores.execution.get_run(run.run_id) != run
                 or stores.workspaces.get(request.identity.workspace_id) != advanced
@@ -645,11 +648,15 @@ def _finish_receiver_advancement(stores, request, run, guard, prepared, action, 
                        for key, value in expected_origins.items())):
             raise ValueError("receiver witnesses changed")
         final_evidence = stores.execution.receiver_scope_evidence(request.identity.workspace_id, scopes, guard)
-        if classify_receiver_scope_evidence(final_evidence).disposition not in (
-                "nonconflicting", "requires-fresh-gate-closure"):
-            raise ValueError("receiver final history changed")
+        final = classify_receiver_scope_evidence(final_evidence)
+        if final != initial or (final.disposition == "conflict" and final_evidence != evidence):
+            raise CurrentGraphAdvancementConflict("receiver history changed during publication")
         _validate_advancing_receiver_material(request, run, original, derived, final_evidence)
+        if final.disposition == "conflict":
+            account_publication_history(stores, final_evidence, request, run, action, final)
         return
+    except PublicationClosureConflict as error:
+        raise CurrentGraphAdvancementConflict(str(error)) from error
     except (ValueError, TypeError, KeyError, AttributeError):
         pass
     raise CurrentGraphAdvancementConflict("receiver advancement evidence is unavailable")
