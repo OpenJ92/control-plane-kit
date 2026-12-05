@@ -683,6 +683,87 @@ class CpkServerOperationsAdapterTests(unittest.TestCase):
         self.assertIn("same retirement key", raised.exception.message)
         self.assertIsNone(raised.exception.__context__)
 
+    def test_health_reobservation_routes_separate_read_approval_and_execution(self):
+        for route, policy in (
+            ("read.health-reobservation", "read.prepared-replacement-handoff"),
+            ("command.health-reobservation.approve", "command.prepared-replacement-handoff.approve"),
+            ("command.deployment.reobserve-health", "command.deployment.execute"),
+        ):
+            self.assertEqual(_ROUTE_AUTHORIZATION_POLICIES[route], _ROUTE_AUTHORIZATION_POLICIES[policy])
+
+    def test_health_reobservation_preview_rejects_ambiguous_arguments_before_reading(self):
+        def forbidden():
+            self.fail("invalid route arguments opened a unit of work")
+
+        service = CpkServerReadService(forbidden)
+        request = RouteRequest("http", "read.health-reobservation", ControlPlaneServiceRole.READS,
+            {"workspace_id": "workspace-a"}, {"run_id": "run-a", "activity_id": "activity-a", "attempt": 1,
+             "dispatch_id": "a" * 64, "next_worker_id": "worker-b"})
+        for invalid in ({"attempt": True}, {"workspace_id": "workspace-a"}, {"next_worker_id": "x" * 201},
+                        {"key_material": "unexpected"}):
+            with self.subTest(invalid=invalid), self.assertRaises(CpkServerApplicationError) as raised:
+                service.handle(replace(request, payload={**request.payload, **invalid}))
+            self.assertEqual(raised.exception.status, 400)
+
+    def test_health_reobservation_worker_uses_only_the_approved_identity_and_one_effect(self):
+        from control_plane_kit_operations.coordinator import health_reobservation_command_key
+        import asyncio
+
+        calls = []
+        class Coordinator:
+            async def reobserve_health(self, command, *, authorization_id):
+                calls.append((command, authorization_id))
+                if len(calls) > 1:
+                    raise OSError("private provider exception")
+                return DescriptorResult({"status": "completed"})
+
+        service = CpkServerExecutionService(Coordinator())
+        authorization = "health-reobservation:" + "a" * 64
+        request = RouteRequest("http", "command.deployment.reobserve-health", ControlPlaneServiceRole.EXECUTION,
+            {"workspace_id": "workspace-a", "run_id": "run-a"}, {"authorization_id": authorization,
+            "claim_generation": 3}, principal=worker_principal())
+        self.assertEqual(asyncio.run(service.handle_async(request)), {"status": "completed"})
+        (submission, identity), = calls
+        execution = submission.execution
+        self.assertEqual((identity, execution.run_id, execution.max_effects, execution.fence.generation),
+                         (authorization, "run-a", 1, 3))
+        self.assertEqual(execution.authority.worker_id, request.principal.identity.subject_id)
+        self.assertEqual(execution.idempotency_key.value, health_reobservation_command_key(authorization))
+        for invalid in ({"idempotency_key": "mine"}, {"max_effects": 2}, {"run_id": "different"},
+                        {"authorization_id": "anything"}, {"claim_generation": True}):
+            with self.subTest(invalid=invalid), self.assertRaises(CpkServerApplicationError) as raised:
+                asyncio.run(service.handle_async(replace(request, payload={**request.payload, **invalid})))
+            self.assertEqual(raised.exception.status, 400)
+        self.assertEqual(len(calls), 1)
+        with self.assertRaises(CpkServerApplicationError) as raised:
+            asyncio.run(service.handle_async(request))
+        self.assertEqual(raised.exception.status, 503)
+        self.assertIn("inspect the run", raised.exception.message)
+        self.assertIsNone(raised.exception.__context__)
+
+    def test_health_reobservation_approval_preserves_replay_guidance(self):
+        class Approval:
+            def approve(self, context, **fields):
+                self.context, self.fields = context, fields
+                if fields["idempotency_key"] == "lost-reply":
+                    raise OSError("private database details")
+                return {"authorization_id": "public", "idempotency_key": "private", "original_command_key": "private"}
+
+        approval = Approval()
+        service = CpkServerApprovalService(RecordingService(), health_reobservation=approval)
+        request = RouteRequest("http", "command.health-reobservation.approve", ControlPlaneServiceRole.APPROVAL,
+            {"workspace_id": "workspace-a"}, {"run_id": "run-a", "activity_id": "activity-a", "attempt": 1,
+            "dispatch_id": "f" * 64, "proposal_fingerprint": "e" * 64, "idempotency_key": "approval-id",
+            "next_worker_identity": worker_principal().identity.descriptor()})
+        self.assertEqual(service.handle(request), {"authorization_id": "public"})
+        self.assertEqual(approval.context.workspace_id, "workspace-a")
+        self.assertEqual(approval.fields["next_worker"], worker_principal().identity)
+        with self.assertRaises(CpkServerApplicationError) as raised:
+            service.handle(replace(request, payload={**request.payload, "idempotency_key": "lost-reply"}))
+        self.assertEqual(raised.exception.status, 503)
+        self.assertIn("same approval key", raised.exception.message)
+        self.assertNotIn("private", raised.exception.message)
+
     def test_handoff_unavailable_outcome_preserves_replay_guidance(self):
         from unittest.mock import Mock
 

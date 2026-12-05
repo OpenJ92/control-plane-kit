@@ -124,6 +124,7 @@ class AdapterParityContractTests(unittest.TestCase):
                     "get_gateway_verifier_configuration",
                     "GatewayVerifierConfigurationReadResponse",
                 ),
+                ("read.health-reobservation", "read.health-reobservation", "preview_health_reobservation", "HealthReobservationProposal"),
                 (
                     "read.ingress-authorities",
                     "read.ingress-authorities",

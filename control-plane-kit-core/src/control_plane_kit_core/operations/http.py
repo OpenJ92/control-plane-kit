@@ -505,6 +505,7 @@ def operator_read_http_routes() -> tuple[HttpApiRouteContract, ...]:
                 "/workspaces/{workspace_id}/runtime-authority-deliveries/{authority_ref}",
                 "RuntimeAuthorityDeliveryDetailReadResponse",
             ),
+            ("read.health-reobservation", "/workspaces/{workspace_id}/health-reobservations/preview", "HealthReobservationProposal"),
             ("read.prepared-replacement-handoff", "/workspaces/{workspace_id}/prepared-replacement-handoffs/preview", "PreparedReplacementHandoffProposal"),
             ("read.products", "/workspaces/{workspace_id}/products", "RegisteredProductsReadResponse"),
             ("read.product-detail", "/workspaces/{workspace_id}/products/{descriptor_sha256}", "RegisteredProductDetailReadResponse"),
@@ -956,6 +957,18 @@ def operator_command_http_routes() -> tuple[HttpApiRouteContract, ...]:
                 "ApprovalDecisionResponse",
             ),
             (
+                "command.health-reobservation.approve",
+                "/workspaces/{workspace_id}/health-reobservations/approve",
+                ControlPlaneServiceRole.APPROVAL, HttpAuthScope.APPROVAL_DECIDE, HttpOperationSafety.COMMAND,
+                "ApproveHealthReobservation", "HealthReobservationReceipt",
+            ),
+            (
+                "command.deployment.reobserve-health",
+                "/workspaces/{workspace_id}/runs/{run_id}/reobserve-health",
+                ControlPlaneServiceRole.EXECUTION, HttpAuthScope.EXECUTION_RUN, HttpOperationSafety.COMMAND,
+                "ReobserveHealthRequest", "ExecutionRunResponse",
+            ),
+            (
                 "command.prepared-replacement-handoff.approve",
                 "/workspaces/{workspace_id}/prepared-replacement-handoffs/approve",
                 ControlPlaneServiceRole.APPROVAL, HttpAuthScope.APPROVAL_DECIDE, HttpOperationSafety.COMMAND,
@@ -1041,6 +1054,7 @@ def operator_command_http_routes() -> tuple[HttpApiRouteContract, ...]:
 
 
 _READ_REQUEST_SCHEMAS = {
+    "read.health-reobservation": ("HealthReobservationQuery", 4096),
     "read.prepared-replacement-handoff": ("PreparedReplacementHandoffQuery", 4096),
     "read.product-topology-preview": ("ProductTopologyPreviewRequest", 1048576),
     "read.workspaces": ("WorkspaceInventoryReadRequest", 16384),
@@ -1056,7 +1070,7 @@ def _read_route(
 ) -> HttpApiRouteContract:
     return HttpApiRouteContract(
         route_id=route_id,
-        method=HttpMethod.POST if route_id in ("read.product-topology-preview", "read.prepared-replacement-handoff") else HttpMethod.GET,
+        method=HttpMethod.POST if route_id in ("read.product-topology-preview", "read.prepared-replacement-handoff", "read.health-reobservation") else HttpMethod.GET,
         path_template=path_template,
         service_role=ControlPlaneServiceRole.READS,
         auth_scope=HttpAuthScope.READ,

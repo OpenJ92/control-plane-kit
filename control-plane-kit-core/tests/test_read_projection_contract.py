@@ -270,6 +270,7 @@ class ReadProjectionContractTests(unittest.TestCase):
                     True,
                     False,
                 ),
+                ("read.health-reobservation", ReadProjectionKind.HEALTH_REOBSERVATION, "HealthReobservationProposal", ReadProjectionPolicy.REDACTED_HANDOFF_PROPOSAL, True, False),
                 (
                     "read.ingress-authorities",
                     ReadProjectionKind.INGRESS_AUTHORITIES,
