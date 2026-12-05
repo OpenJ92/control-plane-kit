@@ -540,7 +540,9 @@ class CurrentGraphAdvancementCommandService:
             action = history._add_advancement_action(action, prepared)
             stores.configuration_acceptance._insert(prepared)
             stores.configuration_acceptance._insert_transfers(prepared)
-            _finish_receiver_advancement(stores, request, run, guard, receiver_truth, action, advanced)
+            closures = _finish_receiver_advancement(stores, request, run, guard, receiver_truth, action, advanced)
+            for closure in closures:
+                history.add_action(closure)
         unit_of_work.commit()
         return _result(event, action)
 
@@ -582,7 +584,7 @@ def _prepare_receiver_advancement(stores, workspace, request, run, guard, curren
 
 def _finish_receiver_advancement(stores, request, run, guard, prepared, action, advanced):
     if prepared is None:
-        return
+        return ()
     from dataclasses import replace
     from control_plane_kit_core.planning import RemoveNodeResource, RemoveRuntimeResource
     from control_plane_kit_operations.receiver_lifecycle import (
@@ -653,8 +655,8 @@ def _finish_receiver_advancement(stores, request, run, guard, prepared, action, 
             raise CurrentGraphAdvancementConflict("receiver history changed during publication")
         _validate_advancing_receiver_material(request, run, original, derived, final_evidence)
         if final.disposition == "conflict":
-            account_publication_history(stores, final_evidence, request, run, action, final)
-        return
+            return account_publication_history(stores, final_evidence, request, run, action, final)
+        return ()
     except PublicationClosureConflict as error:
         raise CurrentGraphAdvancementConflict(str(error)) from error
     except (ValueError, TypeError, KeyError, AttributeError):

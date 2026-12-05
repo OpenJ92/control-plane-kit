@@ -31,7 +31,7 @@
       "ordinal": 5,
       "role": "action-ordinal",
       "mechanism": "allocate the next ordinal while the session row remains locked",
-      "law": "append exactly one unique monotonic action before the application-owned commit"
+      "law": "allocate unique, consecutive ordinals under the session lock; an ordinary command appends one action, and Current publication may append its linked closure actions in the same transaction"
     }
   ],
   "outcome_laws": {
@@ -185,7 +185,7 @@
       "writer": "lifecycle.py:RunLifecycleCommandService._transition",
       "source": "lifecycle.py",
       "roles": ["command-identity", "session-lifecycle", "dependent-truth", "action-ordinal"],
-      "session_rule": "requires OPEN after lock; immutable run and request linkage may locate the session before locking"
+      "session_rule": "requires OPEN after lock; immutable run and request linkage may locate the session before locking. Any eligible competitor closures immediately follow the advancement action in the same session and commit with the pointer change."
     },
     {
       "command": "record-recovery-decision",
@@ -233,7 +233,7 @@
       "writer": "advancement.py:CurrentGraphAdvancementCommandService._execute_in_unit_of_work",
       "source": "advancement.py",
       "roles": ["command-identity", "session-lifecycle", "workspace-graph", "dependent-truth", "action-ordinal"],
-      "session_rule": "requires OPEN after lock; immutable run and request linkage may locate the session before locking"
+      "session_rule": "requires OPEN after lock; immutable run and request linkage may locate the session before locking. Any eligible competitor closures immediately follow the advancement action in the same session and commit with the pointer change."
     }
   ]
 }

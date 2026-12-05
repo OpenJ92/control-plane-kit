@@ -203,7 +203,7 @@ def load_publication_closure(stores, request, run):
     return receipt
 
 
-def _account_competitor(stores, candidate, winners, accepted, successful_run, action):
+def _account_competitor(stores, candidate, winners, accepted, successful_run, action, ordinal):
     """Use the verified run evidence while holding the workspace guard and the competing request lock."""
     from control_plane_kit_operations.postgres.competing_execution import (
         require_undispatched_commands, validate_observation_history,
@@ -278,10 +278,10 @@ def _account_competitor(stores, candidate, winners, accepted, successful_run, ac
                    workspace_id=request.identity.workspace_id, publication_action_id=action.action_id,
                    original_decision_id=winner.approval_decision_id, later_decision_id=decision.decision_id,
                    worker_id=fence_worker, generation=generation)
-    history = stores.activity_history
-    history.add_action(OperationActionRecord(_closure_id(run.run_id), action.session_id,
-        history.next_action_ordinal(action.session_id), _KIND, action.actor_id, receipt, action.created_at,
-        None, permission_fingerprint(receipt)))
+    return OperationActionRecord(
+        _closure_id(run.run_id), action.session_id, ordinal, _KIND, action.actor_id,
+        receipt, action.created_at, None, permission_fingerprint(receipt),
+    )
 
 
 class PublicationClosureConflict(ValueError):
@@ -293,12 +293,17 @@ def account_publication_history(stores, evidence, request, run, action, verdict)
 
     winners = {item.run.run_id: (row.request, row.original[0], item.advancement["receipt"]["action_id"])
                for row in evidence.requests for item in row.runs if item.advancement["state"] == "accepted"}
+    closures = []
     conflicts = set(verdict.request_ids)
     for candidate in evidence.requests:
         if candidate.request.identity.request_id not in conflicts:
             continue
         try:
-            _account_competitor(stores, candidate, winners, request, run, action)
+            closure = _account_competitor(
+                stores, candidate, winners, request, run, action, action.ordinal + len(closures) + 1,
+            )
+            if closure is not None:
+                closures.append(closure)
         except (KeyError, ValueError, TypeError, AttributeError) as error:
             locator = candidate.request.identity.request_id
             if len(locator.encode()) > 512 or not locator.isprintable():
@@ -312,3 +317,4 @@ def account_publication_history(stores, evidence, request, run, action, verdict)
         conflicts.remove(candidate.request.identity.request_id)
     if conflicts:
         raise PublicationClosureConflict("competing execution history is incomplete")
+    return tuple(closures)
