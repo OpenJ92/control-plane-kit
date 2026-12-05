@@ -236,6 +236,23 @@ class CurrentGraphAdvancementContractTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             replace(failure, plan_id=coordinate + "é")
 
+    def test_publication_blocker_accepts_only_safe_navigation(self):
+        from control_plane_kit_operations.advancement import CurrentGraphAdvancementFailure
+        from control_plane_kit_operations.competing_execution_retirement import CurrentPublicationBlocker
+        blocker = CurrentPublicationBlocker("request.OLD:1", "run-old")
+        failure = CurrentGraphAdvancementFailure("publication", "conflict", "workspace-a", "run-new",
+            "plan-new", "publish", blocker=blocker)
+        self.assertEqual(failure.descriptor()["blocker"], {"request_id":"request.OLD:1",
+            "run_id":"run-old", "next_action":"inspect-run-history"})
+        for bad in (None, 12, "x" * 201, "/token", "look here", "label\nwith-secret", "é", "-run"):
+            for field in ("request_id", "run_id"):
+                with self.subTest(field=field), self.assertRaises(ValueError):
+                    replace(blocker, **{field:bad})
+        for invalid in ({"stage":"unknown"}, {"reason":"internal-error"}, {"run_id":"run-old"},
+                        {"blocker": {"request_id":"caller", "run_id":"input", "next_action":"force"}}):
+            with self.subTest(fields=tuple(invalid)), self.assertRaises(ValueError):
+                replace(failure, **invalid)
+
     def assert_invalid_run(self, callback, canaries: tuple[str, ...]) -> None:
         with self.assertRaises(Exception) as captured:
             callback()

@@ -71,3 +71,11 @@ The additional transfer-phase guard checks current membership even when there
 are no eligible transfers. Any failure rolls back the compound transaction.
 Original replay validates and returns its own history without minting transfers,
 backfilling old accepted claims or dispatching runtime work.
+
+#2156 adds an optional `blocker` to a publication conflict. A successful
+workspace and worker check must precede the receiver classification. The
+publication owner uses the existing locked request and its single classified
+run in the same workspace. The diagnostic then gives their IDs and the fixed
+next action `inspect-run-history`. It carries no exception text. An uncertain
+identity or transaction exit retains the ordinary diagnostic. Inspecting the
+run requires the usual workspace read permission.

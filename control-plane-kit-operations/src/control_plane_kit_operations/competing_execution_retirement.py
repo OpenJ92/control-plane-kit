@@ -1,6 +1,8 @@
 """Retire one observation-only competitor in favor of one original replacement."""
 
+from dataclasses import dataclass
 from hashlib import sha256
+import re
 
 from control_plane_kit_core.approval_subjects import ActivityPlanApprovalSubject
 from control_plane_kit_core.identity import IdentityContractError, PrincipalKind, TrustedCommandContext
@@ -203,23 +205,30 @@ def load_publication_closure(stores, request, run):
     return receipt
 
 
-def _account_competitor(stores, candidate, winners, accepted, successful_run, action, ordinal):
+def _locked_competing_run(stores, candidate, accepted, successful_run, verdict):
+    request = candidate.request
+    if len(candidate.runs) != 1 or accepted.identity.request_id == request.identity.request_id:
+        raise PublicationClosureConflict()
+    retained, = candidate.runs
+    run = retained.run
+    if (request.identity.workspace_id != accepted.identity.workspace_id
+            or run.run_id == successful_run.run_id or run.run_id not in verdict.run_ids
+            or run.admission.request_id != request.identity.request_id or run.plan_id != request.identity.plan_id
+            or stores.execution.get_request_for_update(request.identity.request_id) != request
+            or run.status is not ActivityRunStatus.RUNNING
+            or retained.advancement["state"] != "none-recorded"):
+        raise PublicationClosureConflict()
+    return retained
+
+
+def _account_competitor(stores, candidate, retained, winners, accepted, successful_run, action, ordinal):
     """Use the verified run evidence while holding the workspace guard and the competing request lock."""
     from control_plane_kit_operations.postgres.competing_execution import (
         require_undispatched_commands, validate_observation_history,
     )
 
     request = candidate.request
-    if len(candidate.runs) != 1 or accepted.identity.request_id == request.identity.request_id:
-        raise ValueError("execution has competing or unresolved runs")
-    retained = candidate.runs[0]
     run = retained.run
-    if (stores.execution.get_request_for_update(request.identity.request_id) != request
-            or run.status is not ActivityRunStatus.RUNNING
-            or retained.advancement["state"] != "none-recorded"
-            or request.identity.workspace_id != accepted.identity.workspace_id
-            or run.admission.request_id != request.identity.request_id):
-        raise ValueError("execution changed while checking publication")
     existing = load_publication_closure(stores, request, run)
     original = _execution_binding(accepted, successful_run) if existing is None else existing["original"]
     later = _canonical_binding(_execution_binding(request, run))
@@ -284,13 +293,32 @@ def _account_competitor(stores, candidate, winners, accepted, successful_run, ac
     )
 
 
+@dataclass(frozen=True, slots=True)
+class CurrentPublicationBlocker:
+    request_id: str
+    run_id: str
+
+    def __post_init__(self):
+        for identifier in (self.request_id, self.run_id):
+            if type(identifier) is not str or re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._:-]{0,199}", identifier) is None:
+                raise ValueError("invalid publication blocker identifier")
+
+    def descriptor(self):
+        self.__post_init__()
+        return {"request_id": self.request_id, "run_id": self.run_id, "next_action": "inspect-run-history"}
+
+
 class PublicationClosureConflict(ValueError):
-    """A bounded locator for a competitor that still prevents publication."""
+    def __init__(self, blocker=None):
+        self.blocker = blocker
+        super().__init__("competing execution history prevents Current publication")
 
 
 def account_publication_history(stores, evidence, request, run, action, verdict):
     """Resolve only positively identified conflicts from the complete receiver classification."""
 
+    if evidence.state != "complete" or verdict.disposition != "conflict":
+        raise PublicationClosureConflict()
     winners = {item.run.run_id: (row.request, row.original[0], item.advancement["receipt"]["action_id"])
                for row in evidence.requests for item in row.runs if item.advancement["state"] == "accepted"}
     closures = []
@@ -298,23 +326,22 @@ def account_publication_history(stores, evidence, request, run, action, verdict)
     for candidate in evidence.requests:
         if candidate.request.identity.request_id not in conflicts:
             continue
+        retained = _locked_competing_run(stores, candidate, request, run, verdict)
         try:
             closure = _account_competitor(
-                stores, candidate, winners, request, run, action, action.ordinal + len(closures) + 1,
+                stores, candidate, retained, winners, request, run, action, action.ordinal + len(closures) + 1,
             )
             if closure is not None:
                 closures.append(closure)
         except (KeyError, ValueError, TypeError, AttributeError) as error:
-            locator = candidate.request.identity.request_id
-            if len(locator.encode()) > 512 or not locator.isprintable():
-                raise PublicationClosureConflict("inspect the competing execution history") from error
-            run_id = candidate.runs[0].run.run_id if len(candidate.runs) == 1 else None
-            if run_id and run_id.isprintable() and len(run_id.encode()) <= 512:
-                raise PublicationClosureConflict(
-                    f"execution {locator} blocks Current; inspect run {run_id} for its lease and dispatch history"
-                ) from error
-            raise PublicationClosureConflict(f"inspect competing execution {locator} before advancing Current") from error
+            # Navigation comes only from the locked same-workspace candidate and
+            # its single classified run. Never expose the underlying exception.
+            try:
+                blocker = CurrentPublicationBlocker(candidate.request.identity.request_id, retained.run.run_id)
+            except ValueError:
+                blocker = None
+            raise PublicationClosureConflict(blocker) from error
         conflicts.remove(candidate.request.identity.request_id)
     if conflicts:
-        raise PublicationClosureConflict("competing execution history is incomplete")
+        raise PublicationClosureConflict()
     return tuple(closures)

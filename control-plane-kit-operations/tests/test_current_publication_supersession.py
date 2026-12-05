@@ -26,6 +26,45 @@ from tests.receiver_canonical_acceptance_fixture import ReceiverCanonicalAccepta
 
 
 class CurrentPublicationSupersessionTests(ReceiverCanonicalAcceptanceFixture, unittest.TestCase):
+    def test_public_diagnostic_names_only_the_owned_competing_run(self):
+        from control_plane_kit_core.operations import ControlPlaneServiceRole
+        from control_plane_kit_operations.cpk_server import CpkServerApplicationError, CpkServerLifecycleService
+        from tests.test_cpk_server_adapters import RouteRequest, worker_principal
+
+        self.desired_receiver("selected", graph=self.canonical_receiver_graph)
+        self.plan_and_admit("older")
+        older = self.ready_run("older")
+        completed, _, plan = self.retained_success("selected")
+        service = operations.CurrentGraphAdvancementCommandService(
+            self.unit_of_work, clock=self.now, id_factory=lambda: uuid4().hex)
+        adapter = CpkServerLifecycleService(None, advancement=service)
+        request = RouteRequest(surface="http", route_id="command.graph.advance-current",
+            service_role=ControlPlaneServiceRole.LIFECYCLE, principal=worker_principal(),
+            path_parameters={"workspace_id": "workspace-a", "run_id": completed.run.run_id},
+            payload={"plan_id": plan.plan_id, "expected_current_graph_id": plan.base_graph_id,
+                "expected_current_realized_projection_id": plan.base_realized_projection_id,
+                "desired_graph_id": plan.desired_graph_id,
+                "desired_realized_projection_id": plan.desired_realized_projection_id,
+                "expected_desired_graph_revision": plan.desired_graph_revision,
+                "claim_generation": completed.request.claim.generation, "idempotency_key":"inspect-blocker"})
+        before = self.acceptance_truth()
+        with self.assertRaises(CpkServerApplicationError) as caught:
+            adapter.handle(request)
+        error = caught.exception.descriptor()["error"]
+        self.assertEqual(error["status"], 500)
+        self.assertEqual(error["diagnostic"]["blocker"], {"request_id": older.request.identity.request_id,
+            "run_id": older.run.run_id, "next_action": "inspect-run-history"})
+        for withheld in (
+            replace(request, principal=worker_principal(scopes=())),
+            replace(request, principal=worker_principal(subject_id="another-worker")),
+            replace(request, path_parameters={**request.path_parameters, "workspace_id":"workspace-other"}),
+            replace(request, path_parameters={**request.path_parameters, "run_id":"unknown-run"}),
+        ):
+            with self.subTest(inputs=withheld.path_parameters), self.assertRaises(CpkServerApplicationError) as denied:
+                adapter.handle(withheld)
+            self.assertNotIn("blocker", denied.exception.descriptor()["error"].get("diagnostic", {}))
+        self.assertEqual(self.acceptance_truth(), before)
+
     def test_expired_undispatched_run_is_closed_atomically_with_current(self):
         self.desired_receiver("selected", graph=self.canonical_receiver_graph)
         self.plan_and_admit("older")

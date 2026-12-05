@@ -6,7 +6,7 @@ import hashlib
 import json
 from collections import Counter
 from dataclasses import dataclass, field
-from typing import Any, Callable, Mapping
+from typing import TYPE_CHECKING, Any, Callable, Mapping
 
 from control_plane_kit_core.operations import EffectAttemptIdentity, RunId
 from control_plane_kit_core.operations.lifecycle import (
@@ -45,6 +45,10 @@ from control_plane_kit_operations.workflows import (
 )
 
 
+if TYPE_CHECKING:
+    from control_plane_kit_operations.competing_execution_retirement import CurrentPublicationBlocker
+
+
 class CurrentGraphAdvancementError(RuntimeError):
     """Base error for guarded current-graph advancement."""
 
@@ -79,6 +83,7 @@ class CurrentGraphAdvancementFailure:
     run_id: str
     plan_id: str
     idempotency_key: str
+    blocker: CurrentPublicationBlocker | None = None
 
     def __post_init__(self):
         if type(self.stage) is not str or type(self.reason) is not str or self.stage not in {
@@ -91,17 +96,28 @@ class CurrentGraphAdvancementFailure:
                     or any(ord(character) < 32 or ord(character) == 127 for character in value)):
                 raise ValueError("advancement diagnostic correlation is invalid")
 
+        if self.blocker is not None:
+            from control_plane_kit_operations.competing_execution_retirement import CurrentPublicationBlocker
+            if (type(self.blocker) is not CurrentPublicationBlocker or self.stage != "publication"
+                    or self.reason != "conflict" or self.blocker.run_id == self.run_id):
+                raise ValueError("invalid publication blocker context")
+            self.blocker.__post_init__()
+
     def descriptor(self):
         self.__post_init__()
-        return {"stage": self.stage, "reason": self.reason, "acceptance": "unverified",
+        result = {"stage": self.stage, "reason": self.reason, "acceptance": "unverified",
             "correlation": {"workspace_id": self.workspace_id, "run_id": self.run_id,
                 "plan_id": self.plan_id, "idempotency_key": self.idempotency_key}}
+        if self.blocker is not None:
+            result["blocker"] = self.blocker.descriptor()
+        return result
 
 
 @dataclass
 class _AdvancementProgress:
     stage: str = "preconditions"
     workspace_bound: bool = False
+    blocker: CurrentPublicationBlocker | None = None
     exiting: bool = False
     body_error: Exception | None = field(default=None, repr=False)
 
@@ -349,7 +365,8 @@ class CurrentGraphAdvancementCommandService:
             diagnostic = None
             try:
                 diagnostic = CurrentGraphAdvancementFailure(stage, reason,
-                    command.workspace_id, command.run_id, command.plan_id, command.idempotency_key.value)
+                    command.workspace_id, command.run_id, command.plan_id, command.idempotency_key.value,
+                    blocker=progress.blocker if (stage, reason) == ("publication", "conflict") else None)
             except Exception:
                 # Reporting must never replace an unrepresentable original failure.
                 pass
@@ -540,7 +557,7 @@ class CurrentGraphAdvancementCommandService:
             action = history._add_advancement_action(action, prepared)
             stores.configuration_acceptance._insert(prepared)
             stores.configuration_acceptance._insert_transfers(prepared)
-            closures = _finish_receiver_advancement(stores, request, run, guard, receiver_truth, action, advanced)
+            closures = _finish_receiver_advancement(stores, request, run, guard, receiver_truth, action, advanced, progress)
             for closure in closures:
                 history.add_action(closure)
         unit_of_work.commit()
@@ -582,7 +599,7 @@ def _prepare_receiver_advancement(stores, workspace, request, run, guard, curren
     raise CurrentGraphAdvancementConflict("receiver advancement evidence is unavailable")
 
 
-def _finish_receiver_advancement(stores, request, run, guard, prepared, action, advanced):
+def _finish_receiver_advancement(stores, request, run, guard, prepared, action, advanced, progress):
     if prepared is None:
         return ()
     from dataclasses import replace
@@ -658,6 +675,7 @@ def _finish_receiver_advancement(stores, request, run, guard, prepared, action, 
             return account_publication_history(stores, final_evidence, request, run, action, final)
         return ()
     except PublicationClosureConflict as error:
+        progress.blocker = error.blocker
         raise CurrentGraphAdvancementConflict(str(error)) from error
     except (ValueError, TypeError, KeyError, AttributeError):
         pass
