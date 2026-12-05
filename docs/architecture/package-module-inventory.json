@@ -116,6 +116,54 @@
       "motivation": "Inspect the original pending dispatch and bind the worker handoff to current graph, runtime and material identities."
     },
     {
+      "module": "control_plane_kit_operations.health_reobservation",
+      "destination": "control_plane_kit_operations.health_reobservation",
+      "source": "control-plane-kit-operations/src/control_plane_kit_operations/health_reobservation.py",
+      "owner": "operation",
+      "role": "durable-control-plane-operation",
+      "semantic_roles": [
+        "persistence",
+        "validation",
+        "authorization"
+      ],
+      "movement": "remain",
+      "migration_prerequisites": [],
+      "canonical_public_exports": [
+        "HealthReobservationApprovalService",
+        "read_health_reobservation",
+        "load_health_reobservation",
+        "validate_health_reobservation"
+      ],
+      "internal_dependencies": [
+        "control_plane_kit_core.identity",
+        "control_plane_kit_core.operations",
+        "control_plane_kit_core.operations.lifecycle",
+        "control_plane_kit_core.planning",
+        "control_plane_kit_operations._execution_lease_recovery_support",
+        "control_plane_kit_operations.effect_attempt_start_interpreter",
+        "control_plane_kit_operations.execution_invocations",
+        "control_plane_kit_operations.execution_leases",
+        "control_plane_kit_operations.ordinary_verification_invocations",
+        "control_plane_kit_operations.postgres.configuration_evidence",
+        "control_plane_kit_operations.prepared_replacement_handoff",
+        "control_plane_kit_operations.prepared_replacement_handoff_approval",
+        "control_plane_kit_operations.prepared_runtime_invocations",
+        "control_plane_kit_operations.records",
+        "control_plane_kit_operations.runtime_authorities",
+        "control_plane_kit_operations.workspace_permissions"
+      ],
+      "known_package_consumers": [
+        "control_plane_kit_operations.cpk_server",
+        "control_plane_kit_operations.coordinator"
+      ],
+      "optional_external_dependencies": [],
+      "protecting_tests": [
+        "tests/test_health_reobservation_approval.py",
+        "tests/test_postgres_health_reobservation.py"
+      ],
+      "motivation": "Bind a separately approved fresh signed observation to a complete legacy HTTP invocation family and a newly fenced worker."
+    },
+    {
       "module": "control_plane_kit_operations.prepared_replacement_handoff_approval",
       "destination": "control_plane_kit_operations.prepared_replacement_handoff_approval",
       "source": "control-plane-kit-operations/src/control_plane_kit_operations/prepared_replacement_handoff_approval.py",
