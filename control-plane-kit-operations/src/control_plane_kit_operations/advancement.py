@@ -557,7 +557,12 @@ class CurrentGraphAdvancementCommandService:
             action = history._add_advancement_action(action, prepared)
             stores.configuration_acceptance._insert(prepared)
             stores.configuration_acceptance._insert_transfers(prepared)
-            closures = _finish_receiver_advancement(stores, request, run, guard, receiver_truth, action, advanced, progress)
+            from control_plane_kit_operations.competing_execution_retirement import PublicationClosureConflict
+            try:
+                closures = _finish_receiver_advancement(stores, request, run, guard, receiver_truth, action, advanced)
+            except PublicationClosureConflict as error:
+                progress.blocker = error.blocker
+                raise CurrentGraphAdvancementConflict(str(error)) from error
             for closure in closures:
                 history.add_action(closure)
         unit_of_work.commit()
@@ -599,7 +604,7 @@ def _prepare_receiver_advancement(stores, workspace, request, run, guard, curren
     raise CurrentGraphAdvancementConflict("receiver advancement evidence is unavailable")
 
 
-def _finish_receiver_advancement(stores, request, run, guard, prepared, action, advanced, progress):
+def _finish_receiver_advancement(stores, request, run, guard, prepared, action, advanced):
     if prepared is None:
         return ()
     from dataclasses import replace
@@ -674,9 +679,8 @@ def _finish_receiver_advancement(stores, request, run, guard, prepared, action, 
         if final.disposition == "conflict":
             return account_publication_history(stores, final_evidence, request, run, action, final)
         return ()
-    except PublicationClosureConflict as error:
-        progress.blocker = error.blocker
-        raise CurrentGraphAdvancementConflict(str(error)) from error
+    except PublicationClosureConflict:
+        raise
     except (ValueError, TypeError, KeyError, AttributeError):
         pass
     raise CurrentGraphAdvancementConflict("receiver advancement evidence is unavailable")
