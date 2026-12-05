@@ -50,23 +50,13 @@ class ProfiledRecordingRuntime(managed.RecordingRuntime):
         self.test.assertEqual(len(grants), 1, "connector requires its generated, selected version grant")
 
     def execute_with_authority(self, request, authority):
-        # Validate complete consumer coverage before the base port mutates its
-        # simulated containers. Operational grants remain a separate role.
-        for grant in request.secret_resolution_grants:
-            validate_resolution_grant(grant)
+        # The shared recording runtime validates every version grant before
+        # updating the simulated recipient, including the distinct prior grant.
+        result = super().execute_with_authority(request, authority)
         selected = tuple(selection for material in request.products for selection in material.secret_selections
             if type(request.operation) in (StartNode, ReconcileNode))
-        consumers = tuple(grant for grant in request.secret_resolution_grants
-            if type(grant) is SecretVersionResolutionGrant)
-        self.test.assertCountEqual(tuple(grant.selection for grant in consumers), selected)
         fingerprint = runtime_effect_intent_fingerprint(runtime_effect_intent_for_request(request))
         selection_fingerprint = secret_material_selection_fingerprint(request) if selected else None
-        for grant in consumers:
-            self.test.assertEqual((grant.workspace_id, grant.operation_id, grant.run_id,
-                grant.activity_id, grant.effect_id, grant.request_fingerprint, grant.selection_fingerprint),
-                (request.source.workspace_id, request.source.request_id, request.source.run_id.value,
-                 request.activity_id.value, request.effect_id, fingerprint, selection_fingerprint))
-        result = super().execute_with_authority(request, authority)
         if result.kind is not EffectResultKind.SUCCEEDED:
             return result
         evidence = dict(result.evidence)

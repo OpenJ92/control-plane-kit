@@ -103,7 +103,7 @@ def _require_prepared_intent(value, connection, identity, intent):
         _require_prepared(value, connection, identity, intent)
 
 
-def _propose_configuration(identity, intent, accepted_refs=None):
+def _propose_configuration(identity, intent, accepted_refs=None, *, allow_new_slots=False):
     if (type(intent.operation) not in (StartNode, ReconcileNode)
             or not any(material.product.runtime_contract.configuration_artifacts for material in intent.products)):
         return intent
@@ -122,13 +122,13 @@ def _propose_configuration(identity, intent, accepted_refs=None):
         by_artifact = {ref.artifact_id: ref for ref in accepted}
         slot = lambda ref: (ref.workspace_id, ref.runtime_id, ref.node_id, ref.artifact_id,
             ref.target_path, ref.media_type, ref.file_mode)
-        if (len(by_artifact) != len(accepted) or len(accepted) != len(desired)
-                or any(ref.artifact_id not in by_artifact
-                    or slot(by_artifact[ref.artifact_id]) != slot(ref) for ref in desired)):
+        desired_slots = {ref.artifact_id: slot(ref) for ref in desired}
+        if (len(by_artifact) != len(accepted) or (not allow_new_slots and len(accepted) != len(desired))
+                or any(desired_slots.get(ref.artifact_id) != slot(ref) for ref in accepted)):
             raise OperationsRecordError("accepted configuration material is unavailable")
         selected = tuple(
             by_artifact[ref.artifact_id]
-            if replace(by_artifact[ref.artifact_id], allocation_id="proposal") == ref
+            if ref.artifact_id in by_artifact and replace(by_artifact[ref.artifact_id], allocation_id="proposal") == ref
             else _birth_selection(identity, ConfigurationInstanceSelection((ref,))).instances[0]
             for ref in desired
         )

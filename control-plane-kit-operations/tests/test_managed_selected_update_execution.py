@@ -38,6 +38,8 @@ class ManagedSelectedUpdateExecutionTests(LifecycleLockFixture, chain.ManagedApp
         self.family = "version"
 
     def expected_derivation_profile(self):
+        if self.family == "retained-configuration":
+            return PlanDerivationProfile.RETAINED_CONFIGURATION_DECLARED_CHECKS_V1
         if self.family == "retained-access":
             return PlanDerivationProfile.RETAINED_IMAGE_DECLARED_CHECKS_V1
         return (PlanDerivationProfile.RETAINED_IMAGE_INGRESS_V1 if self.family == "image"
@@ -113,7 +115,7 @@ class ManagedSelectedUpdateExecutionTests(LifecycleLockFixture, chain.ManagedApp
                 uow.stores.runtime_authority_deliveries.register(workspace_id="workspace-a", delivery=delivery,
                     admitted_by="operator-a", admitted_at=chain.now())
                 uow.commit()
-        if self.family == "retained-access":
+        if self.family in {"retained-access", "retained-configuration"}:
             import control_plane_kit_operations as operations
             from tests.test_postgres_coordinator_permissions import _CurrentCoordinatorPermission
             _CurrentCoordinatorPermission.configure_permissions(self, self.worker.identity, installation="retained-image")
@@ -128,7 +130,7 @@ class ManagedSelectedUpdateExecutionTests(LifecycleLockFixture, chain.ManagedApp
                 operations.IdempotencyKey("retained-image-management")))
 
     async def invoke(self, route, role, **arguments):
-        if self.family == "retained-access" and route == "command.deployment.execute":
+        if self.family in {"retained-access", "retained-configuration"} and route == "command.deployment.execute":
             from control_plane_kit_core.planning import derive_schedule, project_activity_journal
             from control_plane_kit_operations.activity_journal import activity_journal_events
             from control_plane_kit_operations.workspace_permissions import WorkspaceContextResolver
@@ -247,16 +249,34 @@ class ManagedSelectedUpdateExecutionTests(LifecycleLockFixture, chain.ManagedApp
         if self.family == "content":
             return await ManagedConfigurationUpdateExecutionTests.desired_update(self)
         original = self.documents["api"].product
-        successor = replace(original, identity=replace(original.identity, contract_revision=2),
-            image=replace(original.image, digest="sha256:" + "b" * 64))
+        node = self.graph.node("api")
+        successor = replace(original, identity=replace(original.identity, contract_revision=2))
+        if self.family == "retained-configuration":
+            from control_plane_kit_core.configuration import ConfigurationArtifactRequirement
+            from control_plane_kit_core.environment import PublicStaticEnvironmentBinding
+            contract = original.runtime_contract
+            artifact = replace(APPLICATION, artifact_id="feature", target_path="/etc/application/feature.json")
+            binding = PublicStaticEnvironmentBinding("FEATURE_FILE", artifact.target_path)
+            requirement = ConfigurationArtifactRequirement(artifact.artifact_id, artifact.target_path,
+                artifact.media_type, artifact.file_mode)
+            successor = replace(successor, runtime_contract=replace(contract,
+                public_environment=(*contract.public_environment, binding),
+                configuration_requirements=(*contract.configuration_requirements, requirement)))
+            node = replace(node, public_environment=(*node.public_environment, binding),
+                configuration_artifacts=(*node.configuration_artifacts, artifact))
+        else:
+            successor = replace(successor, image=replace(original.image, digest="sha256:" + "b" * 64))
         document = ProductDescriptorCodec().encode_document(successor)
         await self.invoke("command.product.import", ControlPlaneServiceRole.PLANNING,
             path={"workspace_id": "workspace-a"}, payload={"descriptor_document": json.loads(document.content),
                 "imported_at": chain.now(), "idempotency_key": "consumer-image"})
         self.documents["api-image-successor"] = document
-        return self.graph.update_node(replace(self.graph.node("api"), metadata={
+        updated = self.graph.update_node(replace(node, metadata={
             "product_identity": successor.identity.key, "product_descriptor_digest": document.content_digest,
             "oci_image": successor.image.execution_reference}))
+        if self.family == "retained-configuration":
+            return await self.select_version(updated, "version-2", "replacement-consumer-version")
+        return updated
 
     async def test_declaration_prepare_retains_selected_version_without_provider_read(self):
         from control_plane_kit_core.delegation_keys import DelegationKeyPurpose
@@ -379,6 +399,74 @@ class ManagedSelectedUpdateExecutionTests(LifecycleLockFixture, chain.ManagedApp
         selected = self.graph.update_node(replace(node, secret_selections=(
             SecretVersionSelection(DELIVERY.reference, DELIVERY.intent, "version-1"),)))
         self.graph = replace(self.graph, public_ingresses=self.native_before_path_graph(selected).public_ingresses)
+
+    async def test_same_image_configuration_replacement_advances_with_one_new_allocation(self):
+        from control_plane_kit_core.secrets import SecretFileDelivery
+        self.application_deliveries = (SecretFileDelivery("/run/secrets/application/policy",
+            DELIVERY.reference, DELIVERY.intent),)
+        self.graph, self.documents, self.registry = self.authored_graph()
+        self.configure_retained_access(qualified_original=True)
+        self.family = "retained-configuration"
+        await self.prepare_content()
+        original, = (request for request in self.origin_calls if type(request.operation) is StartNode
+            and request.operation.target.node_id == "api")
+        before = self.runtime.containers.copy()
+        missing_old_call_refused = []
+        def check_old_call(bound):
+            from control_plane_kit_operations.execution_invocation_service import ExecutionInvocationConflict
+            # This rollback-only transaction exercises the same final admission
+            # proof with the desired version intact and its prior lookup missing.
+            with self.unit_of_work() as uow:
+                old, = [selection for selection in bound.profile.required_uses if selection.version_id == "version-1"]
+                from control_plane_kit_core.runtime_effect_observation import runtime_effect_request_for_intent
+                from control_plane_kit_operations.runtime_secret_uses import secret_authorization_command
+                request = uow.stores.execution.get_request(bound.start.request_id)
+                context = bound.context.original
+                effect = runtime_effect_request_for_intent(bound.start.intent, effect_id=bound.marker.original_event_id)
+                command = secret_authorization_command(effect, old, actor_subject=context.actor_id,
+                    requested_at=bound.started.attempt.original_start_event.occurred_at, actor_scopes=context.granted_scopes,
+                    session_id=request.identity.session_id)
+                grant = uow.stores.secret_use_authorizations.for_correlation(bound.marker.workspace_id, command.correlation_id)
+                self.assertIsNotNone(grant)
+                def verify():
+                    bound.service._require_configuration_resolutions(uow, bound, context, request, context.granted_scopes)
+                with uow.stores.connection.transaction(force_rollback=True):
+                    self.assertEqual(uow.stores.connection.execute(
+                        "DELETE FROM cpk_execution_command_invocations WHERE authorization_id=%s",
+                        (grant.authorization_id,)).rowcount, 1)
+                    with self.assertRaises(ExecutionInvocationConflict):
+                        verify()
+                from control_plane_kit_operations.secret_providers import SecretProviderRegistrationError
+                with uow.stores.connection.transaction(force_rollback=True):
+                    uow.stores.secret_references.revoke(bound.marker.workspace_id, grant.reference_registration_id,
+                        revoked_by="operator-a", revoked_at=chain.now())
+                    with self.assertRaises(SecretProviderRegistrationError):
+                        verify()
+                verify()
+                missing_old_call_refused.append(True)
+        self.runtime.capture_original_port = check_old_call
+        result = await self.execute_content()
+        self.assertEqual(missing_old_call_refused, [True])
+        self.assertEqual(result["coordinator_status"], "completed")
+        update, = self.runtime.calls[len(self.origin_calls):]
+        predecessor = update.configuration_predecessor
+        self.assertEqual(predecessor.previous, original.products[0])
+        self.assertEqual(predecessor.previous_instances, original.configuration_instances)
+        self.assertEqual(predecessor.current_realization_fingerprint, before["api"])
+        self.assertEqual(update.products[0].product.image, original.products[0].product.image)
+        self.assertEqual(update.authority_deliveries, original.authority_deliveries)
+        grants = {grant.selection.version_id: grant for grant in update.secret_resolution_grants}
+        self.assertEqual(set(grants), {"version-1", "version-2"})
+        self.assertNotEqual(grants["version-1"].authorization_id, grants["version-2"].authorization_id)
+        self.assertNotEqual(self.runtime.containers["api"], before["api"])
+        self.assertEqual({k:v for k,v in self.runtime.containers.items() if k != "api"},
+                         {k:v for k,v in before.items() if k != "api"})
+        old_slots = set(predecessor.previous_instances.instances)
+        new_slots = set(update.configuration_instances.instances)
+        added, = new_slots - old_slots
+        self.assertTrue(old_slots < new_slots)
+        self.assertEqual(added.artifact_id, "feature")
+        await self.advance_selected_update()
 
     async def test_retained_access_replacement_is_bound_to_original_installed_receipts(self):
         from control_plane_kit_core.runtime_effect_observation import (

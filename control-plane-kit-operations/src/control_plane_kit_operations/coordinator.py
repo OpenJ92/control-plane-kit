@@ -574,7 +574,8 @@ class ActivityRealizationContext:
                         or self.plan_record.derivation_profile not in (
                             PlanDerivationProfile.MANAGED_UPDATE_V1,
                             PlanDerivationProfile.RETAINED_IMAGE_INGRESS_V1,
-                            PlanDerivationProfile.RETAINED_IMAGE_DECLARED_CHECKS_V1)
+                            PlanDerivationProfile.RETAINED_IMAGE_DECLARED_CHECKS_V1,
+                            PlanDerivationProfile.RETAINED_CONFIGURATION_DECLARED_CHECKS_V1)
                         or not is_native_connection_operation(self.activity.operation)):
                     raise ValueError
                 CurrentConnectorInstallation.__post_init__(installation)
@@ -1575,7 +1576,8 @@ class ExecutionCoordinator:
             return guarded
         from control_plane_kit_operations.plan_derivation import PlanDerivationProfile
         if (context.plan_record.derivation_profile in (PlanDerivationProfile.MANAGED_HTTP_SAMPLE_BOOTSTRAP_V1,
-                    PlanDerivationProfile.MANAGED_SQL_HTTP_BOOTSTRAP_V1, PlanDerivationProfile.RETAINED_IMAGE_DECLARED_CHECKS_V1)
+                    PlanDerivationProfile.MANAGED_SQL_HTTP_BOOTSTRAP_V1, PlanDerivationProfile.RETAINED_IMAGE_DECLARED_CHECKS_V1,
+                    PlanDerivationProfile.RETAINED_CONFIGURATION_DECLARED_CHECKS_V1)
                 and context.run.status is not ActivityRunStatus.RUNNING):
             return None
         expected = tuple(activity.activity_id for activity in context.plan.activities
@@ -1843,7 +1845,8 @@ class ExecutionCoordinator:
                 PlanDerivationProfile.EXISTING_RUNTIME_BOOTSTRAP_V1,
                 PlanDerivationProfile.MANAGED_UPDATE_V1,
                 PlanDerivationProfile.RETAINED_IMAGE_INGRESS_V1,
-                PlanDerivationProfile.RETAINED_IMAGE_DECLARED_CHECKS_V1):
+                PlanDerivationProfile.RETAINED_IMAGE_DECLARED_CHECKS_V1,
+                PlanDerivationProfile.RETAINED_CONFIGURATION_DECLARED_CHECKS_V1):
             return realization
         resolved = _native_connector_observation(realization)
         workspace = stores.workspaces.get(realization.request.identity.workspace_id)
@@ -3605,7 +3608,8 @@ def _admit_managed_installation_result(context, request, result):
         type(context) is not ActivityRealizationContext
         or context.plan_record.derivation_profile
         not in (PlanDerivationProfile.MANAGED_UPDATE_V1, PlanDerivationProfile.RETAINED_IMAGE_INGRESS_V1,
-            PlanDerivationProfile.RETAINED_IMAGE_DECLARED_CHECKS_V1)
+            PlanDerivationProfile.RETAINED_IMAGE_DECLARED_CHECKS_V1,
+            PlanDerivationProfile.RETAINED_CONFIGURATION_DECLARED_CHECKS_V1)
         or type(request.operation) is not ReconcileNode
         or result.kind is not EffectResultKind.SUCCEEDED
     ):

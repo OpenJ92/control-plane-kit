@@ -792,20 +792,23 @@ def _require_fresh_effect_receiver_permission(stores, request, guard, intent, *,
     from control_plane_kit_operations.plan_derivation import PlanDerivationProfile
     plan, base, _ = original
     predecessor = intent.retained_image_predecessor
-    required = (plan.derivation_profile is PlanDerivationProfile.RETAINED_IMAGE_DECLARED_CHECKS_V1
-        and type(intent.operation) is ReconcileNode)
-    if required != (predecessor is not None):
+    configuration = intent.configuration_predecessor
+    reconcile = type(intent.operation) is ReconcileNode
+    image_required = plan.derivation_profile is PlanDerivationProfile.RETAINED_IMAGE_DECLARED_CHECKS_V1 and reconcile
+    configuration_required = plan.derivation_profile is PlanDerivationProfile.RETAINED_CONFIGURATION_DECLARED_CHECKS_V1 and reconcile
+    if image_required != (predecessor is not None) or configuration_required != (configuration is not None):
         raise ValueError("retained image replacement evidence does not match the approved plan")
-    if required:
+    if image_required or configuration_required:
+        prior_ref = configuration.previous.reference if configuration_required else predecessor.prior_reference
         from control_plane_kit_core.topology import DEFAULT_GRAPH_CODEC
         from control_plane_kit_operations.graph_authoring import product_reference_in_node
         workspace = request.identity.workspace_id
         previous = DEFAULT_GRAPH_CODEC.decode(base.graph_descriptor).node(intent.operation.target.node_id)
-        if (compensation or product_reference_in_node(previous) != predecessor.prior_reference
+        if (compensation or product_reference_in_node(previous) != prior_ref
                 or previous.runtime_authority_deliveries != intent.authority_deliveries):
             raise ValueError("retained image predecessor differs from Current")
         stores.runtime_authorities.get_active_for_update(workspace, intent.authority_ref)
-        for ref in sorted((predecessor.prior_reference, intent.products[0].reference),
+        for ref in sorted({prior_ref, intent.products[0].reference},
                 key=lambda item: item.descriptor_sha256.value):
             stores.registered_products.require_active_for_update(workspace, ref)
         if stores.image_pull_authorities.has_active_for_image(workspace, intent.products[0].product.image):

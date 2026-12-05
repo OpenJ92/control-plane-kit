@@ -134,7 +134,8 @@ def runtime_effect_request_for_context(
         )
     if type(context.activity.operation) in (ObserveManagementBootstrap, ObserveNodeHealth):
         raise InvalidOperationCommand("runtime management execution is unsupported")
-    if (context.plan_record.derivation_profile is PlanDerivationProfile.RETAINED_IMAGE_DECLARED_CHECKS_V1
+    if (context.plan_record.derivation_profile in (PlanDerivationProfile.RETAINED_IMAGE_DECLARED_CHECKS_V1,
+            PlanDerivationProfile.RETAINED_CONFIGURATION_DECLARED_CHECKS_V1)
             and type(context.activity.operation) is ReconcileNode):
         raise InvalidOperationCommand("retained image replacement requires accepted installation evidence")
     intent = _runtime_effect_intent_for_context(context, context.activity)
@@ -214,13 +215,15 @@ def _runtime_effect_intent_for_material(context: _RuntimeEffectMaterial, activit
     products = _products_for_context(context, graph, runtime_id, activity)
     if (context.plan_record.derivation_profile in (
                 PlanDerivationProfile.MANAGED_UPDATE_V1, PlanDerivationProfile.RETAINED_IMAGE_INGRESS_V1,
-                PlanDerivationProfile.RETAINED_IMAGE_DECLARED_CHECKS_V1)
+                PlanDerivationProfile.RETAINED_IMAGE_DECLARED_CHECKS_V1,
+                PlanDerivationProfile.RETAINED_CONFIGURATION_DECLARED_CHECKS_V1)
             and type(operation) is ReconcileNode
             and operation.target.node_id != graph.runtimes[runtime_id].management.gateway_node_id
             and any(value.pull_authority is not None for value in products)):
         # The public-content family excludes application/pull secrets. This
         # selection exists only at lowering, before fresh preparation commits.
-        if context.plan_record.derivation_profile is PlanDerivationProfile.RETAINED_IMAGE_DECLARED_CHECKS_V1:
+        if context.plan_record.derivation_profile in (PlanDerivationProfile.RETAINED_IMAGE_DECLARED_CHECKS_V1,
+            PlanDerivationProfile.RETAINED_CONFIGURATION_DECLARED_CHECKS_V1):
             raise InvalidOperationCommand("retained image replacement requires no image pull authority")
         raise InvalidOperationCommand("managed content update requires no image pull authority")
     return RuntimeEffectIntent(

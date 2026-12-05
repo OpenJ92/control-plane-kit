@@ -407,7 +407,8 @@ class ExecutionAdmissionCommandService:
                 plan.base_graph_id, base_projection_id, plan.desired_graph_id, desired_projection_id)
             if plan.derivation_profile in (PlanDerivationProfile.MANAGED_HTTP_SAMPLE_BOOTSTRAP_V1,
                     PlanDerivationProfile.MANAGED_SQL_HTTP_BOOTSTRAP_V1,
-                    PlanDerivationProfile.RETAINED_IMAGE_DECLARED_CHECKS_V1):
+                    PlanDerivationProfile.RETAINED_IMAGE_DECLARED_CHECKS_V1,
+                    PlanDerivationProfile.RETAINED_CONFIGURATION_DECLARED_CHECKS_V1):
                 from control_plane_kit_operations.http_sample_execution import require_http_sample_plan_support
                 from control_plane_kit_operations.managed_verification_execution import require_managed_verification_plan_support
                 from control_plane_kit_operations.runtime_management_admission import (
@@ -428,7 +429,8 @@ class ExecutionAdmissionCommandService:
                     if runtime_management_execution_is_unsupported(current, desired, plan.plan,
                             registered_products=products, derivation_profile=plan.derivation_profile):
                         raise ValueError
-                    if (plan.derivation_profile is PlanDerivationProfile.RETAINED_IMAGE_DECLARED_CHECKS_V1
+                    if (plan.derivation_profile in (PlanDerivationProfile.RETAINED_IMAGE_DECLARED_CHECKS_V1,
+                            PlanDerivationProfile.RETAINED_CONFIGURATION_DECLARED_CHECKS_V1)
                             and retained_image_has_pull_authority(stores.image_pull_authorities,
                                 command.workspace_id, plan.plan, desired, products)):
                         raise ExecutionAdmissionDenied("retained image replacement requires no image pull authority")

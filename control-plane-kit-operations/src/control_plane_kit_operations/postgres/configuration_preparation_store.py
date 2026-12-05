@@ -233,7 +233,8 @@ class _OrdinaryStartReadBoundsOwner:
         from control_plane_kit_operations.plan_derivation import PlanDerivationProfile
         managed_update = material.plan_record.derivation_profile in (
             PlanDerivationProfile.MANAGED_UPDATE_V1, PlanDerivationProfile.RETAINED_IMAGE_INGRESS_V1,
-            PlanDerivationProfile.RETAINED_IMAGE_DECLARED_CHECKS_V1)
+            PlanDerivationProfile.RETAINED_IMAGE_DECLARED_CHECKS_V1,
+            PlanDerivationProfile.RETAINED_CONFIGURATION_DECLARED_CHECKS_V1)
         # Ordinary initial execution still starts without accepted receiver
         # history. The closed retained-update profiles are the only continuations:
         # its base receivers must already have accepted origins and its new
@@ -620,7 +621,8 @@ class ConfigurationPreparationStore:
             *, prepared_runtime=False):
         if self._ordinary_owner is not None or unit_of_work.stores.configuration_preparation is not self:
             raise _Unavailable
-        if command.intent.retained_image_predecessor is not None and not prepared_runtime:
+        if not prepared_runtime and (command.intent.retained_image_predecessor is not None
+                or command.intent.configuration_predecessor is not None):
             raise _Unavailable
         owner = _OrdinaryStartReadBoundsOwner(unit_of_work, guard, prefix, prepared_runtime=prepared_runtime)
         owner._identity = command.transition.identity
@@ -679,7 +681,7 @@ class ConfigurationPreparationStore:
                       AND jsonb_typeof(payload->'version')='number'
                       AND ((payload->>'version'='1' AND payload->>'derivation_profile'
                             IN ('structural-v1','management-graph-pair-v1','managed-update-v1',
-                                'retained-image-ingress-v1','retained-image-declared-checks-v1'))
+                                'retained-image-ingress-v1','retained-image-declared-checks-v1','retained-configuration-declared-checks-v1'))
                         OR (payload->>'version'='2' AND payload->>'derivation_profile'
                             IN ('configuration-cleanup-v1','configuration-cleanup-v2')))
                     THEN payload->'plan'
@@ -847,21 +849,25 @@ class ConfigurationPreparationStore:
             raise _Unavailable
         observed = acceptance._observed_bindings(receipt, rows, read)
         refs = tuple(binding.ref for binding in observed.bindings)
-        proposed = _propose_configuration(identity, intent, refs)
         from control_plane_kit_operations.plan_derivation import PlanDerivationProfile
-        if material.plan_record.derivation_profile is PlanDerivationProfile.RETAINED_IMAGE_DECLARED_CHECKS_V1:
+        profile = material.plan_record.derivation_profile
+        configuration_change = profile is PlanDerivationProfile.RETAINED_CONFIGURATION_DECLARED_CHECKS_V1
+        proposed = _propose_configuration(identity, intent, refs, allow_new_slots=configuration_change)
+        if configuration_change or profile is PlanDerivationProfile.RETAINED_IMAGE_DECLARED_CHECKS_V1:
             if (type(activity.operation) is not ReconcileNode
                     or (workspace.desired_graph_id, workspace.desired_realized_projection_id, workspace.desired_graph_revision)
                     != (material.plan_record.desired_graph_id, material.plan_record.desired_realized_projection_id,
                         material.plan_record.desired_graph_revision)):
                 raise _Unavailable
             from dataclasses import replace
-            binding = self._retained_image_predecessor(stores, material, base, receipt, observed, proposed, read)
-            proposed = replace(proposed, retained_image_predecessor=binding)
+            binding = self._retained_predecessor(stores, material, base, receipt, observed, proposed, read,
+                configuration_change=configuration_change)
+            proposed = (replace(proposed, configuration_predecessor=binding) if configuration_change
+                else replace(proposed, retained_image_predecessor=binding))
         return proposed, observed.bindings
 
     @staticmethod
-    def _retained_image_predecessor(stores, material, base, receipt, observed, proposed, read):
+    def _retained_predecessor(stores, material, base, receipt, observed, proposed, read, *, configuration_change):
         """Join the accepted configuration source to the same installation's receipts and dispatch."""
         from control_plane_kit_core.configuration_installation import (
             configuration_installation_receipt_for_result, configuration_installation_receipt_for_observation,
@@ -881,7 +887,8 @@ class ConfigurationPreparationStore:
         desired, = proposed.products
         key = desired.runtime_id, desired.node_id
         sources = {binding.source.identity for binding in observed.bindings}
-        if len(sources) != 1 or proposed.configuration_instances.instances != tuple(b.ref for b in observed.bindings):
+        accepted_refs = tuple(b.ref for b in observed.bindings)
+        if len(sources) != 1 or (not configuration_change and proposed.configuration_instances.instances != accepted_refs):
             raise _Unavailable
         identity, = sources
         original = stores.effect_attempt_intents.get(identity)
@@ -892,7 +899,7 @@ class ConfigurationPreparationStore:
         if (record.attempt != attempt or attempt.state.status is not EffectAttemptStatus.SUCCEEDED
                 or fp != attempt.state.request_fingerprint or record.outcome.request_fingerprint != fp
                 or any(b.source.source.request_fingerprint != fp for b in observed.bindings)
-                or old_request.configuration_instances != proposed.configuration_instances
+                or old_request.configuration_instances is None or old_request.configuration_instances.instances != accepted_refs
                 or old_request.authority_ref != proposed.authority_ref
                 or old_request.authority_deliveries != proposed.authority_deliveries):
             raise _Unavailable
@@ -929,11 +936,15 @@ class ConfigurationPreparationStore:
                     or installed[0].original_request_fingerprint != fp
                     or installed[0].outcome_fingerprint != outcome.outcome_fingerprint):
                 raise _Unavailable
-        return RetainedImagePredecessor.for_materials(workspace_id=proposed.source.workspace_id,
-            plan_id=proposed.source.plan_id, base_graph_id=proposed.source.base_graph_id,
-            desired_graph_id=proposed.source.desired_graph_id, authority_ref=proposed.authority_ref,
-            previous=old_request.products[0], desired=desired, prior_request_fingerprint=fp,
-            current_realization_fingerprint=configuration.current_realization_fingerprint)
+        inputs = dict(workspace_id=proposed.source.workspace_id, plan_id=proposed.source.plan_id,
+            base_graph_id=proposed.source.base_graph_id, desired_graph_id=proposed.source.desired_graph_id,
+            authority_ref=proposed.authority_ref, previous=old_request.products[0], desired=desired,
+            prior_request_fingerprint=fp, current_realization_fingerprint=configuration.current_realization_fingerprint)
+        if configuration_change:
+            from control_plane_kit_core.runtime_effects import ConfigurationPredecessor
+            return ConfigurationPredecessor.for_materials(**inputs, previous_instances=old_request.configuration_instances,
+                desired_instances=proposed.configuration_instances)
+        return RetainedImagePredecessor.for_materials(**inputs)
 
     def _node_history(self, ref, read):
         """Discover both indexed sides before proving any source or pairing."""
@@ -1113,7 +1124,7 @@ class ConfigurationPreparationStore:
                 slot = lambda value: (value.workspace_id, value.runtime_id, value.node_id,
                     value.artifact_id, value.target_path, value.media_type, value.file_mode)
                 slot_bindings = tuple(binding for binding in bindings if slot(binding.ref) == slot(ref))
-                if len(slot_bindings) != 1:
+                if len(slot_bindings) != 1 and not (expected.configuration_predecessor is not None and not slot_bindings):
                     raise _Unavailable
                 matching = tuple(binding for binding in bindings if binding.ref == ref)
                 if len(matching) > 1:

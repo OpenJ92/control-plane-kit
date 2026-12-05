@@ -33,7 +33,7 @@ from control_plane_kit_core.runtime_effects import (
     RuntimeEffectContractError,
     RuntimeEffectKind,
     RuntimeProductMaterial,
-    RetainedImagePredecessor,
+    RetainedImagePredecessor, ConfigurationPredecessor,
 )
 from control_plane_kit_core.types import RuntimeKind
 from control_plane_kit_operations.records import (
@@ -146,7 +146,7 @@ def _decode_runtime_effect_intent(document: bytes) -> RuntimeEffectIntent:
                 "operation": {**operation_descriptor},
                 "products": [*product_descriptors],
                 **extra,
-                } if not source_extra and extra.keys() <= {"configuration_instances", "retained_image_predecessor"}:
+                } if not source_extra and extra.keys() <= {"configuration_instances", "retained_image_predecessor", "configuration_predecessor"}:
                     intent = RuntimeEffectIntent(
                     kind=RuntimeEffectKind(kind),
                     runtime_kind=RuntimeKind(runtime_kind),
@@ -185,6 +185,8 @@ def _decode_runtime_effect_intent(document: bytes) -> RuntimeEffectIntent:
                             for item in product_descriptors
                         ],
                     ),
+                    configuration_predecessor=(ConfigurationPredecessor.from_descriptor(extra["configuration_predecessor"])
+                        if "configuration_predecessor" in extra else None),
                     retained_image_predecessor=(RetainedImagePredecessor.from_descriptor(extra["retained_image_predecessor"])
                         if "retained_image_predecessor" in extra else None),
                     configuration_instances=(

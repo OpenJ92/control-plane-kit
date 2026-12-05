@@ -83,7 +83,8 @@ def load_http_sample_route(stores, *, workspace_id, plan, node_id, support):
 def requires_http_sample_execution(plan):
     if plan.derivation_profile is PlanDerivationProfile.MANAGED_HTTP_SAMPLE_BOOTSTRAP_V1:
         return True
-    return (plan.derivation_profile is PlanDerivationProfile.RETAINED_IMAGE_DECLARED_CHECKS_V1
+    return (plan.derivation_profile in (PlanDerivationProfile.RETAINED_IMAGE_DECLARED_CHECKS_V1,
+            PlanDerivationProfile.RETAINED_CONFIGURATION_DECLARED_CHECKS_V1)
         and any(type(activity.operation) is WaitForHealthy for activity in plan.plan.activities))
 
 
@@ -96,7 +97,8 @@ def require_http_sample_plan_support(*, workspace_id, plan, current, desired, pr
     graph = DEFAULT_GRAPH_CODEC.decode(desired.graph_descriptor)
     starts = tuple(activity.operation.target.runtime_id for activity in plan.plan.activities
         if type(activity.operation) is StartRuntime)
-    retained = plan.derivation_profile is PlanDerivationProfile.RETAINED_IMAGE_DECLARED_CHECKS_V1
+    retained = plan.derivation_profile in (PlanDerivationProfile.RETAINED_IMAGE_DECLARED_CHECKS_V1,
+            PlanDerivationProfile.RETAINED_CONFIGURATION_DECLARED_CHECKS_V1)
     replacements = tuple(activity.operation.target.node_id for activity in plan.plan.activities
         if type(activity.operation) is ReconcileNode)
     for identity in starts:

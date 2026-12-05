@@ -125,6 +125,16 @@ def runtime_management_plan_profile(
                         and not runtime_management_planning_is_unsupported(transition, registered_products=registered_products)):
                     return PlanDerivationProfile.EXISTING_RUNTIME_BOOTSTRAP_V1
                 return None
+        config_runtime = _managed_content_runtime(before, after)
+        if config_runtime is not None:
+            profile = PlanDerivationProfile.RETAINED_CONFIGURATION_DECLARED_CHECKS_V1
+            candidate = derive_activity_plan(transition, profile=profile)
+            if candidate.activities and candidate.ready_for_execution:
+                if (_registered_configuration_successor(before, after, candidate, registered_products)
+                        and not runtime_management_planning_is_unsupported(
+                            transition, registered_products=registered_products)):
+                    return profile
+                return None
         if _managed_image_nodes(before, after):
             recognized = False
             for profile in (PlanDerivationProfile.RETAINED_IMAGE_INGRESS_V1,
@@ -226,7 +236,8 @@ def runtime_management_execution_is_unsupported(
     # This closed recorded profile cannot inherit legacy no-management/empty exemptions.
     # Revalidate its own compiler, never the fresh-preparation profile selector.
     if derivation_profile in (PlanDerivationProfile.RETAINED_IMAGE_INGRESS_V1,
-            PlanDerivationProfile.RETAINED_IMAGE_DECLARED_CHECKS_V1):
+            PlanDerivationProfile.RETAINED_IMAGE_DECLARED_CHECKS_V1,
+            PlanDerivationProfile.RETAINED_CONFIGURATION_DECLARED_CHECKS_V1):
         if plan is None:
             return True
         validated_current = validate_graph(current, codec=codec)
@@ -235,11 +246,13 @@ def runtime_management_execution_is_unsupported(
             return True
         transition = Deploy(validated_current, validated_desired)
         canonical = derive_activity_plan(transition, profile=derivation_profile)
-        return (type(transition) is not UpdateDeployment
-            or not canonical.activities or not canonical.ready_for_execution
-            or plan != canonical
-            or not _registered_retained_image_shape(current, desired, registered_products,
-                declared_checks=derivation_profile is PlanDerivationProfile.RETAINED_IMAGE_DECLARED_CHECKS_V1))
+        if (type(transition) is not UpdateDeployment or not canonical.activities
+                or not canonical.ready_for_execution or plan != canonical):
+            return True
+        if derivation_profile is PlanDerivationProfile.RETAINED_CONFIGURATION_DECLARED_CHECKS_V1:
+            return not _registered_configuration_successor(current, desired, plan, registered_products)
+        return not _registered_retained_image_shape(current, desired, registered_products,
+            declared_checks=derivation_profile is PlanDerivationProfile.RETAINED_IMAGE_DECLARED_CHECKS_V1)
     registered_management = any(
         product.reference in references
         and (
@@ -544,6 +557,32 @@ def retained_image_has_pull_authority(pull_store, workspace_id, plan, desired, r
     return pull_store.has_active_for_image(workspace_id, product.descriptor_document.product.image)
 
 
+def _registered_configuration_successor(current, desired, plan, registered_products):
+    """Verify the registered full contract on both sides of an eligible graph delta."""
+    target, = (a.operation.target.node_id for a in plan.activities if type(a.operation) is ReconcileNode)
+    before, after = current.node(target), desired.node(target)
+    old, new = (_selected_product(node, registered_products) for node in (before, after))
+    if old is None or new is None:
+        return False
+    previous, successor = (registered.descriptor_document.product for registered in (old, new))
+    left, right = previous.runtime_contract, successor.runtime_contract
+    if (before.metadata.get("oci_image") != previous.image.execution_reference
+            or after.metadata.get("oci_image") != successor.image.execution_reference
+            or replace(successor, identity=previous.identity, runtime_contract=left) != previous):
+        return False
+    # Preserve old defaults, requirements, and all other declaration fields.
+    # Only a graph-authored addition may account for a new registered slot.
+    if (not set(left.configuration_artifacts) <= set(right.configuration_artifacts)
+            or not set(left.configuration_requirements) <= set(right.configuration_requirements)
+            or not set(left.public_environment) <= set(right.public_environment)
+            or replace(right, configuration_artifacts=left.configuration_artifacts,
+                configuration_requirements=left.configuration_requirements,
+                public_environment=left.public_environment) != left):
+        return False
+    return _managed_retained_participants_are_exact(
+        current, desired, after.runtime_id, registered_products, declared_checks=True)
+
+
 def _registered_retained_image_shape(current, desired, registered_products, *, declared_checks=False):
     """Bind the separate Core image relation to exact active full-contract truth."""
     try:
@@ -734,7 +773,7 @@ def _node_matches_product(node, product: RegisteredProduct) -> bool:
     contract = product.descriptor_document.product.runtime_contract
     return (
         node.sockets == contract.sockets
-        and node.public_environment == contract.public_environment
+        and frozenset(node.public_environment) == frozenset(contract.public_environment)
         and node.lifecycle == contract.lifecycle
         and set(node.block_spec.capabilities) == set(contract.capabilities)
         and node.block_spec.verification == contract.verification

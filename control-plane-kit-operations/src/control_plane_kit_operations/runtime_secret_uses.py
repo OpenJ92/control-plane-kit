@@ -6,6 +6,7 @@ from control_plane_kit_core.planning import (StartNode, ReconcileNode, StopNode,
 from control_plane_kit_core.runtime_effects import RuntimeEffectKind, RuntimeEffectRequest
 from control_plane_kit_core.runtime_effect_observation import runtime_effect_intent_for_request, runtime_effect_intent_fingerprint
 from control_plane_kit_core.secret_installation import secret_material_selection_fingerprint
+from control_plane_kit_core.secret_version_grants import secret_material_commitment
 from control_plane_kit_core.secret_selections import SecretVersionSelection
 from control_plane_kit_core.secrets import SecretReference, SecretUseIntent
 from control_plane_kit_core.verification import PostgresQueryCheck
@@ -44,9 +45,15 @@ def secret_authorization_command(request, use, *, actor_subject, requested_at, a
     if type(use) is SecretVersionSelection:
         if probe_id is not None:
             raise InvalidOperationCommand("consumer version cannot carry a probe identity")
+        selection_fingerprint = secret_material_selection_fingerprint(request)
+        predecessor = request.configuration_predecessor
+        if predecessor is not None and use not in request.products[0].secret_selections:
+            if use not in predecessor.previous.secret_selections:
+                raise InvalidOperationCommand("consumer version is absent from the approved replacement")
+            selection_fingerprint = secret_material_commitment(request.source.workspace_id, predecessor.previous)
         values.update(selection=use,
             request_fingerprint=runtime_effect_intent_fingerprint(runtime_effect_intent_for_request(request)),
-            selection_fingerprint=secret_material_selection_fingerprint(request))
+            selection_fingerprint=selection_fingerprint)
         return AuthorizeSecretVersionUse(**values, correlation_id=secret_version_use_correlation_for(**values),
             requested_at=requested_at, actor_scopes=actor_scopes)
     values.update(reference=use.reference, intent=use.intent, probe_id=probe_id)
@@ -67,6 +74,8 @@ def required_secret_uses_for_runtime_effect(
     cleanup = type(request.operation) in (StopNode, RemoveNodeResource, StopRuntime,
         RemoveRuntimeResource, RemoveSocketConnection, CleanupConfigurationInstances)
     uses: set[OperationalSecretUse | SecretVersionSelection] = set()
+    if request.configuration_predecessor is not None:
+        uses.update(request.configuration_predecessor.previous.secret_selections)
     for material in request.products:
         contract = material.product.runtime_contract
         if type(request.operation) in (StartNode, ReconcileNode):
@@ -127,6 +136,8 @@ def required_prepared_runtime_secret_uses(request, authority):
         return required_secret_uses_for_runtime_effect(request, authority)
     request.__post_init__()
     uses = set()
+    if request.configuration_predecessor is not None:
+        uses.update(request.configuration_predecessor.previous.secret_selections)
     for material in request.products:
         for selection in material.secret_selections:
             if type(selection) is not SecretVersionSelection:
