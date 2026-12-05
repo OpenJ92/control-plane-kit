@@ -1196,9 +1196,33 @@ class ExecutionCoordinator:
             fold = FoldEffectAttempt(start.request_id, effect_outcome_transition(outcome), execution.authority,
                 execution.fence, failure=effect_outcome_failure(outcome), outcome=outcome)
             self._fold_service.execute_handoff(fold, bound)
-            observed = self._classify_current(self._load_context(execution), 1)
+            observed = self._classify_health_reobservation(command, realization)
             self._complete_command(execution, observed, provenance)
             return observed
+
+    def _classify_health_reobservation(self, command, realization):
+        """Classify the folded journal; preparing another effect is a separate command."""
+        from .execution_invocation_service import _capture_invocation_limit
+        from .postgres.configuration_evidence import _joined_read
+
+        execution = command.execution
+        with self._unit_of_work_factory() as uow, _capture_invocation_limit(), _joined_read(uow.stores.connection):
+            stores = uow.stores
+            stores.graphs.lock_receiver_lifecycle(command.context.workspace_id)
+            request, run = _locked_request_and_run(stores, execution)
+            decision = self._permission_policy.evaluate_in_unit_of_work(
+                uow, command.context, required_scopes=SIGNED_CHECK_SCOPES)
+            if not decision.allowed:
+                raise ExecutionCoordinatorDenied("current worker authorization is required")
+            (plan, _, _), events, _ = stores.configuration_preparation._snapshot(request, run)
+            if request.identity != realization.request.identity or plan != realization.plan_record:
+                raise ExecutionCoordinatorConflict("health observation plan changed after fold")
+            lease = stores.execution.observe_request_lease_for_update(request.identity.request_id)
+            if lease.expired or lease.request != request:
+                raise ExecutionCoordinatorDenied("health observation lease expired")
+            projection = project_activity_journal(plan.plan, activity_journal_events(events))
+            schedule = derive_schedule(plan.plan, projection.state)
+        return self._classify_journal(run, projection, schedule, execution.authority, execution.fence, 1)
 
     def _admit_health_reobservation(self, command, authorization_id, provenance):
         from .health_reobservation import load_health_reobservation, validate_health_reobservation
@@ -2810,7 +2834,10 @@ class ExecutionCoordinator:
         if type(context) is _ConfigurationReplayContext:
             return ExecutionCoordinatorResult(context.run, CoordinatorStatus.IN_FLIGHT,
                 effects_attempted, context.original.identity.activity_id)
-        run = context.run
+        return self._classify_journal(context.run, context.projection, context.schedule,
+            context.authority, context.fence, effects_attempted)
+
+    def _classify_journal(self, run, projection, schedule, authority, fence, effects_attempted):
         if run.status is ActivityRunStatus.CLAIMED:
             raise ExecutionCoordinatorConflict("activity run must be started")
         if run.status is ActivityRunStatus.PAUSED:
@@ -2844,16 +2871,16 @@ class ExecutionCoordinator:
                 effects_attempted,
             )
 
-        if context.projection.uncertain:
+        if projection.uncertain:
             return ExecutionCoordinatorResult(
                 run,
                 CoordinatorStatus.UNCERTAIN,
                 effects_attempted,
-                activity_id=context.projection.uncertain[0].activity_id,
+                activity_id=projection.uncertain[0].activity_id,
             )
-        if context.schedule.failed:
+        if schedule.failed:
             failed_activity_ids = [
-                value.activity_id.value for value in context.schedule.failed
+                value.activity_id.value for value in schedule.failed
             ]
             failure_details = (
                 {"activity_id": failed_activity_ids[0]}
@@ -2870,8 +2897,8 @@ class ExecutionCoordinator:
                 result = self._lifecycle.execute(
                     FailActivityRun(
                         run.run_id,
-                        context.authority,
-                        context.fence,
+                        authority,
+                        fence,
                         IdempotencyKey(f"coordinator:{run.run_id}:fail"),
                         failure,
                     )
@@ -2884,19 +2911,19 @@ class ExecutionCoordinator:
                 CoordinatorStatus.FAILED,
                 effects_attempted,
             )
-        if context.schedule.running:
+        if schedule.running:
             return ExecutionCoordinatorResult(
                 run,
                 CoordinatorStatus.IN_FLIGHT,
                 effects_attempted,
-                activity_id=context.schedule.running[0].activity_id.value,
+                activity_id=schedule.running[0].activity_id.value,
             )
-        if context.schedule.successful:
+        if schedule.successful:
             result = self._lifecycle.execute(
                 CompleteActivityRun(
                     run.run_id,
-                    context.authority,
-                    context.fence,
+                    authority,
+                    fence,
                     IdempotencyKey(f"coordinator:{run.run_id}:complete"),
                     BoundedEvidence.from_mapping({"result": "all-activities-succeeded"}),
                 )
@@ -2906,14 +2933,14 @@ class ExecutionCoordinator:
                 CoordinatorStatus.COMPLETED,
                 effects_attempted,
             )
-        if context.schedule.ready:
+        if schedule.ready:
             return ExecutionCoordinatorResult(
                 run,
                 CoordinatorStatus.PROGRESSED,
                 effects_attempted,
-                activity_id=context.schedule.ready[0].activity_id.value,
+                activity_id=schedule.ready[0].activity_id.value,
             )
-        if context.schedule.blocked or context.schedule.waiting:
+        if schedule.blocked or schedule.waiting:
             return ExecutionCoordinatorResult(
                 run,
                 CoordinatorStatus.BLOCKED,
