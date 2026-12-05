@@ -6,7 +6,7 @@ import hashlib
 import json
 from collections import Counter
 from dataclasses import dataclass, field
-from typing import Any, Callable, Mapping
+from typing import TYPE_CHECKING, Any, Callable, Mapping
 
 from control_plane_kit_core.operations import EffectAttemptIdentity, RunId
 from control_plane_kit_core.operations.lifecycle import (
@@ -45,6 +45,10 @@ from control_plane_kit_operations.workflows import (
 )
 
 
+if TYPE_CHECKING:
+    from control_plane_kit_operations.competing_execution_retirement import CurrentPublicationBlocker
+
+
 class CurrentGraphAdvancementError(RuntimeError):
     """Base error for guarded current-graph advancement."""
 
@@ -79,6 +83,7 @@ class CurrentGraphAdvancementFailure:
     run_id: str
     plan_id: str
     idempotency_key: str
+    blocker: CurrentPublicationBlocker | None = None
 
     def __post_init__(self):
         if type(self.stage) is not str or type(self.reason) is not str or self.stage not in {
@@ -91,17 +96,28 @@ class CurrentGraphAdvancementFailure:
                     or any(ord(character) < 32 or ord(character) == 127 for character in value)):
                 raise ValueError("advancement diagnostic correlation is invalid")
 
+        if self.blocker is not None:
+            from control_plane_kit_operations.competing_execution_retirement import CurrentPublicationBlocker
+            if (type(self.blocker) is not CurrentPublicationBlocker or self.stage != "publication"
+                    or self.reason != "conflict" or self.blocker.run_id == self.run_id):
+                raise ValueError("invalid publication blocker context")
+            self.blocker.__post_init__()
+
     def descriptor(self):
         self.__post_init__()
-        return {"stage": self.stage, "reason": self.reason, "acceptance": "unverified",
+        result = {"stage": self.stage, "reason": self.reason, "acceptance": "unverified",
             "correlation": {"workspace_id": self.workspace_id, "run_id": self.run_id,
                 "plan_id": self.plan_id, "idempotency_key": self.idempotency_key}}
+        if self.blocker is not None:
+            result["blocker"] = self.blocker.descriptor()
+        return result
 
 
 @dataclass
 class _AdvancementProgress:
     stage: str = "preconditions"
     workspace_bound: bool = False
+    blocker: CurrentPublicationBlocker | None = None
     exiting: bool = False
     body_error: Exception | None = field(default=None, repr=False)
 
@@ -349,7 +365,8 @@ class CurrentGraphAdvancementCommandService:
             diagnostic = None
             try:
                 diagnostic = CurrentGraphAdvancementFailure(stage, reason,
-                    command.workspace_id, command.run_id, command.plan_id, command.idempotency_key.value)
+                    command.workspace_id, command.run_id, command.plan_id, command.idempotency_key.value,
+                    blocker=progress.blocker if (stage, reason) == ("publication", "conflict") else None)
             except Exception:
                 # Reporting must never replace an unrepresentable original failure.
                 pass
@@ -540,7 +557,14 @@ class CurrentGraphAdvancementCommandService:
             action = history._add_advancement_action(action, prepared)
             stores.configuration_acceptance._insert(prepared)
             stores.configuration_acceptance._insert_transfers(prepared)
-            _finish_receiver_advancement(stores, request, run, guard, receiver_truth, action, advanced)
+            from control_plane_kit_operations.competing_execution_retirement import PublicationClosureConflict
+            try:
+                closures = _finish_receiver_advancement(stores, request, run, guard, receiver_truth, action, advanced)
+            except PublicationClosureConflict as error:
+                progress.blocker = error.blocker
+                raise CurrentGraphAdvancementConflict(str(error)) from error
+            for closure in closures:
+                history.add_action(closure)
         unit_of_work.commit()
         return _result(event, action)
 
@@ -582,11 +606,14 @@ def _prepare_receiver_advancement(stores, workspace, request, run, guard, curren
 
 def _finish_receiver_advancement(stores, request, run, guard, prepared, action, advanced):
     if prepared is None:
-        return
+        return ()
     from dataclasses import replace
     from control_plane_kit_core.planning import RemoveNodeResource, RemoveRuntimeResource
     from control_plane_kit_operations.receiver_lifecycle import (
         _retained_receiver_material, _receiver_sources,
+    )
+    from control_plane_kit_operations.competing_execution_retirement import (
+        PublicationClosureConflict, account_publication_history,
     )
     from control_plane_kit_operations.receiver_execution_scopes import classify_receiver_scope_evidence
     before, after, origins, scopes, original, derived, _ = prepared
@@ -595,9 +622,9 @@ def _finish_receiver_advancement(stores, request, run, guard, prepared, action, 
         # Read the REAL tentative receipt through unchanged bounded accounting.
         # Every prior/other run remains visible; there is no own-run exclusion.
         evidence = stores.execution.receiver_scope_evidence(request.identity.workspace_id, scopes, guard)
-        if classify_receiver_scope_evidence(evidence).disposition not in (
-                "nonconflicting", "requires-fresh-gate-closure"):
-            raise ValueError("conflicting receiver history")
+        initial = classify_receiver_scope_evidence(evidence)
+        if initial.disposition not in ("nonconflicting", "requires-fresh-gate-closure", "conflict"):
+            raise CurrentGraphAdvancementConflict("receiver history is incomplete")
         if (stores.execution.get_request(request.identity.request_id) != request
                 or stores.execution.get_run(run.run_id) != run
                 or stores.workspaces.get(request.identity.workspace_id) != advanced
@@ -645,11 +672,15 @@ def _finish_receiver_advancement(stores, request, run, guard, prepared, action, 
                        for key, value in expected_origins.items())):
             raise ValueError("receiver witnesses changed")
         final_evidence = stores.execution.receiver_scope_evidence(request.identity.workspace_id, scopes, guard)
-        if classify_receiver_scope_evidence(final_evidence).disposition not in (
-                "nonconflicting", "requires-fresh-gate-closure"):
-            raise ValueError("receiver final history changed")
+        final = classify_receiver_scope_evidence(final_evidence)
+        if final != initial or (final.disposition == "conflict" and final_evidence != evidence):
+            raise CurrentGraphAdvancementConflict("receiver history changed during publication")
         _validate_advancing_receiver_material(request, run, original, derived, final_evidence)
-        return
+        if final.disposition == "conflict":
+            return account_publication_history(stores, final_evidence, request, run, action, final)
+        return ()
+    except PublicationClosureConflict:
+        raise
     except (ValueError, TypeError, KeyError, AttributeError):
         pass
     raise CurrentGraphAdvancementConflict("receiver advancement evidence is unavailable")

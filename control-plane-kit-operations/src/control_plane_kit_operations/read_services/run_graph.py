@@ -104,6 +104,13 @@ class _Invocation:
 
 
 @dataclass(frozen=True, slots=True)
+class _PublicationClosure:
+    reason: str
+    superseding_run_id: str
+    publication_action_id: str
+
+
+@dataclass(frozen=True, slots=True)
 class RunGraph:
     workspace_id: str
     run_id: str
@@ -120,12 +127,14 @@ class RunGraph:
     attempts: tuple[_Attempt, ...]
     commands: tuple[_Command, ...]
     invocations: tuple[_Invocation, ...]
+    publication_closure: _PublicationClosure | None = None
 
     def descriptor(self):
         return {
             "workspace_id": self.workspace_id, "run_id": self.run_id,
             "request_id": self.request_id, "plan_id": self.plan_id,
             "approval_request_id": self.approval_request_id, "approval_decision_id": self.approval_decision_id,
+            **({"publication_closure": asdict(self.publication_closure)} if self.publication_closure else {}),
             "run_status": self.run_status, "snapshot_at": self.snapshot_at,
             "last_event_ordinal": self.last_event_ordinal, "activity_id": self.activity_id,
             "claim": asdict(self.claim) if self.claim is not None else None,

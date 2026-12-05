@@ -498,7 +498,7 @@ class ManagedApplicationFixture(unittest.IsolatedAsyncioTestCase):
                 return candidate
         self.fail("bounded authored hostnames did not provide native-before-PATH fixture ordering")
 
-    def application(self, *, runtime_registration=None, permission_policy=None):
+    def application(self, *, runtime_registration=None, permission_policy=None, health_registration=None):
         uow = self.unit_of_work
         lifecycle = RunLifecycleCommandService(uow, clock=now, id_factory=self.ids["lifecycle"])
         fold = EffectAttemptFoldService(uow, id_factory=self.ids["effect-fold"])
@@ -559,7 +559,8 @@ class ManagedApplicationFixture(unittest.IsolatedAsyncioTestCase):
             start_service=EffectAttemptStartService(uow, id_factory=self.ids["effect-start"],
                 health_receiver_decoders=self.registry, permission_policy=permission_policy), fold_service=fold,
             reconciliation_service=EffectAttemptReconciliationService(uow, ForbiddenRecovery(), fold),
-            clock=now, id_factory=self.ids["execution"], managed_health=self.health, permission_policy=permission_policy,
+            clock=now, id_factory=self.ids["execution"], permission_policy=permission_policy,
+            managed_health=self.health if health_registration is None else health_registration,
             invocation_service=(ExecutionInvocationService(uow, permission_policy=permission_policy, clock=now,
                 health_receiver_decoders=self.registry) if permission_policy is not None else None),
             health_signing_authority=HealthSigningAuthorityReloadService(uow,
