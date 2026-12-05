@@ -185,7 +185,7 @@
       "writer": "lifecycle.py:RunLifecycleCommandService._transition",
       "source": "lifecycle.py",
       "roles": ["command-identity", "session-lifecycle", "dependent-truth", "action-ordinal"],
-      "session_rule": "requires OPEN after lock; immutable run and request linkage may locate the session before locking. Any eligible competitor closures immediately follow the advancement action in the same session and commit with the pointer change."
+      "session_rule": "requires OPEN after lock; immutable run and request linkage may locate the session before locking."
     },
     {
       "command": "record-recovery-decision",
