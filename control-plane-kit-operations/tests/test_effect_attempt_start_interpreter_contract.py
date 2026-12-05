@@ -123,11 +123,15 @@ EXACT_START_IMPORT_SURFACE = (
 EXACT_START_CALL_SURFACE = (
     architecture_testing.ResolvedCallTarget("_bounded_command_text"),
     architecture_testing.ResolvedCallTarget("_valid_start_command"),
+    architecture_testing.ResolvedCallTarget("_valid_start_command"),
     architecture_testing.ResolvedCallTarget("_valid_start_transition"),
     architecture_testing.ResolvedCallTarget("any"),
     architecture_testing.ResolvedCallTarget("any"),
     architecture_testing.ResolvedCallTarget("any"),
     architecture_testing.ResolvedCallTarget("any"),
+    architecture_testing.ResolvedCallTarget(
+        "control_plane_kit_core.operations.EffectAttemptIdentity"
+    ),
     architecture_testing.ResolvedCallTarget(
         "control_plane_kit_core.operations.EffectAttemptIdentity"
     ),
@@ -155,6 +159,10 @@ EXACT_START_CALL_SURFACE = (
     architecture_testing.ResolvedCallTarget(
         "control_plane_kit_operations.workflows.InvalidOperationCommand"
     ),
+    architecture_testing.ResolvedCallTarget(
+        "control_plane_kit_operations.workflows.InvalidOperationCommand"
+    ),
+    architecture_testing.ResolvedCallTarget("dataclasses.dataclass"),
     architecture_testing.ResolvedCallTarget("dataclasses.dataclass"),
     architecture_testing.ResolvedCallTarget("dataclasses.dataclass"),
     architecture_testing.ResolvedCallTarget("dataclasses.dataclass"),
