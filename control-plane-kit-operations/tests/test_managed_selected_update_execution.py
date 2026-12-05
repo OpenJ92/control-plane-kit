@@ -574,16 +574,27 @@ class ManagedSelectedUpdateExecutionTests(LifecycleLockFixture, chain.ManagedApp
         await self.invoke("command.run.start", ControlPlaneServiceRole.EXECUTION, path=later_run,
             principal=self.worker, payload={"claim_generation": claimed["claim_generation"], "idempotency_key": "start-later"})
         from control_plane_kit_core.planning.management_observations import ObserveManagementBootstrap, ObserveNodeHealth
+        from tests.test_postgres_coordinator_permissions import _ControlledInvocationHealth
         self.health.responses.append(chain.NativeConnectionOutcome.CONNECTED)
+        health = _ControlledInvocationHealth(self, self.health)
+        app = self.application(permission_policy=self.policy, health_registration=
+            operations.ManagedHealthAdapterRegistration(health, "cpk.semantic-invocations.v1"))
+        observation_app = replace(app, authority_mode="dynamic", workspace_context_resolver=
+            operations.WorkspaceContextResolver(self.unit_of_work, installation_id=self.installation))
         completed = []
         for number, activity in enumerate(self.record.plan.activities):
             if type(activity.operation) not in (ObserveManagementBootstrap, ObserveNodeHealth):
                 break
-            await self.invoke("command.deployment.execute", ControlPlaneServiceRole.EXECUTION, path=later_run,
-                principal=self.worker, payload={"claim_generation": claimed["claim_generation"],
-                "max_effects": 1, "idempotency_key": f"observe-later-{number}"})
+            result = await self.invoke("command.deployment.execute", ControlPlaneServiceRole.EXECUTION,
+                path=later_run, principal=self.worker, app=observation_app,
+                payload={"claim_generation": claimed["claim_generation"],
+                         "max_effects": 1, "idempotency_key": f"observe-later-{number}"})
+            self.assertEqual(result["coordinator_status"], "progressed")
             completed.append(activity.activity_id.value)
         self.assertTrue(completed)
+        self.assertEqual(len(health.final_calls), 2)
+        self.assertEqual(len(health.preparation_calls), 4)
+
         def binding(stores, run_id):
             run = stores.execution.get_run(run_id)
             request = stores.execution.get_request(run.admission.request_id)
