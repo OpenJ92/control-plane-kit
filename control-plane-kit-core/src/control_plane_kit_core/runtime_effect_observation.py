@@ -36,6 +36,8 @@ from control_plane_kit_core.runtime_effects import (
     RuntimeKind,
     RuntimeProductMaterial,
     RetainedImagePredecessor,
+    ConfigurationPredecessor,
+    _validate_configuration_predecessor,
     _validate_retained_image_predecessor,
     activity_operation_descriptor,
     _validate_runtime_authority_recipient,
@@ -114,6 +116,7 @@ class RuntimeEffectIntent:
     products: tuple[RuntimeProductMaterial, ...]
     configuration_instances: ConfigurationInstanceSelection | None = None
     retained_image_predecessor: RetainedImagePredecessor | None = None
+    configuration_predecessor: ConfigurationPredecessor | None = None
 
     def __post_init__(self) -> None:
         if type(self.kind) is not RuntimeEffectKind:
@@ -155,11 +158,15 @@ class RuntimeEffectIntent:
         )
         _validate_selected_target_material(self.operation, self.products)
         _validate_retained_image_predecessor(self)
+        _validate_configuration_predecessor(self)
 
     def descriptor(self) -> dict[str, object]:
         _validate_selected_target_material(self.operation, self.products)
         _validate_retained_image_predecessor(self)
+        _validate_configuration_predecessor(self)
         return {
+            **({"configuration_predecessor": self.configuration_predecessor.descriptor()}
+               if self.configuration_predecessor is not None else {}),
             **({"retained_image_predecessor": self.retained_image_predecessor.descriptor()}
                if self.retained_image_predecessor is not None else {}),
             **({"configuration_instances": ConfigurationInstanceSelectionCodec().encode(self.configuration_instances)}
@@ -213,6 +220,7 @@ def runtime_effect_intent_for_request(
         products=request.products,
         configuration_instances=request.configuration_instances,
         retained_image_predecessor=request.retained_image_predecessor,
+        configuration_predecessor=request.configuration_predecessor,
     )
 
 
@@ -254,6 +262,7 @@ def runtime_effect_request_for_intent(
         products=intent.products,
         configuration_instances=intent.configuration_instances,
         retained_image_predecessor=intent.retained_image_predecessor,
+        configuration_predecessor=intent.configuration_predecessor,
     )
 
 

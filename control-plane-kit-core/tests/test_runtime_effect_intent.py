@@ -764,6 +764,7 @@ class RuntimeEffectIntentTests(unittest.TestCase):
                 ("products", True),
                 ("configuration_instances", True),
                 ("retained_image_predecessor", True),
+                ("configuration_predecessor", True),
             ),
         )
         self.assertTrue(language.RuntimeEffectIntentSource.__dataclass_params__.frozen)

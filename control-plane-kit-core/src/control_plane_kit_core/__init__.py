@@ -349,6 +349,7 @@ from control_plane_kit_core.runtime_effects import (
     RuntimeEffectFailure,
     RuntimeEffectKind,
     RetainedImagePredecessor,
+    ConfigurationPredecessor,
     RuntimeEffectRequest,
     RuntimeEffectResult,
     RuntimeEffectSource,
@@ -635,6 +636,7 @@ __all__ = [
     "RuntimeEffectFailure",
     "RuntimeEffectKind",
     "RetainedImagePredecessor",
+    "ConfigurationPredecessor",
     "RuntimeEffectRequest",
     "RuntimeEffectResult",
     "RuntimeEffectSource",
@@ -818,7 +820,7 @@ from control_plane_kit_core.planning.management_compiler import (
     compile_managed_verification_bootstrap_activity_plan,
     compile_existing_runtime_bootstrap_activity_plan,
     compile_managed_update_activity_plan, compile_retained_image_ingress_activity_plan,
-    compile_retained_image_declared_checks_activity_plan,
+    compile_retained_image_declared_checks_activity_plan, compile_retained_configuration_declared_checks_activity_plan,
     resolve_management_observation,
 )
 
@@ -829,6 +831,7 @@ __all__ += [
     "compile_graph_activity_plan", "compile_http_sample_bootstrap_activity_plan", "compile_managed_update_activity_plan",
     "compile_managed_verification_bootstrap_activity_plan",
     "compile_retained_image_ingress_activity_plan", "compile_retained_image_declared_checks_activity_plan",
+    "compile_retained_configuration_declared_checks_activity_plan",
     "compile_existing_runtime_bootstrap_activity_plan",
     "resolve_management_observation",
 ]
