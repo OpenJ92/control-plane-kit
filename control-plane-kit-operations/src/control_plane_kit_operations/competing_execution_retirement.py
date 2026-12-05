@@ -143,8 +143,8 @@ class CompetingExecutionRetirementService:
             if (second.claim is None or observation.request != second or not observation.expired
                     or first.claim is None or original_observation.request != first or not original_observation.expired):
                 raise ValueError("execution worker is active or its lease changed")
-            allowed = [item.activity_id.value for item in second_plan.plan.activities
-                       if type(item.operation) in (ObserveManagementBootstrap, ObserveNodeHealth)]
+            allowed = {item.activity_id.value: item.operation for item in second_plan.plan.activities
+                       if type(item.operation) in (ObserveManagementBootstrap, ObserveNodeHealth)}
             from control_plane_kit_operations.postgres.competing_execution import validate_retirement_evidence
             validate_retirement_evidence(stores.connection, original, later, allowed)
             prior = second.claim.fence
@@ -247,8 +247,8 @@ def _account_competitor(stores, candidate, winners, accepted, successful_run, ac
                 or retirement["original_decision_id"] != winner.approval_decision_id
                 or retirement["later_decision_id"] != decision.decision_id):
             raise ValueError("retirement does not cover this execution")
-        observations = [item.activity_id.value for item in plan.plan.activities
-                        if type(item.operation) in (ObserveManagementBootstrap, ObserveNodeHealth)]
+        observations = {item.activity_id.value: item.operation for item in plan.plan.activities
+                        if type(item.operation) in (ObserveManagementBootstrap, ObserveNodeHealth)}
         validate_observation_history(stores.connection, later, observations)
         reason = "retired-observations"
         fence_worker, generation = retirement["retired_worker_id"], retirement["retired_generation"]
