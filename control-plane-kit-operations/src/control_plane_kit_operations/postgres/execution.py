@@ -467,6 +467,20 @@ class PostgresExecutionStore:
                 _require_invocation_owners(self, record, family=family, receipt_identity_reader=receipt_identity_reader)
         return records
 
+    def matching_approved_verification_family(self, marker, profile, approved_fingerprint):
+        """Recheck the exact immutable call records whose ownership the approval validated."""
+        from control_plane_kit_operations.workspace_permissions import permission_fingerprint
+        rows = self._verification_invocation_rows(
+            "run_id=%s AND activity_id=%s AND attempt=%s",
+            (marker.command.run_id, marker.activity_id, marker.attempt),
+            limit=profile.family_bound + 1, order='invocation_id COLLATE "C"',
+        )
+        records = tuple(_invocation_row(row) for row in rows)
+        if (len(records) != profile.family_bound or marker not in records or
+                permission_fingerprint({"rows": [r.descriptor() for r in records]}) != approved_fingerprint):
+            raise ExecutionInvocationConflict(marker.invocation_id)
+        return records
+
     def replace_command_invocation(self, expected: ExecutionInvocationRecord,
             replacement: ExecutionInvocationRecord) -> bool:
         """CAS one planned decision or pending classification; never a permit."""

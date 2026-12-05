@@ -911,7 +911,7 @@ class ExecutionInvocationService:
                 and receipt["run_id"] == reference.run_id and receipt["activity_id"] == marker.activity_id
                 and receipt["attempt"] + 1 == marker.attempt and receipt["next_generation"] == bound.start.fence.generation
                 and receipt["next_worker_identity"] == original.principal.identity.descriptor())
-            validate_health_reobservation(stores, receipt, lock=True)
+            validate_health_reobservation(stores, receipt, lock=True, admitted=True)
         return request, original, decision
 
     @staticmethod

@@ -82,7 +82,7 @@ def _require_only_authorized_successor(read, marker, rows, fence):
     _require(blocked[0] is False, "another effect or observation requires review")
 
 
-def _source(stores, workspace_id, run_id, activity_id, attempt, dispatch_id, *, lock, before):
+def _source(stores, workspace_id, run_id, activity_id, attempt, dispatch_id, *, lock, before, approved_family=None):
     """Validate immutable original evidence, then bind current route and graph selection."""
     with _joined_read(stores.connection) as read:
         run, request, plan = _target(stores, read, workspace_id, run_id)
@@ -108,7 +108,13 @@ def _source(stores, workspace_id, run_id, activity_id, attempt, dispatch_id, *, 
         _require(runtime.status is RegisteredRuntimeAuthorityStatus.ACTIVE and profile.target_fingerprint == marker.target_fingerprint
                  and profile.http_sample and profile.checks and all(c.http_sample for c in profile.checks),
                  "declared HTTP health checks required")
-        rows = stores.execution.ordinary_verification_invocations(marker, profile)
+        if approved_family is None:
+            rows = stores.execution.ordinary_verification_invocations(marker, profile)
+        else:
+            # This fingerprint belongs to a validated, committed approval. Every
+            # call descriptor is read anew. The original immutable joins were
+            # proved on approval; permissions, resources and fences remain live.
+            rows = stores.execution.matching_approved_verification_family(marker, profile, approved_family)
         checks = [r for r in rows if r.kind is Kind.ORDINARY_VERIFICATION_CHECK]
         _require(len(rows) == profile.family_bound and len(checks) == len(profile.checks)
                  and {r.target_fingerprint for r in checks} == {c.target_fingerprint for c in profile.checks}
@@ -254,9 +260,10 @@ class HealthReobservationApprovalService:
             return receipt
 
 
-def validate_health_reobservation(stores, receipt, *, lock=False):
+def validate_health_reobservation(stores, receipt, *, lock=False, admitted=False):
     data, marker, intent, profile, _, request = _source(stores, receipt["workspace_id"], receipt["run_id"],
-        receipt["activity_id"], receipt["attempt"], receipt["original_dispatch_id"], lock=lock, before=False)
+        receipt["activity_id"], receipt["attempt"], receipt["original_dispatch_id"], lock=lock, before=False,
+        approved_family=receipt["family_fingerprint"] if admitted else None)
     _require(all(receipt.get(k) == v for k, v in data.items()), "approved observation evidence changed")
     worker = PrincipalIdentity(receipt["next_worker_identity"]["issuer"], receipt["next_worker_id"], PrincipalKind.WORKER)
     installation, revision = _binding(stores, receipt["workspace_id"], worker, lock=lock)

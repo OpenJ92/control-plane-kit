@@ -54,8 +54,18 @@ class HealthReobservationApprovalTests(_OrdinaryHandoffContinuationFixture, unit
         self.assertEqual(self.read()[0].worker_id, self.c.subject_id)
         self.assertEqual(self.historical(), before)
         from control_plane_kit_operations.health_reobservation import validate_health_reobservation
-        with self.unit_of_work() as uow:
-            marker, intent, profile = validate_health_reobservation(uow.stores, receipt)
+        from control_plane_kit_operations._configuration_preparation import _configuration_accounting
+        def validated(admitted):
+            with _configuration_accounting(self.run_id) as ledger, self.unit_of_work() as uow:
+                result = validate_health_reobservation(uow.stores, receipt, admitted=admitted)
+                return result, ledger.used.records
+        complete, admission_reads = validated(False)
+        (marker, intent, profile), repeated_reads = validated(True)
+        self.assertEqual((marker, intent, profile), complete)
+        self.assertLess(repeated_reads, admission_reads)
+        from control_plane_kit_operations.execution_invocations import ExecutionInvocationConflict
+        with self.unit_of_work() as uow, self.assertRaises(ExecutionInvocationConflict):
+            uow.stores.execution.matching_approved_verification_family(marker, profile, "0" * 64)
         self.assertEqual(marker.invocation_id, self.marker.invocation_id)
         self.assertEqual(profile.target_fingerprint, self.marker.target_fingerprint)
         self.assertEqual(intent.activity_id.value, self.marker.activity_id)
@@ -65,7 +75,7 @@ class HealthReobservationApprovalTests(_OrdinaryHandoffContinuationFixture, unit
         self.permissions.revoke(ops.RevokeWorkspacePermissions(self.admin_context, self.workspace, self.c,
             (PolicyScope.DELEGATION_KEY_USE,), 1, ops.IdempotencyKey("revoke-reobservation-signer")))
         with self.unit_of_work() as uow, self.assertRaises(ValueError):
-            validate_health_reobservation(uow.stores, receipt)
+            validate_health_reobservation(uow.stores, receipt, admitted=True)
 
     def test_existing_verdict_or_live_lease_cannot_authorize_another_send(self):
         self.stopped(persist=True)
