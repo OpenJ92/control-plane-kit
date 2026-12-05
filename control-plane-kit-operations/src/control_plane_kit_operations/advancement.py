@@ -8,7 +8,7 @@ from collections import Counter
 from dataclasses import dataclass, field
 from typing import Any, Callable, Mapping
 
-from control_plane_kit_core.operations import RunId
+from control_plane_kit_core.operations import EffectAttemptIdentity, RunId
 from control_plane_kit_core.operations.lifecycle import (
     ActivityEventKind,
     ActivityRunStatus,
@@ -17,6 +17,7 @@ from control_plane_kit_core.operations.lifecycle import (
 )
 from control_plane_kit_core.planning import (
     ActivityPlan,
+    WaitForHealthy,
     SagaJournalError,
     SagaStateError,
     ScheduleEvidenceError,
@@ -455,6 +456,7 @@ class CurrentGraphAdvancementCommandService:
         )
         events = stores.execution.events_for_run(command.run_id)
         _require_complete_success(plan.plan, run, events)
+        _require_recorded_health_reobservations(stores, plan.plan, run, events)
         with stores.configuration_acceptance._publication_scope(unit_of_work, guard):
             progress.stage = "receiver-validation"
             receiver_truth = _prepare_receiver_advancement(stores, workspace, request, run, guard,
@@ -883,6 +885,35 @@ def _require_worker_owns(
         raise CurrentGraphAdvancementDenied(
             "worker does not own the execution request claim"
         )
+
+
+def _require_recorded_health_reobservations(stores, plan, run, events):
+    """A restarted health check must have a retained, approved signed outcome."""
+    health = {activity.activity_id.value for activity in plan.activities
+              if type(activity.operation) is WaitForHealthy}
+    restarted = {event.activity_id: event for event in events
+                 if event.kind is ActivityEventKind.STEP_OBSERVATION_RESTARTED and event.activity_id in health}
+    if not restarted:
+        return
+    for event in events:
+        if event.kind is not ActivityEventKind.STEP_SUCCEEDED or event.activity_id not in restarted:
+            continue
+        start = restarted.pop(event.activity_id)
+        try:
+            number = start.evidence.descriptor()["effect_attempt"]["attempt"]
+            identity = EffectAttemptIdentity(RunId(run.run_id), start.activity_id, number)
+            # The outcome store validates the original approval and every signed
+            # verdict against the declared checks during reconstruction.
+            recorded = stores.effect_outcomes.get(identity, event.event_id)
+            if (recorded.attempt.original_start_event == start
+                    and recorded.attempt.latest_transition_event == event
+                    and recorded.outcome.status.value == "succeeded"):
+                continue
+        except (KeyError, ValueError):
+            pass
+        raise CurrentGraphAdvancementIncomplete("restarted health check lacks its signed outcome")
+    if restarted:
+        raise CurrentGraphAdvancementIncomplete("restarted health check lacks its success event")
 
 
 def _require_complete_success(

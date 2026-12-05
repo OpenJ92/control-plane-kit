@@ -5,7 +5,7 @@ import re
 
 from control_plane_kit_core.identity import PrincipalIdentity, PrincipalKind, TrustedCommandContext
 from control_plane_kit_core.operations import EffectAttemptIdentity, EffectAttemptStatus, RunId
-from control_plane_kit_core.operations.lifecycle import LifecycleOperationKind
+from control_plane_kit_core.operations.lifecycle import ActivityEventKind, LifecycleOperationKind
 from control_plane_kit_core.planning import WaitForHealthy
 from control_plane_kit_operations._execution_lease_recovery_support import locked_recovery_approval
 from control_plane_kit_operations.execution_invocations import (
@@ -90,7 +90,8 @@ def _source(stores, workspace_id, run_id, activity_id, attempt, dispatch_id, *, 
         effect = stores.effect_attempts.get(identity)
         original = stores.effect_attempt_intents.get(identity)
         intent = original.intent
-        _require(type(intent.operation) is WaitForHealthy and original.workspace_id == workspace_id
+        _require(attempt == 1 and effect.original_start_event.kind is ActivityEventKind.STEP_STARTED
+                 and type(intent.operation) is WaitForHealthy and original.workspace_id == workspace_id
                  and original.request_id == request.identity.request_id
                  and original.original_start_event == effect.original_start_event
                  and original.request_fingerprint == effect.state.request_fingerprint
