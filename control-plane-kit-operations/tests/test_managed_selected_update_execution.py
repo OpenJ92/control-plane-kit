@@ -497,21 +497,29 @@ class ManagedSelectedUpdateExecutionTests(LifecycleLockFixture, chain.ManagedApp
         self.assertEqual({binding.source.identity.activity_id for binding in configuration.bindings},
             {update.activity_id.value})
 
-    async def interrupt_retained_replacement(self, *, lease_seconds=1800, after_admission=False, capture_port=None):
+    async def interrupt_retained_replacement(self, *, lease_seconds=1800, after_admission=False, capture_port=None,
+            configuration=False):
         from control_plane_kit_core.operations import EffectAttemptIdentity
         from control_plane_kit_core.runtime_effect_observation import (
             runtime_effect_intent_for_request, runtime_effect_intent_fingerprint,
         )
         from control_plane_kit_operations.execution_invocations import ExecutionInvocationConflict, ExecutionInvocationKind
 
+        if configuration:
+            from control_plane_kit_core.secrets import SecretFileDelivery
+            self.application_deliveries = (SecretFileDelivery("/run/secrets/application/policy",
+                DELIVERY.reference, DELIVERY.intent),)
+            self.graph, self.documents, self.registry = self.authored_graph()
         self.configure_retained_access(qualified_original=True)
+        if configuration:
+            self.family = "retained-configuration"
         await self.prepare_content(lease_seconds=lease_seconds)
         incarnation = self.runtime.containers["api"]
         interrupted = []
 
         def interrupt_at_permit(request):
             self.assertIs(type(request.operation), ReconcileNode)
-            predecessor = request.retained_image_predecessor
+            predecessor = request.configuration_predecessor if configuration else request.retained_image_predecessor
             self.assertEqual(predecessor.current_realization_fingerprint, incarnation)
             identity = EffectAttemptIdentity(request.source.run_id, request.activity_id.value, 1)
             with self.unit_of_work() as uow:
@@ -964,13 +972,19 @@ class ManagedSelectedUpdateExecutionTests(LifecycleLockFixture, chain.ManagedApp
         await self.approve_interrupted_handoff()
 
     async def test_linked_successor_dispatches_one_replacement_and_records_its_own_reads(self):
+        await self.verify_successor_replacement(configuration=False)
+
+    async def test_configuration_successor_uses_both_versions_and_preserves_original_attempt(self):
+        await self.verify_successor_replacement(configuration=True)
+
+    async def verify_successor_replacement(self, *, configuration):
         from control_plane_kit_core.identity import AuthenticatedPrincipal, WorkspaceGrant
         from control_plane_kit_core.policies import PolicyScope
         from control_plane_kit_operations import GrantWorkspacePermissions, IdempotencyKey
         from control_plane_kit_operations.execution_invocations import ExecutionInvocationKind
         from control_plane_kit_operations.prepared_runtime_invocations import handoff_dispatch_command_key
 
-        marker, receipt, permissions, successor = await self.approve_interrupted_handoff(worker_execution=True)
+        marker, receipt, permissions, successor = await self.approve_interrupted_handoff(worker_execution=True, configuration=configuration)
         self.runtime.before_dispatch = None
         with self.unit_of_work() as uow:
             prefix = uow.stores.execution.events_for_run(marker.command.run_id)
@@ -996,6 +1010,16 @@ class ManagedSelectedUpdateExecutionTests(LifecycleLockFixture, chain.ManagedApp
         result = await execute(scopes)
         self.assertEqual(len(self.runtime.calls), len(self.origin_calls) + 1)
         self.assertEqual(self.runtime.calls[-1].effect_id, marker.original_event_id)
+        if configuration:
+            update = self.runtime.calls[-1]
+            previous = update.configuration_predecessor.previous
+            self.assertEqual(previous.product.image, update.products[0].product.image)
+            self.assertEqual({s.version_id for s in previous.secret_selections}, {"version-1"})
+            self.assertEqual({s.version_id for s in update.products[0].secret_selections}, {"version-2"})
+            grants = update.secret_resolution_grants
+            self.assertEqual({(g.selection.reference, g.selection.version_id) for g in grants},
+                             {(DELIVERY.reference, "version-1"), (DELIVERY.reference, "version-2")})
+            self.assertEqual(len({g.authorization_id for g in grants}), 2)
         self.assertEqual(await execute(scopes), result)
         with self.unit_of_work() as uow:
             from control_plane_kit_core.operations import EffectAttemptIdentity, EffectAttemptStatus, RunId
@@ -1028,7 +1052,7 @@ class ManagedSelectedUpdateExecutionTests(LifecycleLockFixture, chain.ManagedApp
         from control_plane_kit_operations.postgres.schema import install_schema
         install_schema(self.connection)
 
-    async def approve_interrupted_handoff(self, *, worker_execution=False):
+    async def approve_interrupted_handoff(self, *, worker_execution=False, configuration=False):
         import asyncio
         from time import monotonic
         from uuid import uuid4
@@ -1045,7 +1069,7 @@ class ManagedSelectedUpdateExecutionTests(LifecycleLockFixture, chain.ManagedApp
             PreparedReplacementHandoffApprovalService, load_handoff,
         )
         old_ports = []
-        marker = await self.interrupt_retained_replacement(lease_seconds=180, capture_port=old_ports.append)
+        marker = await self.interrupt_retained_replacement(lease_seconds=180, capture_port=old_ports.append, configuration=configuration)
         original_port, = old_ports
         self.runtime.capture_original_port = None
         successor = replace(self.worker.identity, subject_id="worker-b")
@@ -1080,6 +1104,9 @@ class ManagedSelectedUpdateExecutionTests(LifecycleLockFixture, chain.ManagedApp
             idempotency_key="handoff-approval-b")
         if worker_execution:
             receipt = owner.approve(context, **inputs)
+            from control_plane_kit_operations.execution_invocation_service import ExecutionInvocationConflict
+            with self.assertRaises(ExecutionInvocationConflict):
+                original_port.admit("prepared-runtime-dispatch")
             return marker, receipt, permissions, successor
         with self.assertRaises(ValueError):
             owner.approve(context, **dict(inputs, proposal_fingerprint="f" * 64))
