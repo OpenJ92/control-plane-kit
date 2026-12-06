@@ -1,9 +1,6 @@
 """Correlate one run's recorded evidence in its caller's read-only transaction."""
 from dataclasses import replace
 from datetime import datetime
-from hashlib import sha256
-
-import rfc8785
 
 from control_plane_kit_core.operations import EffectAttemptStatus
 
@@ -11,6 +8,7 @@ from control_plane_kit_operations._execution_lease_recovery_support import locke
 from control_plane_kit_operations.competing_execution_retirement import load_publication_closure
 from control_plane_kit_operations.effect_attempts import EffectAttemptEventEvidence
 from control_plane_kit_operations.execution_invocations import ExecutionInvocationConflict, ExecutionInvocationKind
+from control_plane_kit_operations.records import execution_command_public_id
 from control_plane_kit_operations.lifecycle import RunLifecycleError
 from control_plane_kit_operations.receiver_execution_scopes import MAX_EFFECT_ROWS, ReceiverScopeCapacity
 from control_plane_kit_operations.read_services.run_graph import RunGraphReadError, _PublicationClosure, project_run_graph
@@ -93,7 +91,7 @@ class RunGraphSnapshot:
             params += (activity_id,)
         attempts = _attempts(stores, read, where, params, events, workspace_id, request)
         _require_attempt_events(events, attempts, activity_id)
-        commands = _commands(read, run, planned)
+        commands = _commands(read, run, planned, events)
         calls = _invocations(stores.execution, read, where, params, request, planned, attempts, commands)
         graph = project_run_graph(workspace_id=workspace_id, run=run, request=request, plan=plan,
             events=events, snapshot_at=snapshot_at, latest_run_id=latest_run_id,
@@ -174,7 +172,7 @@ def _require_attempt_events(events, attempts, activity_id):
             raise _Unavailable
 
 
-def _commands(read, run, planned):
+def _commands(read, run, planned, events):
     rows = read.bounded_rows("cpk_execution_command_receipts", _RECEIPT_READ_COLUMNS,
         "run_id=%s", (run.run_id,), maximum=MAX_EFFECT_ROWS, point=False, order="idempotency_key")
     commands = {}
@@ -188,9 +186,16 @@ def _commands(read, run, planned):
                     and receipt.result.activity_id not in planned)):
             raise _Unavailable
         # Keys are arbitrary caller-supplied text. Expose only an opaque, run-scoped reference.
-        command_id = sha256(rfc8785.dumps([run.run_id, key])).hexdigest()
+        diagnostic = receipt.diagnostic
+        if diagnostic is not None:
+            ordinal = diagnostic.last_committed_event_ordinal
+            if (ordinal > len(events) or events[ordinal - 1].ordinal != ordinal
+                    or datetime.fromisoformat(events[ordinal - 1].occurred_at) > datetime.fromisoformat(diagnostic.occurred_at)):
+                raise _Unavailable
+        command_id = execution_command_public_id(run.run_id, key)
         commands[key] = receipt, dict(command_id=command_id, worker_id=receipt.worker_id,
-                                      claim_generation=receipt.claim_generation, status=receipt.status.value)
+                                      claim_generation=receipt.claim_generation, status=receipt.status.value,
+                                      diagnostic=diagnostic)
     return commands
 
 

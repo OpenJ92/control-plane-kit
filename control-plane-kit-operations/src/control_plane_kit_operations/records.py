@@ -11,6 +11,8 @@ from enum import StrEnum
 from hashlib import sha256
 from typing import Mapping
 
+import rfc8785
+
 from control_plane_kit_core.approval_subjects import (
     ActivityPlanApprovalSubject,
     ApprovalSubject,
@@ -1113,6 +1115,13 @@ class ManagedExecutionCommandIntent:
         if result.descriptor() != value:
             raise OperationsRecordError(invalid)
         return result
+
+
+def execution_command_public_id(run_id: str, idempotency_key: str) -> str:
+    """Correlate a command across operator surfaces without returning its caller-supplied key."""
+    _validate_run_id(run_id, "run_id")
+    _validate_text(idempotency_key, "idempotency_key")
+    return sha256(rfc8785.dumps([run_id, idempotency_key])).hexdigest()
 
 
 def execution_command_intent_fingerprint(

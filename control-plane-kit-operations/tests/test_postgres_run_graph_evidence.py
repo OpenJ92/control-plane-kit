@@ -43,6 +43,15 @@ class PostgresRunGraphEvidenceTests(_PreparedRuntimeInvocationFixture, unittest.
         self.assertEqual(owner.get("diagnostic"), diagnostic.descriptor())
         self.assertNotIn("diagnostic", other)
 
+        self.connection.execute("""
+            UPDATE cpk_execution_command_receipts
+            SET diagnostic=jsonb_set(diagnostic, '{last_committed_event_ordinal}', '99999')
+            WHERE run_id='run-a' AND idempotency_key=%s
+            """, (bound.receipt.idempotency_key,))
+        with self.assertRaises(RunGraphReadError) as failure:
+            self.inspect(self.unit_of_work)
+        self.assertEqual(failure.exception.category, "unavailable")
+
     def test_snapshot_keeps_matching_invocation_and_next_read_refuses_torn_descriptor(self):
         self.admitted()
 
