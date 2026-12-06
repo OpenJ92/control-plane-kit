@@ -353,6 +353,30 @@ class PostgresPreparedRuntimeAdmissionTests(_PreparedRuntimeInvocationFixture, u
             self.port.admit("prepared-runtime-dispatch")
         self.assertEqual(len(self.calls), 4)
 
+    def test_prepared_dispatch_reuses_immutable_intent_and_observes_revocation(self):
+        from unittest.mock import patch
+        from control_plane_kit_operations._configuration_preparation import _configuration_accounting
+        from control_plane_kit_operations.postgres.configuration_evidence import _EvidenceRead
+
+        fetched = []
+        query = _EvidenceRead.query
+
+        def observe(read, sql, params, **bounds):
+            if sql.startswith("SELECT CASE WHEN") and " FROM cpk_effect_attempt_intents WHERE " in sql:
+                fetched.append((read.connection, params))
+            return query(read, sql, params, **bounds)
+
+        with _configuration_accounting(self.bound.receipt.run_id):
+            with patch.object(_EvidenceRead, "query", observe):
+                self.invoke("secret-resolution", self.authorizations[0])
+            self.assertTrue(fetched)
+            self.assertEqual(len(fetched), len(set(fetched)),
+                "an invocation transaction fetched the same saved start intent more than once")
+            self.revoke()
+            with self.assertRaises(operations.ExecutionInvocationDenied):
+                self.port.admit("prepared-runtime-dispatch")
+        self.assertEqual(self.calls, [("secret-resolution", self.authorizations[0].authorization_id)])
+
     def test_revocation_between_tls_uses_denies_next_without_final_call(self):
         self.invoke("secret-resolution", self.authorizations[0])
         self.revoke()
