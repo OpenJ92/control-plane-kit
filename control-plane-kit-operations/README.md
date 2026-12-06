@@ -18,7 +18,7 @@ limit. A lookup must fit both budgets when it participates in a command.
 The package is pre-alpha. Its durable boundaries and tests are substantial, but
 recovery, fencing, and executable-program hardening remain active roadmap work.
 
-### Continuing a pending managed image replacement
+### Continuing a pending managed image or configuration replacement
 
 A workspace reader can request a handoff proposal for the original run, activity,
 attempt, prepared Docker dispatch ID, and intended successor worker. Operations
@@ -26,6 +26,11 @@ checks the expired lease against PostgreSQL time, the saved plan and graph pins,
 the retained predecessor, protected configuration, active registrations, and the
 worker's workspace permission. A newer workspace approval or execution request
 can stop the handoff even when its graph pins match.
+
+For a configuration replacement, the incumbent and its successor can use the
+same image and different versions of one secret reference. The successor
+worker resolves both exact versions under its own grants. Docker checks the
+incumbent against the previous configuration before installing the desired one.
 
 If two approved executions target the same replacement, an operator can use
 `command.prepared-replacement-handoff.retire-competitor`. Supply the workspace
