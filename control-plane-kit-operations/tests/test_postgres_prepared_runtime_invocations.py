@@ -368,8 +368,11 @@ class PostgresPreparedRuntimeAdmissionTests(_PreparedRuntimeInvocationFixture, u
 
         with _configuration_accounting(self.bound.receipt.run_id):
             with patch.object(_EvidenceRead, "query", observe):
-                self.invoke("secret-resolution", self.authorizations[0])
-            self.assertTrue(fetched)
+                authorization = self.authorizations[0].authorization_id
+                permit = self.port.admit("secret-resolution", authorization_id=authorization)
+                self.calls.append(("secret-resolution", authorization))
+                self.port.record_outcome(permit, "returned")
+            self.assertEqual(len({connection for connection, _ in fetched}), 2)
             self.assertEqual(len(fetched), len(set(fetched)),
                 "an invocation transaction fetched the same saved start intent more than once")
             self.revoke()
