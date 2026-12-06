@@ -23,6 +23,7 @@ class _Unavailable(ValueError):
 
 
 _COMPOSED_READ = ContextVar("cpk_configuration_composed_read", default=None)
+_INVOCATION_INPUTS = ContextVar("cpk_immutable_invocation_inputs", default=None)
 
 
 @contextmanager
@@ -51,16 +52,15 @@ def _joined_read(connection):
 @contextmanager
 def _invocation_input_read(connection):
     """Share immutable point reads only inside this invocation transaction."""
-    if _active_read(connection) is None:
+    read = _active_read(connection)
+    if read is None:
         yield
         return
-    with _joined_read(connection) as read:
-        previous = read.immutable_points
-        read.immutable_points = {}
-        try:
-            yield
-        finally:
-            read.immutable_points = previous
+    token = _INVOCATION_INPUTS.set((connection, read.accounting, {}))
+    try:
+        yield
+    finally:
+        _INVOCATION_INPUTS.reset(token)
 
 
 @contextmanager
@@ -110,7 +110,6 @@ class _EvidenceRead:
             self.accounting = _ConfigurationAccounting()
         self.sources = {}
         self.refs = {}
-        self.immutable_points = None
 
     @property
     def used(self):
@@ -167,14 +166,16 @@ class _EvidenceRead:
 
     def immutable_point(self, table, columns, where, params):
         """Read one append-only value, with the original column limits and decoder."""
-        if self.immutable_points is None:
+        scope = _INVOCATION_INPUTS.get()
+        if scope is None or scope[0] is not self.connection or scope[1] is not self.accounting:
             return self.bounded_rows(table, columns, where, params)
+        points = scope[2]
         key = (table, columns, where, params)
-        rows = self.immutable_points.get(key)
+        rows = points.get(key)
         if rows is None:
             rows = self._fetch_rows(table, columns, where, params, maximum=1, order="", point=True, identities=1)
             if rows:
-                self.immutable_points[key] = rows
+                points[key] = rows
         return self._decode_rows(rows, columns)
 
     def bounded_rows(self, table, columns, where, params, *, maximum=1, order="", point=True, identities=1):
