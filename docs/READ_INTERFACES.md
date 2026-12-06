@@ -633,3 +633,18 @@ publication action ID. A fresh reader can follow those IDs after a restart.
 
 An active worker, an unresolved provider call, or a different approval prevents
 this automatic closure. The older run remains available for inspection.
+
+## Inspect an execution command that stopped
+
+When a managed worker command reaches an evidence limit, its execution response
+identifies the phase, category, run ID and opaque command ID. A receipt status
+of `recorded` means Operations saved the diagnostic. `unacknowledged` means it
+could not confirm that write. Both outcomes require inspection before recovery.
+
+An operator with workspace read access can open the Run Graph through HTTP or
+`get_run_graph` through MCP. Match the command ID in `commands` and
+`invocations`. The command's diagnostic gives its cause, timestamp and last
+committed event ordinal. Each invocation names its activity, disposition and
+outcome. For example, returned secret lookups alongside a planned Docker
+dispatch show that the lookups finished and the runtime never received a dispatch
+permit for that slot. A run can still be marked running at this point.
