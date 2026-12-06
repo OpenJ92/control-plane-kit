@@ -5,6 +5,7 @@ from psycopg.types.json import Jsonb
 
 from control_plane_kit_core.policies import PolicyScope
 from control_plane_kit_operations.read_services.run_graph import RunGraphReadError, RunGraphReadService
+from control_plane_kit_operations.records import ExecutionCommandDiagnostic
 from tests.draft_catalogue_fixture import principal
 from tests.receiver_authoring_context_fixture import ReceiverAuthoringContextFixture
 from tests.test_postgres_prepared_runtime_invocations import _PreparedRuntimeInvocationFixture
@@ -18,6 +19,29 @@ class PostgresRunGraphEvidenceTests(_PreparedRuntimeInvocationFixture, unittest.
         context = principal(scopes=(PolicyScope.INSTANCE_WORKSPACE_READ,)).command_context("workspace-a")
         return RunGraphReadService(factory).read("workspace-a", "run-a",
                                                  activity_id="start-runtime", context=context).descriptor()
+
+    def test_command_diagnostic_stays_with_its_planned_dispatch(self):
+        bound, _, _ = self.admitted()
+        self.binding(key="another-command", generation=self.runtime_fence.generation)
+        with self.unit_of_work() as uow:
+            store = uow.stores.execution
+            ordinal, _ = store.command_diagnostic_frontier("run-a")
+            clock = store.observe_request_lease_for_update("request-a")
+            diagnostic = ExecutionCommandDiagnostic("execution-invocation", "evidence-record-limit",
+                                                    clock.observed_at, ordinal)
+            store.record_command_diagnostic("run-a", bound.receipt.idempotency_key,
+                intent_fingerprint=bound.receipt.intent_fingerprint, fence=self.runtime_fence,
+                diagnostic=diagnostic)
+            uow.commit()
+
+        graph = self.inspect(self.unit_of_work)
+        dispatch, = (call for call in graph["invocations"] if call["kind"] == "prepared-runtime-dispatch")
+        self.assertEqual((dispatch["activity_id"], dispatch["disposition"], dispatch["outcome"]),
+                         ("start-runtime", "planned", None))
+        owner, = (cmd for cmd in graph["commands"] if cmd["command_id"] == dispatch["command_id"])
+        other, = (cmd for cmd in graph["commands"] if cmd["command_id"] != dispatch["command_id"])
+        self.assertEqual(owner.get("diagnostic"), diagnostic.descriptor())
+        self.assertNotIn("diagnostic", other)
 
     def test_snapshot_keeps_matching_invocation_and_next_read_refuses_torn_descriptor(self):
         self.admitted()
