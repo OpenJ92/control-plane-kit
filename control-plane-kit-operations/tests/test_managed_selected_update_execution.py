@@ -854,12 +854,13 @@ class ManagedSelectedUpdateExecutionTests(LifecycleLockFixture, chain.ManagedApp
         self.assertEqual((self.durable_snapshot(), tuple(self.runtime.calls)), before)
 
     async def test_retained_access_replacement_requires_original_runtime_registration_proof(self):
-        from control_plane_kit_operations.coordinator import ExecutionCommandPreparationFailure
+        from control_plane_kit_operations.cpk_server import CpkServerExecutionCommandFailure
         self.configure_retained_access(qualified_original=False)
         await self.prepare_content()
         original = self.runtime.containers["api"]
-        with self.assertRaisesRegex(ExecutionCommandPreparationFailure, "material-unavailable"):
+        with self.assertRaises(CpkServerExecutionCommandFailure) as caught:
             await self.execute_content()
+        self.assertEqual(caught.exception.descriptor()["error"]["diagnostic"]["category"], "material-unavailable")
         self.assertEqual(self.runtime.containers["api"], original)
         self.assertEqual(tuple(self.runtime.calls), self.origin_calls)
         with self.unit_of_work() as uow:
