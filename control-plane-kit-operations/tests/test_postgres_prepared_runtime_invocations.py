@@ -356,14 +356,16 @@ class PostgresPreparedRuntimeAdmissionTests(_PreparedRuntimeInvocationFixture, u
     def test_prepared_dispatch_reuses_immutable_intent_and_observes_revocation(self):
         from unittest.mock import patch
         from control_plane_kit_operations._configuration_preparation import _configuration_accounting
-        from control_plane_kit_operations.postgres.configuration_evidence import _EvidenceRead
+        from control_plane_kit_operations.postgres.configuration_evidence import _COMPOSED_READ, _EvidenceRead
 
         fetched = []
+        composed_readers = set()
         query = _EvidenceRead.query
 
         def observe(read, sql, params, **bounds):
             if sql.startswith("SELECT CASE WHEN") and " FROM cpk_effect_attempt_intents WHERE " in sql:
                 fetched.append((read.connection, params))
+                composed_readers.add(_COMPOSED_READ.get())
             return query(read, sql, params, **bounds)
 
         with _configuration_accounting(self.bound.receipt.run_id):
@@ -372,6 +374,7 @@ class PostgresPreparedRuntimeAdmissionTests(_PreparedRuntimeInvocationFixture, u
                 permit = self.port.admit("secret-resolution", authorization_id=authorization)
                 self.calls.append(("secret-resolution", authorization))
                 self.port.record_outcome(permit, "returned")
+            self.assertEqual(composed_readers, {None}, "prepared input reuse must not share mutable store caches")
             self.assertEqual(len({connection for connection, _ in fetched}), 2)
             self.assertEqual(len(fetched), len(set(fetched)),
                 "an invocation transaction fetched the same saved start intent more than once")
