@@ -206,6 +206,7 @@ class CurrentPublicationSupersessionTests(ReceiverCanonicalAcceptanceFixture, un
         self.assertEqual(payload["publication_action_id"], advanced.action.action_id)
         for changed in (dict(payload, workspace_id="another-workspace"),
                 dict(payload, later=dict(payload["later"], run_id="another-run")),
+                dict(payload, original=dict(payload["original"], approval_request_id="different-approval")),
                 dict(payload, reason="retired-observations"), dict(payload, publication_action_id="missing")):
             with self.subTest(changed=next(k for k in payload if changed[k] != payload[k])):
                 self.connection.execute("UPDATE cpk_operation_actions SET payload=%s,intent_fingerprint=%s WHERE action_id=%s",
@@ -227,3 +228,20 @@ class CurrentPublicationSupersessionTests(ReceiverCanonicalAcceptanceFixture, un
         self.assertEqual(self.connection.execute(
             "SELECT payload,intent_fingerprint FROM cpk_operation_actions WHERE action_id=%s", (closure_id,)).fetchone(),
             (payload, fingerprint))
+        # The draft owner uses the same proof on both save and selection.
+        from control_plane_kit_operations.desired_topology_drafts import (
+            CreateDesiredTopologyDraft, DesiredTopologyDraftCommandService, SelectDesiredTopologyDraft,
+        )
+        from tests.draft_catalogue_fixture import principal
+        drafts = DesiredTopologyDraftCommandService(self.unit_of_work, clock=self.now, id_factory=lambda: uuid4().hex)
+        context = principal("workspace-a").command_context("workspace-a")
+        pins = self.receiver_command().receiver_lifecycle
+        draft = drafts.execute(CreateDesiredTopologyDraft(context, "session-a", "configuration",
+            replace(graph, name="draft-configuration"), IdempotencyKey("next-draft"), receiver_lifecycle=pins))
+        selected = drafts.execute(SelectDesiredTopologyDraft(context, "session-a", draft.draft_id, draft.revision,
+            pins.desired_graph_id, pins.desired_realized_projection_id, pins.desired_graph_revision,
+            IdempotencyKey("select-next-draft"), receiver_lifecycle=pins))
+        with self.unit_of_work() as uow:
+            workspace = uow.stores.workspaces.get("workspace-a")
+            self.assertEqual(workspace.desired_graph_id, selected.graph_id)
+            self.assertEqual(workspace.current_graph_id, before.current_graph_id)
