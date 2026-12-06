@@ -55,7 +55,9 @@ from control_plane_kit_operations.ordinary_verification_invocations import (
     ordinary_verification_candidate, ordinary_verification_invocation_profile,
     ordinary_verification_authorization_command, require_ordinary_verification_authorization,
 )
-from control_plane_kit_operations.prepared_runtime_invocations import prepared_runtime_invocation_profile
+from control_plane_kit_operations.prepared_runtime_invocations import (
+    prepared_replacement_handoff_candidate, prepared_runtime_invocation_profile,
+)
 from control_plane_kit_operations.effect_attempt_reconciliation import (
     ReconcileEffectAttempt, _valid_reconcile_command, _require_current_claim, _require_historical_lineage,
 )
@@ -601,7 +603,7 @@ class ExecutionInvocationService:
                 original_event_id=attempt.original_start_event.event_id,
                 request_fingerprint=attempt.state.request_fingerprint, kind=handoff_kind)
             _require(marker is not None and marker.command != context.receipt
-                and ((handoff_kind is Kind.PREPARED_RUNTIME_DISPATCH and start.intent.retained_image_predecessor is not None)
+                and ((handoff_kind is Kind.PREPARED_RUNTIME_DISPATCH and prepared_replacement_handoff_candidate(start.intent))
                      or (handoff_kind is Kind.ORDINARY_VERIFICATION_ACQUISITION and ordinary_verification_candidate(start.intent))))
             link = load_handoff(stores, marker.invocation_id)
             require_handoff_worker(link, handoff_id=handoff_id, marker=marker,

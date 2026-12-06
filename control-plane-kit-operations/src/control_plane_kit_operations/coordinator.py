@@ -152,7 +152,7 @@ from control_plane_kit_operations.ordinary_verification_invocations import (
     ordinary_verification_candidate, ordinary_verification_invocation_profile,
 )
 from control_plane_kit_operations.prepared_runtime_invocations import (
-    runtime_preparation_candidate, prepared_runtime_invocation_profile,
+    runtime_preparation_candidate, prepared_replacement_handoff_candidate, prepared_runtime_invocation_profile,
     prepared_runtime_observation_supported, prepared_runtime_dispatch_supported,
 )
 from control_plane_kit_operations.runtime_secret_uses import required_prepared_runtime_secret_uses
@@ -1390,7 +1390,7 @@ class ExecutionCoordinator:
                 projection = project_activity_journal(plan.plan, activity_journal_events(events))
                 schedule = derive_schedule(plan.plan, projection.state)
                 if (projection.uncertain or schedule.failed or tuple(item.activity_id for item in schedule.running)
-                        != (activity.activity_id,) or (not ordinary and original.intent.retained_image_predecessor is None)
+                        != (activity.activity_id,) or (not ordinary and not prepared_replacement_handoff_candidate(original.intent))
                         or attempt.state.status is not EffectAttemptStatus.STARTED or attempt.state.recovery_decision is not None
                         or not self._runtime_profile_ready(original.intent)):
                     raise ExecutionCoordinatorConflict("original activity is not available for continuation")

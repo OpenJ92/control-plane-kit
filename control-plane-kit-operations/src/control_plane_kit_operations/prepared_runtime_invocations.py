@@ -124,6 +124,13 @@ def prepared_runtime_reconciliation_target_fingerprint(*, original_invocation_id
     return hashlib.sha256(rfc8785.dumps(target)).hexdigest()
 
 
+def prepared_replacement_handoff_candidate(intent):
+    """Only a replacement with a proven incumbent can transfer its planned dispatch."""
+    return (_workload_shape(intent) and type(intent.operation) is ReconcileNode
+        and intent.configuration_instances is not None
+        and (intent.retained_image_predecessor is not None or intent.configuration_predecessor is not None))
+
+
 def require_handoff_version_pins(profile):
     from control_plane_kit_core.secret_selections import SecretVersionSelection
     if any(type(use) is not SecretVersionSelection for use in profile.required_uses):
