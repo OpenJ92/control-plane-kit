@@ -205,14 +205,13 @@ def load_publication_closure(stores, request, run):
     return receipt
 
 
-def _locked_competing_run(stores, candidate, accepted, successful_run, verdict):
+def _locked_competing_run(stores, candidate, workspace_id, verdict):
     request = candidate.request
-    if len(candidate.runs) != 1 or accepted.identity.request_id == request.identity.request_id:
+    if len(candidate.runs) != 1:
         raise PublicationClosureConflict()
     retained, = candidate.runs
     run = retained.run
-    if (request.identity.workspace_id != accepted.identity.workspace_id
-            or run.run_id == successful_run.run_id or run.run_id not in verdict.run_ids
+    if (request.identity.workspace_id != workspace_id or run.run_id not in verdict.run_ids
             or run.admission.request_id != request.identity.request_id or run.plan_id != request.identity.plan_id
             or stores.execution.get_request_for_update(request.identity.request_id) != request
             or run.status is not ActivityRunStatus.RUNNING
@@ -221,7 +220,7 @@ def _locked_competing_run(stores, candidate, accepted, successful_run, verdict):
     return retained
 
 
-def _account_competitor(stores, candidate, retained, winners, accepted, successful_run, action, ordinal):
+def _verify_competitor(stores, candidate, retained, winners, original, existing):
     """Use the verified run evidence while holding the workspace guard and the competing request lock."""
     from control_plane_kit_operations.postgres.competing_execution import (
         require_undispatched_commands, validate_observation_history,
@@ -229,8 +228,6 @@ def _account_competitor(stores, candidate, retained, winners, accepted, successf
 
     request = candidate.request
     run = retained.run
-    existing = load_publication_closure(stores, request, run)
-    original = _execution_binding(accepted, successful_run) if existing is None else existing["original"]
     later = _canonical_binding(_execution_binding(request, run))
     _canonical_binding(original)
     from control_plane_kit_operations.receiver_lifecycle import _validate_receiver_execution_approval
@@ -268,24 +265,36 @@ def _account_competitor(stores, candidate, retained, winners, accepted, successf
         validate_observation_history(stores.connection, later, [])
         require_undispatched_commands(stores.connection, later)
         reason = "undispatched"
-        if existing is None:
-            if request.claim is None or request.status.value != "claimed":
-                raise ValueError("no matching closure or expired claim")
-            observed = stores.execution.observe_request_lease_for_update(request.identity.request_id)
-            if observed.request != request or not observed.expired:
-                raise ValueError("older worker still has a usable lease")
-            fence_worker, generation = request.claim.worker_id, request.claim.generation
-            if stores.execution.abandon_request_claim(request.identity.request_id,
-                    expected_fence=request.claim.fence, observed_at=observed.observed_at) is None:
-                raise ValueError("older worker claim changed")
+        fence_worker, generation = None, None
 
+    if existing is not None and (existing["reason"] != reason or (retirement is not None
+            and (existing["worker_id"], existing["generation"]) != (fence_worker, generation))):
+        raise ValueError("recorded closure disagrees with execution evidence")
+    return reason, fence_worker, generation
+
+
+def _account_competitor(stores, candidate, retained, winners, accepted, successful_run, action, ordinal):
+    request, run = candidate.request, retained.run
+    existing = load_publication_closure(stores, request, run)
+    original = _execution_binding(accepted, successful_run) if existing is None else existing["original"]
+    reason, fence_worker, generation = _verify_competitor(stores, candidate, retained, winners, original, existing)
     if existing is not None:
-        if existing["reason"] != reason:
-            raise ValueError("recorded closure disagrees with execution evidence")
         return
+    if reason == "undispatched":
+        if request.claim is None or request.status.value != "claimed":
+            raise ValueError("no matching closure or expired claim")
+        observed = stores.execution.observe_request_lease_for_update(request.identity.request_id)
+        if observed.request != request or not observed.expired:
+            raise ValueError("older worker still has a usable lease")
+        fence_worker, generation = request.claim.worker_id, request.claim.generation
+        if stores.execution.abandon_request_claim(request.identity.request_id,
+                expected_fence=request.claim.fence, observed_at=observed.observed_at) is None:
+            raise ValueError("older worker claim changed")
+    later = _execution_binding(request, run)
+    winner = winners[original["run_id"]][0]
     receipt = dict(profile=_PUBLICATION_CLOSURE, reason=reason, original=original, later=later,
                    workspace_id=request.identity.workspace_id, publication_action_id=action.action_id,
-                   original_decision_id=winner.approval_decision_id, later_decision_id=decision.decision_id,
+                   original_decision_id=winner.approval_decision_id, later_decision_id=request.approval_decision_id,
                    worker_id=fence_worker, generation=generation)
     return OperationActionRecord(
         _closure_id(run.run_id), action.session_id, ordinal, _KIND, action.actor_id,
@@ -314,19 +323,37 @@ class PublicationClosureConflict(ValueError):
         super().__init__("competing execution history prevents Current publication")
 
 
-def account_publication_history(stores, evidence, request, run, action, verdict):
-    """Resolve only positively identified conflicts from the complete receiver classification."""
-
-    if evidence.state != "complete" or verdict.disposition != "conflict":
+def _publication_conflicts(stores, evidence, workspace_id, verdict):
+    if evidence.state != "complete" or verdict.disposition != "conflict" or not verdict.request_ids:
         raise PublicationClosureConflict()
     winners = {item.run.run_id: (row.request, row.original[0], item.advancement["receipt"]["action_id"])
                for row in evidence.requests for item in row.runs if item.advancement["state"] == "accepted"}
-    closures = []
     conflicts = set(verdict.request_ids)
     for candidate in evidence.requests:
-        if candidate.request.identity.request_id not in conflicts:
-            continue
-        retained = _locked_competing_run(stores, candidate, request, run, verdict)
+        if candidate.request.identity.request_id in conflicts:
+            retained = _locked_competing_run(stores, candidate, workspace_id, verdict)
+            yield candidate, retained, winners
+            conflicts.remove(candidate.request.identity.request_id)
+    if conflicts:
+        raise PublicationClosureConflict()
+
+
+def require_published_receiver_closures(stores, workspace_id, evidence, verdict):
+    """Admit only already-closed conflicts under the caller's workspace lifecycle guard."""
+    for candidate, retained, winners in _publication_conflicts(stores, evidence, workspace_id, verdict):
+        receipt = load_publication_closure(stores, candidate.request, retained.run)
+        if receipt is None:
+            raise PublicationClosureConflict()
+        _verify_competitor(stores, candidate, retained, winners, receipt["original"], receipt)
+
+
+def account_publication_history(stores, evidence, request, run, action, verdict):
+    """Resolve only positively identified conflicts from the complete receiver classification."""
+
+    closures = []
+    for candidate, retained, winners in _publication_conflicts(stores, evidence, request.identity.workspace_id, verdict):
+        if request.identity.request_id == candidate.request.identity.request_id or run.run_id == retained.run.run_id:
+            raise PublicationClosureConflict()
         try:
             closure = _account_competitor(
                 stores, candidate, retained, winners, request, run, action, action.ordinal + len(closures) + 1,
@@ -341,7 +368,4 @@ def account_publication_history(stores, evidence, request, run, action, verdict)
             except ValueError:
                 blocker = None
             raise PublicationClosureConflict(blocker) from error
-        conflicts.remove(candidate.request.identity.request_id)
-    if conflicts:
-        raise PublicationClosureConflict()
     return tuple(closures)

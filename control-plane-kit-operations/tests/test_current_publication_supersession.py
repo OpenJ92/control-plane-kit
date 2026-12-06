@@ -175,3 +175,73 @@ class CurrentPublicationSupersessionTests(ReceiverCanonicalAcceptanceFixture, un
                              "claimed")
             self.assertEqual(uow.stores.execution.command_invocation(binding.receipt, permit.record.invocation_id),
                              marker)
+
+    def test_desired_admission_reads_the_existing_closure_without_retiring_a_worker(self):
+        from psycopg.types.json import Jsonb
+        from control_plane_kit_operations.planning import DesiredGraphCommandError
+        from control_plane_kit_operations.workspace_permissions import permission_fingerprint
+
+        graph = self.canonical_receiver_graph
+        self.desired_receiver("selected", graph=graph)
+        self.plan_and_admit("older")
+        older = self.ready_run("older")
+        completed, _, _ = self.retained_success("selected")
+        next_graph = replace(graph, name="next-configuration")
+
+        def require_refusal():
+            before = self.acceptance_truth()
+            with self.assertRaises(DesiredGraphCommandError):
+                self.desired_receiver("next", graph=next_graph)
+            self.assertEqual(self.acceptance_truth(), before)
+
+        require_refusal()
+        # Expiry alone cannot give a graph save the authority to fence a worker.
+        self.connection.execute("UPDATE cpk_execution_requests SET lease_expires_at=clock_timestamp() WHERE request_id=%s",
+            (older.request.identity.request_id,))
+        require_refusal()
+        advanced = self.advance(completed, "publish")
+        closure_id, payload, fingerprint = self.connection.execute(
+            "SELECT action_id,payload,intent_fingerprint FROM cpk_operation_actions "
+            "WHERE payload->>'profile'='superseded-at-current-publication-v1'").fetchone()
+        self.assertEqual(payload["publication_action_id"], advanced.action.action_id)
+        for changed in (dict(payload, workspace_id="another-workspace"),
+                dict(payload, later=dict(payload["later"], run_id="another-run")),
+                dict(payload, original=dict(payload["original"], approval_request_id="different-approval")),
+                dict(payload, reason="retired-observations"), dict(payload, publication_action_id="missing")):
+            with self.subTest(changed=next(k for k in payload if changed[k] != payload[k])):
+                self.connection.execute("UPDATE cpk_operation_actions SET payload=%s,intent_fingerprint=%s WHERE action_id=%s",
+                    (Jsonb(changed), permission_fingerprint(changed), closure_id))
+                try:
+                    require_refusal()
+                finally:
+                    self.connection.execute("UPDATE cpk_operation_actions SET payload=%s,intent_fingerprint=%s WHERE action_id=%s",
+                        (Jsonb(payload), fingerprint, closure_id))
+        with self.unit_of_work() as uow:
+            before = uow.stores.workspaces.get("workspace-a")
+        saved = self.desired_receiver("next", graph=next_graph)
+        with self.unit_of_work() as uow:
+            after = uow.stores.workspaces.get("workspace-a")
+            self.assertEqual(after.current_graph_id, before.current_graph_id)
+            self.assertEqual(after.desired_graph_revision, before.desired_graph_revision + 1)
+            self.assertEqual(after.desired_graph_id, saved.graph_version_id)
+            self.assertEqual(uow.stores.execution.get_request(older.request.identity.request_id).status.value, "abandoned")
+        self.assertEqual(self.connection.execute(
+            "SELECT payload,intent_fingerprint FROM cpk_operation_actions WHERE action_id=%s", (closure_id,)).fetchone(),
+            (payload, fingerprint))
+        # The draft owner uses the same proof on both save and selection.
+        from control_plane_kit_operations.desired_topology_drafts import (
+            CreateDesiredTopologyDraft, DesiredTopologyDraftCommandService, SelectDesiredTopologyDraft,
+        )
+        from tests.draft_catalogue_fixture import principal
+        drafts = DesiredTopologyDraftCommandService(self.unit_of_work, clock=self.now, id_factory=lambda: uuid4().hex)
+        context = principal("workspace-a").command_context("workspace-a")
+        pins = self.receiver_command().receiver_lifecycle
+        draft = drafts.execute(CreateDesiredTopologyDraft(context, "session-a", "configuration",
+            replace(graph, name="draft-configuration"), IdempotencyKey("next-draft"), receiver_lifecycle=pins))
+        selected = drafts.execute(SelectDesiredTopologyDraft(context, "session-a", draft.draft_id, draft.revision,
+            pins.desired_graph_id, pins.desired_realized_projection_id, pins.desired_graph_revision,
+            IdempotencyKey("select-next-draft"), receiver_lifecycle=pins))
+        with self.unit_of_work() as uow:
+            workspace = uow.stores.workspaces.get("workspace-a")
+            self.assertEqual(workspace.desired_graph_id, selected.graph_id)
+            self.assertEqual(workspace.current_graph_id, before.current_graph_id)

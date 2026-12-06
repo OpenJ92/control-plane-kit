@@ -219,11 +219,15 @@ def _validate_receiver_admission(stores, workspace, expectation, proposed, guard
                            for item in retained + proposed}, key=lambda item: (item.runtime_id, item.node_id)))
     if scopes:
         evidence = stores.execution.receiver_scope_evidence(workspace.workspace_id, scopes, guard)
-        # C3 closes every fresh/direct execution path. The historical result
-        # stays unchanged; this consumer may now use its complete cancellation
-        # proof without a caller flag, ignored request or disposal policy.
-        _require(classify_receiver_scope_evidence(evidence).disposition in (
-            "nonconflicting", "requires-fresh-gate-closure"))
+        verdict = classify_receiver_scope_evidence(evidence)
+        if verdict.disposition == "conflict":
+            from control_plane_kit_operations.competing_execution_retirement import require_published_receiver_closures
+            try:
+                require_published_receiver_closures(stores, workspace.workspace_id, evidence, verdict)
+            except (ValueError, KeyError, TypeError, AttributeError):
+                raise ReceiverLifecycleStorageError("receiver storage is unavailable") from None
+        else:
+            _require(verdict.disposition in ("nonconflicting", "requires-fresh-gate-closure"))
     return tuple(sorted(introduced))
 
 
