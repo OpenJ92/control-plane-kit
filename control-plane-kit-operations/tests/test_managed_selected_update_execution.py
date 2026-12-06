@@ -785,10 +785,17 @@ class ManagedSelectedUpdateExecutionTests(LifecycleLockFixture, chain.ManagedApp
             competing_record={"kind": "request", "id": third["execution_request_id"]})
 
     async def test_linked_handoff_requires_observation_after_admission_without_provider_call(self):
+        await self.require_observation_after_admission(configuration=False)
+
+    async def test_configuration_handoff_refuses_an_admitted_original_dispatch(self):
+        await self.require_observation_after_admission(configuration=True)
+
+    async def require_observation_after_admission(self, *, configuration):
         import asyncio
         from time import monotonic
 
-        marker = await self.interrupt_retained_replacement(lease_seconds=180, after_admission=True)
+        marker = await self.interrupt_retained_replacement(lease_seconds=180, after_admission=True,
+                                                          configuration=configuration)
         with self.unit_of_work() as uow:
             run = uow.stores.execution.get_run(marker.command.run_id)
         deadline = monotonic() + 185
@@ -977,7 +984,10 @@ class ManagedSelectedUpdateExecutionTests(LifecycleLockFixture, chain.ManagedApp
     async def test_configuration_successor_uses_both_versions_and_preserves_original_attempt(self):
         await self.verify_successor_replacement(configuration=True)
 
-    async def verify_successor_replacement(self, *, configuration):
+    async def test_configuration_successor_rechecks_permission_after_both_lookups(self):
+        await self.verify_successor_replacement(configuration=True, revoke_before_dispatch=True)
+
+    async def verify_successor_replacement(self, *, configuration, revoke_before_dispatch=False):
         from control_plane_kit_core.identity import AuthenticatedPrincipal, WorkspaceGrant
         from control_plane_kit_core.policies import PolicyScope
         from control_plane_kit_operations import GrantWorkspacePermissions, IdempotencyKey
@@ -1007,6 +1017,23 @@ class ManagedSelectedUpdateExecutionTests(LifecycleLockFixture, chain.ManagedApp
         self.assertEqual(tuple(self.runtime.calls), self.origin_calls)
         permissions.grant(GrantWorkspacePermissions(self.admin_context, marker.workspace_id, successor,
             scopes, 1, IdempotencyKey("grant-worker-b-resolve")))
+        if revoke_before_dispatch:
+            from control_plane_kit_operations import RevokeWorkspacePermissions
+            def revoke_after_lookups(request):
+                self.assertEqual({grant.selection.version_id for grant in request.secret_resolution_grants},
+                                 {"version-1", "version-2"})
+                permissions.revoke(RevokeWorkspacePermissions(self.admin_context, marker.workspace_id, successor,
+                    (PolicyScope.SECRET_PROVIDER_USE,), 2, IdempotencyKey("revoke-after-resolution")))
+            self.runtime.before_dispatch = revoke_after_lookups
+            with self.assertRaises(CpkServerApplicationError) as stopped:
+                await execute(scopes)
+            self.assertEqual(stopped.exception.status, 403)
+            self.assertEqual(tuple(self.runtime.calls), self.origin_calls)
+            with self.unit_of_work() as uow:
+                denied = uow.stores.execution.command_invocation(marker.command, marker.invocation_id)
+                self.assertEqual(denied.disposition.value, "denied")
+                self.assertIsNone(denied.outcome)
+            return
         result = await execute(scopes)
         self.assertEqual(len(self.runtime.calls), len(self.origin_calls) + 1)
         self.assertEqual(self.runtime.calls[-1].effect_id, marker.original_event_id)
