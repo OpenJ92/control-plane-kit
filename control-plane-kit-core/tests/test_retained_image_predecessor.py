@@ -96,3 +96,97 @@ class RetainedImagePredecessorTests(unittest.TestCase):
                         {**wire,"prior_reference":None}, {**wire,"profile":"unknown"}, {**wire,"prior_image_digest":"latest"}):
             with self.subTest(keys=tuple(invalid)), self.assertRaises(ValueError):
                 language.from_descriptor(invalid)
+
+
+class ConfigurationPredecessorTests(unittest.TestCase):
+    """The old incarnation and its allocations are distinct from the successor's."""
+
+    def pair(self):
+        from control_plane_kit_core.environment import PublicStaticEnvironmentBinding
+        request, base = image_transition()
+        old = base["previous"]
+        before = old.product.runtime_contract
+        artifact = replace(before.configuration_artifacts[0], artifact_id="extra",
+                           target_path="/etc/extra.json")
+        successor = replace(old, public_environment=(*old.public_environment,
+            PublicStaticEnvironmentBinding("EXTRA_SETTINGS", artifact.target_path)),
+            product=replace(old.product, runtime_contract=replace(before,
+                configuration_artifacts=(*before.configuration_artifacts, artifact))))
+        selected = request.configuration_instances
+        added = replace(selected.instances[0], artifact_id=artifact.artifact_id,
+                        target_path=artifact.target_path, allocation_id="extra-file")
+        next_instances = replace(selected, instances=(*selected.instances, added))
+        return (replace(request, products=(successor,), configuration_instances=next_instances),
+                dict(base, desired=successor, previous_instances=selected, desired_instances=next_instances))
+
+    def test_configuration_pair_round_trip_and_same_image_without_expanding_runtime_access(self):
+        request, args = self.pair()
+        language = getattr(runtime_effects, "ConfigurationPredecessor", None)
+        self.assertIsNotNone(language, "missing two-sided configuration predecessor")
+        proof = language.for_materials(**args)
+        self.assertEqual(language.from_descriptor(proof.descriptor()), proof)
+        self.assertNotIn("configuration_predecessor", request.descriptor())
+        bound = replace(request, configuration_predecessor=proof)
+        intent = runtime_effect_intent_for_request(bound)
+        self.assertEqual(runtime_effect_request_for_intent(intent, effect_id=bound.effect_id), bound)
+        self.assertEqual(proof.previous_instances, args["previous_instances"])
+        self.assertEqual(proof.previous, args["previous"])
+        for changes in ({"source":replace(request.source, plan_id="different")},
+                        {"authority_deliveries":(), "products":(replace(args["desired"],runtime_authority_deliveries=()),)},
+                        {"configuration_instances":replace(request.configuration_instances, instances=tuple(
+                            replace(ref,allocation_id="switched") if ref.artifact_id == "extra" else ref
+                            for ref in request.configuration_instances.instances))}):
+            with self.subTest(keys=tuple(changes)), self.assertRaises(ValueError):
+                replace(bound, **changes)
+
+    def test_pair_refuses_an_image_change_new_access_or_edit_to_an_existing_file(self):
+        _, args = self.pair()
+        desired = args["desired"]
+        contract = desired.product.runtime_contract
+        old_file = args["previous"].product.runtime_contract.configuration_artifacts[0]
+        edited = replace(old_file, content='{"workers":5}', source_digest=None)
+        edited_contract = replace(contract, configuration_artifacts=tuple(
+            edited if artifact == old_file else artifact for artifact in contract.configuration_artifacts))
+        changed_image = replace(desired.product.image, digest="sha256:" + "f"*64)
+        for candidate in (replace(desired, product=replace(desired.product, image=changed_image)),
+                          replace(desired, runtime_authority_deliveries=()),
+                          replace(desired, product=replace(desired.product, runtime_contract=edited_contract))):
+            with self.subTest(candidate=candidate.node_id), self.assertRaises(ValueError):
+                runtime_effects.ConfigurationPredecessor.for_materials(**dict(args, desired=candidate))
+
+    def test_rotated_file_requires_distinct_issuer_commitments_for_old_and_new_versions(self):
+        from control_plane_kit_core.secret_selections import SecretVersionSelection
+        from control_plane_kit_core.secret_version_grants import secret_material_commitment
+        from control_plane_kit_core.secrets import SecretFileDelivery, SecretReference, SecretUseIntent
+        from tests.test_secret_version_grants import version_grant
+
+        request, args = self.pair()
+        delivery = SecretFileDelivery("/run/secrets/policy", SecretReference("secret://workspace/policy"),
+                                      SecretUseIntent.APPLICATION_CONTROL_TOKEN)
+        for side, version in (("previous", "old"), ("desired", "new")):
+            material = args[side]
+            contract = replace(material.product.runtime_contract, secret_deliveries=(delivery,))
+            selection = SecretVersionSelection(delivery.reference, delivery.intent, version)
+            args[side] = replace(material, product=replace(material.product, runtime_contract=contract),
+                                 secret_selections=(selection,))
+        proof = runtime_effects.ConfigurationPredecessor.for_materials(**args)
+        bound = replace(request, products=(args["desired"],), configuration_predecessor=proof)
+        desired_grant = version_grant(bound)
+        old_grant = replace(desired_grant, authorization_id="suse_" + "7"*64,
+                            selection=args["previous"].secret_selections[0],
+                            selection_fingerprint=secret_material_commitment(bound.source.workspace_id, args["previous"]))
+        both = replace(bound, secret_resolution_grants=(old_grant, desired_grant))
+        self.assertEqual(both.descriptor(), bound.descriptor())
+        with self.assertRaises(ValueError):
+            replace(bound, secret_resolution_grants=(desired_grant,
+                replace(old_grant, authorization_id=desired_grant.authorization_id)))
+        failures = (
+            replace(old_grant, selection_fingerprint=desired_grant.selection_fingerprint),
+            replace(desired_grant, selection_fingerprint=old_grant.selection_fingerprint),
+            replace(old_grant, selection=replace(old_grant.selection, version_id="foreign")),
+        )
+        for grant in failures:
+            with self.subTest(version=grant.selection.version_id), self.assertRaises(ValueError):
+                replace(bound, secret_resolution_grants=(grant,))
+        with self.assertRaises(ValueError):
+            replace(bound, configuration_predecessor=None, secret_resolution_grants=(old_grant,))

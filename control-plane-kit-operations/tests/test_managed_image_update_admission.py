@@ -366,3 +366,75 @@ class RetainedImageDeclaredChecksAdmissionTests(unittest.TestCase):
                 self.assertIsNone(runtime_management_plan_profile(transition, registered_products=active))
                 self.assertTrue(runtime_management_execution_is_unsupported(current, changed, plan,
                     registered_products=active, derivation_profile=profile))
+
+
+class RetainedConfigurationAdmissionTests(unittest.TestCase):
+    def registered_pair(self):
+        from control_plane_kit_core.configuration import ConfigurationArtifactRequirement
+        from control_plane_kit_core.environment import PublicStaticEnvironmentBinding
+
+        current, _, products, old, unused = RetainedImageDeclaredChecksAdmissionTests().pair()
+        product = old.descriptor_document.product
+        contract = product.runtime_contract
+        file = replace(APPLICATION, artifact_id="feature", target_path="/etc/application/feature.json")
+        binding = PublicStaticEnvironmentBinding("APP_FEATURE_FILE", file.target_path)
+        requirement = ConfigurationArtifactRequirement(file.artifact_id, file.target_path, file.media_type, file.file_mode)
+        successor = replace(product, identity=replace(product.identity, contract_revision=2),
+            runtime_contract=replace(contract, public_environment=(*contract.public_environment, binding),
+                configuration_requirements=(*contract.configuration_requirements, requirement)))
+        new = RegisteredProduct.from_document(workspace_id=old.workspace_id,
+            descriptor_document=ProductDescriptorCodec().encode_document(successor),
+            source=InlineDescriptorSource(), imported_by="operator-a", imported_at=old.imported_at)
+        before = current.node("api-x")
+        self.assertNotEqual((*before.public_environment, binding), new.descriptor_document.product.runtime_contract.public_environment)
+        desired = current.update_node(replace(before, public_environment=(*before.public_environment, binding),
+            configuration_artifacts=(*before.configuration_artifacts, file), metadata=selected_metadata(new)))
+        return current, desired, tuple(p for p in products if p != unused) + (new,), old, new
+
+    def test_same_image_registered_configuration_revision_is_selectable_and_canonical(self):
+        current, desired, products, old, new = self.registered_pair()
+        transition = Deploy(validate_graph(current), validate_graph(desired))
+        profile = runtime_management_plan_profile(transition, registered_products=products)
+        self.assertEqual(getattr(profile, "value", None), "retained-configuration-declared-checks-v1")
+        plan = derive_activity_plan(transition, profile=profile)
+        self.assertTrue(plan.ready_for_execution)
+        self.assertEqual([a.operation.target.node_id for a in plan.activities if type(a.operation) is ReconcileNode],
+            ["api-x"])
+        self.assertEqual(decode_stored_activity_plan(encode_stored_activity_plan(plan, profile=profile)), (plan, profile))
+        self.assertFalse(runtime_management_execution_is_unsupported(current, desired, plan, registered_products=products,
+            derivation_profile=profile))
+        for unavailable in (old, new):
+            remaining = tuple(p for p in products if p != unavailable)
+            self.assertIsNone(runtime_management_plan_profile(transition, registered_products=remaining))
+            self.assertTrue(runtime_management_execution_is_unsupported(current, desired, plan,
+                registered_products=remaining, derivation_profile=profile))
+        self.assertTrue(runtime_management_execution_is_unsupported(current, desired, ActivityPlan(()),
+            registered_products=products, derivation_profile=profile))
+        self.assertTrue(runtime_management_execution_is_unsupported(current, desired, plan,
+            registered_products=products, derivation_profile=PlanDerivationProfile.RETAINED_IMAGE_DECLARED_CHECKS_V1))
+
+    def test_unregistered_configuration_cannot_be_added_to_the_same_catalog_entry(self):
+        current, desired, products, _, _ = self.registered_pair()
+        target = desired.node("api-x")
+        desired = desired.update_node(replace(target, metadata=current.node("api-x").metadata))
+        transition = Deploy(validate_graph(current), validate_graph(desired))
+        self.assertIsNone(runtime_management_plan_profile(transition, registered_products=products))
+
+    def test_same_image_does_not_authorize_other_catalog_changes(self):
+        current, desired, products, _, new = self.registered_pair()
+        product = new.descriptor_document.product
+        # An image tag change is observable in the registered descriptor even
+        # though the graph still pins the same registry, repository and digest.
+        changed = replace(product, image=replace(product.image, tag="surprise"))
+        altered = RegisteredProduct.from_document(workspace_id=new.workspace_id,
+            descriptor_document=ProductDescriptorCodec().encode_document(changed),
+            source=InlineDescriptorSource(), imported_by="operator-a", imported_at=new.imported_at)
+        desired = desired.update_node(replace(desired.node("api-x"), metadata=selected_metadata(altered)))
+        transition = Deploy(validate_graph(current), validate_graph(desired))
+        available = tuple(p for p in products if p != new) + (altered,)
+        profile = PlanDerivationProfile.RETAINED_CONFIGURATION_DECLARED_CHECKS_V1
+        plan = derive_activity_plan(transition, profile=profile)
+        self.assertTrue(plan.ready_for_execution)
+        self.assertIsNone(runtime_management_plan_profile(transition, registered_products=available))
+        self.assertTrue(runtime_management_execution_is_unsupported(current, desired, plan,
+            registered_products=available, derivation_profile=profile))

@@ -45,6 +45,7 @@ from control_plane_kit_core.topology.graph import Node
 from control_plane_kit_core.topology.validation import (
     GraphSubject, NodeSubject, RuntimeSubject, ValidatedGraph, management_ingress_for_health_read,
 )
+from control_plane_kit_core.wrapper_configuration import WORKLOAD_NODE_CONTROL_CONFIGURATION_ENVIRONMENT
 from control_plane_kit_core.types import Protocol, RuntimeKind
 from control_plane_kit_core.verification import HttpCheck, PostgresQueryCheck, PostgresPasswordAuthentication, PostgresVerificationOperation
 
@@ -462,29 +463,31 @@ def _managed_secret_selection_update_shape(current, desired, diff):
         before.secret_selections, after.secret_selections, strict=True)) == 1
 
 
-def _same_image_product_successor(before, after):
+def _pinned_product_identity(node):
+    namespace, name, revision = node.metadata["product_identity"].split("/")
+    identity = ProductIdentity(namespace, name, int(revision))
+    ProductDescriptorDigest(node.metadata["product_descriptor_digest"])
+    registry, path = node.metadata["oci_image"].split("/", 1)
+    repository, digest = path.split("@")
+    image = OciImageReference(registry, repository, digest)
+    if identity.key != node.metadata["product_identity"] or image.execution_reference != node.metadata["oci_image"]:
+        raise ValueError("noncanonical product pin")
+    return identity
+
+
+def _same_image_product_successor(before, after, *, configuration_update=False):
     """Canonical references only; registered contract authority is external."""
-    keys = {"product_identity", "product_descriptor_digest"}
-    if (not keys <= before.metadata.keys() or not keys <= after.metadata.keys()
-            or any(before.metadata[key] == after.metadata[key] for key in keys)
-            or {**after.metadata, **{key: before.metadata[key] for key in keys}} != before.metadata):
-        return False
-    identities = []
     try:
-        for node in (before, after):
-            namespace, name, revision = node.metadata["product_identity"].split("/")
-            identity = ProductIdentity(namespace, name, int(revision))
-            ProductDescriptorDigest(node.metadata["product_descriptor_digest"])
-            registry, path = node.metadata["oci_image"].split("/", 1)
-            repository, digest = path.split("@")
-            image = OciImageReference(registry, repository, digest)
-            if (identity.key != node.metadata["product_identity"]
-                    or image.execution_reference != node.metadata["oci_image"]):
-                return False
-            identities.append(identity)
+        old, new = _pinned_product_identity(before), _pinned_product_identity(after)
     except (ValueError, TypeError, KeyError, AttributeError, OverflowError):
         return False
-    return (identities[0].namespace, identities[0].name) == (identities[1].namespace, identities[1].name)
+    if configuration_update and before.metadata == after.metadata:
+        return True
+    keys = ("product_identity", "product_descriptor_digest")
+    return (all(before.metadata[key] != after.metadata[key] for key in keys)
+        and {**after.metadata, **{key: before.metadata[key] for key in keys}} == before.metadata
+        and (old.namespace, old.name) == (new.namespace, new.name)
+        and (not configuration_update or new.contract_revision > old.contract_revision))
 
 
 def _unique_receiver_routes(node):
@@ -499,6 +502,48 @@ def _unique_receiver_routes(node):
     if len(candidates) != 1 or candidates[0][0].media_type is not ConfigurationMediaType.JSON:
         return None
     return candidates[0]
+
+
+def _retained_configuration_target(current, desired, diff):
+    """One owned instance adds public configuration, retaining its access and image."""
+    changes = diff.changes
+    if not changes or not all(isinstance(change, ModifiedChange)
+            and isinstance(change.subject, FieldSubject)
+            and isinstance(change.subject.owner, NodeSubject) for change in changes):
+        return None
+    targets = {change.subject.owner.node_id for change in changes}
+    if len(targets) != 1:
+        return None
+    node_id, = targets
+    before, after = current.graph.node(node_id), desired.graph.node(node_id)
+    restored = replace(after, public_environment=before.public_environment,
+        configuration_artifacts=before.configuration_artifacts, secret_selections=before.secret_selections,
+        metadata=before.metadata)
+    if desired.graph.update_node(restored) != current.graph:
+        return None
+    if not _same_image_product_successor(before, after, configuration_update=True):
+        return None
+    if (not set(before.public_environment) < set(after.public_environment)
+            or not set(before.configuration_artifacts) < set(after.configuration_artifacts)
+            or len(after.configuration_artifacts) != len(before.configuration_artifacts) + 1):
+        return None
+    added_names = {v.name for v in after.public_environment} - {v.name for v in before.public_environment}
+    if added_names & {HTTP_VERIFICATION_SAMPLES_CONFIGURATION_ENVIRONMENT, WORKLOAD_NODE_CONTROL_CONFIGURATION_ENVIRONMENT}:
+        return None
+    if _retained_update_wrapper(current, desired, node_id, declared_checks=True) is None:
+        return None
+    # Both graphs have complete selected uses and the deliveries are identical.
+    old_selections = {(v.reference, v.intent): v for v in before.secret_selections}
+    changed = [v for v in after.secret_selections if old_selections.get((v.reference, v.intent)) != v]
+    if changed:
+        if len(changed) != 1:
+            return None
+        chosen, = changed
+        uses = [delivery for delivery in after.secret_deliveries
+            if (delivery.reference, getattr(delivery, "intent", None)) == (chosen.reference, chosen.intent)]
+        if len(uses) != 1 or type(uses[0]) is not SecretFileDelivery:
+            return None
+    return node_id
 
 
 def _managed_declaration_update_shape(current, desired, diff):
@@ -647,6 +692,21 @@ def _compile_retained_image(current, desired, *, declared_checks):
         return _review_blocked(_compile_graph_activity_plan(current, desired, diff=diff), diff)
 
     node_id = diff.changes[0].subject.owner.node_id
+    return _compile_retained_reconciliation(current, desired, diff, node_id, declared_checks=declared_checks)
+
+
+def compile_retained_configuration_declared_checks_activity_plan(
+        current: ValidatedGraph, desired: ValidatedGraph) -> ActivityPlan:
+    """Replace a same-image instance only for its declared public configuration change."""
+    _require_pair(current, desired)
+    diff = diff_graphs(current, desired)
+    node_id = _retained_configuration_target(current, desired, diff)
+    if node_id is None:
+        return _review_blocked(_compile_graph_activity_plan(current, desired, diff=diff), diff)
+    return _compile_retained_reconciliation(current, desired, diff, node_id, declared_checks=True)
+
+
+def _compile_retained_reconciliation(current, desired, diff, node_id, *, declared_checks):
     base = _compile_graph_activity_plan(current, desired, diff=diff,
         retained_http_sample_node=node_id if declared_checks else None)
     if not base.ready_for_execution:

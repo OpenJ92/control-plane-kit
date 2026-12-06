@@ -2334,3 +2334,73 @@ class ExistingRuntimeBootstrapTests(unittest.TestCase):
                         replace(desired, public_ingresses=desired.public_ingresses[:1])):
             with self.subTest(graph=changed.name):
                 self.assertFalse(self.compile(current, changed).ready_for_execution)
+
+
+class RetainedConfigurationDeclaredChecksTests(unittest.TestCase):
+    def pair(self, *, rotate=True):
+        from control_plane_kit_core.secret_selections import SecretVersionSelection
+        from control_plane_kit_core.secrets import SecretFileDelivery
+
+        current, _ = RetainedImageDeclaredChecksTests().pair()
+        target = current.node("workload")
+        policy = SecretFileDelivery("/run/secrets/settings", SecretReference("secret://workspace/settings"),
+            SecretUseIntent.APPLICATION_CONTROL_TOKEN)
+        pinned = SecretVersionSelection(policy.reference, policy.intent, "policy-v1")
+        before = replace(target, secret_deliveries=(*target.secret_deliveries, policy),
+            secret_selections=(*target.secret_selections, pinned))
+        current = current.update_node(before)
+        artifact = ConfigurationArtifact("metrics", "/etc/app/metrics.json", ConfigurationMediaType.JSON, "{}")
+        desired = current.update_node(replace(before,
+            configuration_artifacts=(*before.configuration_artifacts, artifact),
+            public_environment=(*before.public_environment, PublicStaticEnvironmentBinding("METRICS_MODE", "http"),
+                PublicStaticEnvironmentBinding("METRICS_FILE", artifact.target_path)),
+            secret_selections=tuple(replace(value, version_id="policy-v2") if rotate and value == pinned else value
+                for value in before.secret_selections),
+            metadata={**before.metadata, "product_identity": "test/sample/2", "product_descriptor_digest": "b" * 64}))
+        return current, desired
+
+    def compile(self, before, after):
+        current, desired = validate_graph(before), validate_graph(after)
+        current.require_valid()
+        desired.require_valid()
+        return core.compile_retained_configuration_declared_checks_activity_plan(current, desired)
+
+    def test_add_instance_configuration_with_and_without_secret_rotation(self):
+        for rotate in (False, True):
+            with self.subTest(rotate=rotate):
+                before, after = self.pair(rotate=rotate)
+                plan = self.compile(before, after)
+                self.assertTrue(plan.ready_for_execution, ActivityPlanDescriptorCodec().encode(plan))
+                reconcile, = (a for a in plan.activities if type(a.operation) is ReconcileNode)
+                observation, = (a for a in plan.activities if type(a.operation) is core.ObserveNodeHealth)
+                wait, = (a for a in plan.activities if type(a.operation) is WaitForHealthy)
+                self.assertEqual((reconcile.operation.target.node_id, observation.operation.node_id,
+                    wait.operation.target.node_id), ("workload",) * 3)
+                self.assertIn(reconcile.activity_id, predecessors(plan, observation))
+                self.assertIn(observation.activity_id, predecessors(plan, wait))
+                self.assertEqual(len(plan.activities), 6)
+                self.assertEqual(self.compile(after, after).activities, ())
+
+    def test_access_image_and_unrelated_work_do_not_acquire_configuration_authority(self):
+        before, after = self.pair()
+        target = after.node("workload")
+        neighbor = after.node("added-workload")
+        for invalid in (after.update_node(replace(target, runtime_authority_deliveries=())),
+                after.update_node(replace(target, metadata={**target.metadata,
+                    "oci_image": "registry.example.invalid/apps/sample@sha256:" + "c" * 64})),
+                after.update_node(replace(neighbor, metadata={"unrelated": "edit"}))):
+            with self.subTest(node=invalid.name):
+                self.assertFalse(self.compile(before, invalid).ready_for_execution)
+
+    def test_rotated_use_is_a_single_file_even_with_an_independent_reference_binding(self):
+        from control_plane_kit_core.secrets import SecretReferenceEnvironmentDelivery
+
+        before, after = self.pair()
+        target = before.node("workload")
+        policy = next(d for d in target.secret_deliveries if getattr(d, "target_path", "") == "/run/secrets/settings")
+        for extra, expected in ((SecretReferenceEnvironmentDelivery("SETTINGS_REF", policy.reference), True),
+                (replace(policy, target_path="/run/secrets/duplicate-settings"), False)):
+            with self.subTest(kind=type(extra).__name__):
+                left, right = (graph.update_node(replace(graph.node("workload"),
+                    secret_deliveries=(*graph.node("workload").secret_deliveries, extra))) for graph in (before, after))
+                self.assertEqual(self.compile(left, right).ready_for_execution, expected)

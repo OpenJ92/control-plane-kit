@@ -830,6 +830,29 @@ class ExecutionInvocationService:
                 and invocation.original_event_id == bound.marker.original_event_id
                 and invocation.target_fingerprint == secret_invocation_target_fingerprint(grant))
 
+    def _require_configuration_resolutions(self, uow, bound, original, request, scopes):
+        """Verify every prepared lookup against its current grant before incumbent removal."""
+        effect = runtime_effect_request_for_intent(bound.start.intent,
+            effect_id=bound.marker.original_event_id, secret_resolution_grants=())
+        for use in bound.profile.required_uses:
+            command = secret_authorization_command(effect, use, actor_subject=original.actor_id,
+                requested_at=bound.started.attempt.original_start_event.occurred_at,
+                actor_scopes=scopes, session_id=request.identity.session_id)
+            grant = uow.stores.secret_use_authorizations.for_correlation(effect.source.workspace_id, command.correlation_id)
+            _require(grant is not None)
+            validate_authorized_secret_use(grant)
+            authorize = (authorize_secret_version_use_in_unit_of_work if type(grant) is AuthorizedSecretVersionUse
+                else authorize_secret_use_in_unit_of_work)
+            retained, _ = authorize(uow, command)
+            _require(retained == grant)
+            invocation = uow.stores.execution.command_invocation_for_slot(bound.context.receipt,
+                activity_id=bound.marker.activity_id, kind=Kind.SECRET_RESOLUTION, authorization_id=grant.authorization_id)
+            _require(invocation is not None and invocation.disposition is Disposition.ADMITTED
+                and invocation.outcome is Outcome.RETURNED and invocation.attempt == bound.marker.attempt
+                and invocation.original_event_id == bound.marker.original_event_id
+                and invocation.request_fingerprint == bound.marker.request_fingerprint
+                and invocation.target_fingerprint == secret_invocation_target_fingerprint(grant))
+
     def _runtime_history(self, stores, bound, kind, authorization_id):
         _require(type(bound) in (_BoundRuntimeInvocations, _BoundHandoffInvocations) and bound.service is self)
         marker, runtime, profile = self._runtime_material(stores, bound.context, bound.start, bound.started,
@@ -1123,8 +1146,10 @@ class ExecutionInvocationService:
                     if acquisition_handoff or (ordinary and (bound.profile.http_sample or bound.profile.managed_verification)):
                         self._require_ordinary_support(bound)
                         scopes = SIGNED_CHECK_SCOPES
-                    if type(bound) is _BoundHandoffInvocations:
-                        # Secret delivery and final dispatch both use B's current grants.
+                    configuration_dispatch = (type(bound) is _BoundRuntimeInvocations
+                        and kind is Kind.PREPARED_RUNTIME_DISPATCH and bound.start.intent.configuration_predecessor is not None)
+                    if configuration_dispatch or type(bound) is _BoundHandoffInvocations:
+                        # Final dispatch checks the current authority for every material it depends on.
                         if bound.profile.required_uses:
                             scopes = (PolicyScope.EXECUTION_OPERATE, PolicyScope.SECRET_PROVIDER_USE)
                     request, original, decision = self._current_runtime_guard(uow, bound, scopes)
@@ -1136,6 +1161,8 @@ class ExecutionInvocationService:
                             raise ExecutionInvocationDenied(marker.invocation_id)
                         self._verify_ordinary_handoff(stores, bound, marker)
                     if decision.allowed:
+                        if configuration_dispatch:
+                            self._require_configuration_resolutions(uow, bound, original, request, decision.effective_scopes)
                         if type(bound) is _BoundHandoffInvocations and kind is Kind.PREPARED_RUNTIME_DISPATCH:
                             self._require_successor_resolutions(uow, bound, original, request, decision.effective_scopes)
                         if ordinary and check is not None and check.postgres_readiness:

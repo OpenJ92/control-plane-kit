@@ -67,7 +67,7 @@ from control_plane_kit_core.secret_installation import (
     secret_material_selection_fingerprint,
 )
 from control_plane_kit_core.secret_version_grants import (
-    SecretVersionResolutionGrant, validate_resolution_grant,
+    SecretVersionResolutionGrant, validate_resolution_grant, secret_material_commitment,
 )
 from control_plane_kit_core.secret_selections import author_secret_selections
 from control_plane_kit_core.secrets import (
@@ -208,14 +208,19 @@ class RecordingRuntime:
             if type(request.operation) in (StartNode, ReconcileNode))
         consumers = tuple(grant for grant in request.secret_resolution_grants
             if type(grant) is SecretVersionResolutionGrant)
-        test.assertCountEqual(tuple(grant.selection for grant in consumers), selected)
+        prior = request.configuration_predecessor
+        previous = () if prior is None else prior.previous.secret_selections
+        test.assertCountEqual(tuple(grant.selection for grant in consumers),
+            (*selected, *(selection for selection in previous if selection not in selected)))
         fingerprint = runtime_effect_intent_fingerprint(runtime_effect_intent_for_request(request))
         selection_fingerprint = secret_material_selection_fingerprint(request) if selected else None
         for grant in consumers:
+            expected_commitment = (selection_fingerprint if grant.selection in selected else
+                secret_material_commitment(request.source.workspace_id, prior.previous))
             test.assertEqual((grant.workspace_id, grant.operation_id, grant.run_id,
                 grant.activity_id, grant.effect_id, grant.request_fingerprint, grant.selection_fingerprint),
                 (request.source.workspace_id, request.source.request_id, request.source.run_id.value,
-                 request.activity_id.value, request.effect_id, fingerprint, selection_fingerprint))
+                 request.activity_id.value, request.effect_id, fingerprint, expected_commitment))
         self.calls.append(request)
         test.effect_order.append(request.activity_id.value)
         if type(request.operation) is StartNode:
@@ -240,10 +245,12 @@ class RecordingRuntime:
                     or configuration_invocation_selection_fingerprint(correlation.selection),
                     self.installation_disposition,
                     (self.containers[request.operation.target.node_id]
-                        if request.retained_image_predecessor is not None else "1" * 64),
+                        if request.retained_image_predecessor is not None or prior is not None else "1" * 64),
                     "2" * 64,
                 )
             evidence["configuration_installation_receipt"] = configuration.descriptor()
+            if prior is not None:
+                self.containers[request.operation.target.node_id] = configuration.current_realization_fingerprint
         if request.kind is RuntimeEffectKind.CONFIGURATION_ACTIVITY_V1:
             context = configuration_invocation_correlation_for_request(request)
             configuration_selection = configuration_invocation_selection_fingerprint(context.selection)

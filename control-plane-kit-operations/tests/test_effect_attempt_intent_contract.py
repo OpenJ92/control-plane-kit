@@ -131,6 +131,11 @@ EXACT_IMPORT_SURFACE = (
     ),
     architecture_testing.ImportSurfaceEntry(
         "control_plane_kit_core.runtime_effects",
+        "ConfigurationPredecessor",
+        None,
+    ),
+    architecture_testing.ImportSurfaceEntry(
+        "control_plane_kit_core.runtime_effects",
         "RetainedImagePredecessor",
         None,
     ),
@@ -230,6 +235,9 @@ EXACT_CALL_SURFACE = (
     ),
     architecture_testing.ResolvedCallTarget(
         "control_plane_kit_core.runtime_effect_observation.runtime_effect_request_for_intent"
+    ),
+    architecture_testing.ResolvedCallTarget(
+        "control_plane_kit_core.runtime_effects.ConfigurationPredecessor.from_descriptor"
     ),
     architecture_testing.ResolvedCallTarget(
         "control_plane_kit_core.runtime_effects.RetainedImagePredecessor.from_descriptor"

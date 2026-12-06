@@ -30,7 +30,7 @@ from control_plane_kit_core.environment import (
 from control_plane_kit_core.operations.execution import EffectResultKind
 from control_plane_kit_core.operations.run_identity import RunId
 from control_plane_kit_core.planning import (
-    ActivityId, ActivityOperation, CleanupConfigurationInstances, ReconcileNode, ReviewChange, StartNode,
+    ActivityId, ActivityOperation, CleanupConfigurationInstances, NodeTarget, ReconcileNode, ReviewChange, StartNode,
 )
 from control_plane_kit_core.planning.codec import (
     ActivityPlanDescriptorError,
@@ -59,6 +59,7 @@ from control_plane_kit_core.secrets import (
     CredentialReference,
     SecretResolutionError,
     SecretResolutionGrant,
+    SecretFileDelivery,
 )
 from control_plane_kit_core.secret_selections import (
     SecretSelection, SecretVersionSelection, normalize_secret_selections,
@@ -464,6 +465,129 @@ def _validate_retained_image_predecessor(effect):
         raise RuntimeEffectContractError("retained image predecessor does not match the approved pair")
 
 
+_CONFIGURATION_PREDECESSOR_PROFILE = "docker.configuration-predecessor.v1"
+
+
+@dataclass(frozen=True)
+class ConfigurationPredecessor:
+    """The accepted incumbent and its allocations. Carries no resolution grants."""
+
+    previous: RuntimeProductMaterial
+    previous_instances: ConfigurationInstanceSelection
+    prior_request_fingerprint: str
+    current_realization_fingerprint: str
+    binding_fingerprint: str
+
+    def __post_init__(self):
+        if type(self.previous) is not RuntimeProductMaterial or type(self.previous_instances) is not ConfigurationInstanceSelection:
+            raise RuntimeEffectContractError("configuration predecessor requires exact incumbent material")
+        for digest in (self.prior_request_fingerprint, self.current_realization_fingerprint, self.binding_fingerprint):
+            if type(digest) is not str or not re.fullmatch(r"[0-9a-f]{64}", digest):
+                raise RuntimeEffectContractError("configuration predecessor fingerprint is malformed")
+
+    def descriptor(self):
+        return {
+            "profile": _CONFIGURATION_PREDECESSOR_PROFILE,
+            "previous": self.previous.descriptor(),
+            "previous_instances": ConfigurationInstanceSelectionCodec().encode(self.previous_instances),
+            "prior_request_fingerprint": self.prior_request_fingerprint,
+            "current_realization_fingerprint": self.current_realization_fingerprint,
+            "binding_fingerprint": self.binding_fingerprint,
+        }
+
+    @classmethod
+    def from_descriptor(cls, value):
+        _require_keys(value, {"profile", "previous", "previous_instances", "prior_request_fingerprint",
+                              "current_realization_fingerprint", "binding_fingerprint"}, "configuration predecessor")
+        if value["profile"] != _CONFIGURATION_PREDECESSOR_PROFILE:
+            raise RuntimeEffectContractError("unknown configuration predecessor profile")
+        return cls(RuntimeProductMaterial.from_descriptor(_mapping(value, "previous", "configuration predecessor")),
+                   ConfigurationInstanceSelectionCodec().decode(value["previous_instances"]),
+                   value["prior_request_fingerprint"], value["current_realization_fingerprint"], value["binding_fingerprint"])
+
+    @classmethod
+    def for_materials(cls, *, workspace_id, plan_id, base_graph_id, desired_graph_id, authority_ref,
+                      previous, desired, previous_instances, desired_instances,
+                      prior_request_fingerprint, current_realization_fingerprint):
+        if (type(previous) is not RuntimeProductMaterial or type(desired) is not RuntimeProductMaterial
+                or type(authority_ref) is not RuntimeAuthorityReference or base_graph_id == desired_graph_id):
+            raise RuntimeEffectContractError("configuration predecessor has no approved graph pair")
+        for text in (workspace_id, plan_id, base_graph_id, desired_graph_id):
+            _required_text(text, "configuration predecessor source")
+        _require_configuration_successor(previous, desired)
+        for material, instances in ((previous, previous_instances), (desired, desired_instances)):
+            _validate_configuration_effect(RuntimeEffectKind.CONFIGURATION_ACTIVITY_V1,
+                ReconcileNode(NodeTarget(material.node_id)), workspace_id, (material,),
+                material.runtime_authority_deliveries, instances)
+            if any(access.authority_ref != authority_ref for access in material.runtime_authority_deliveries):
+                raise RuntimeEffectContractError("configuration predecessor runtime authority changed")
+        if not set(previous_instances.instances) < set(desired_instances.instances):
+            raise RuntimeEffectContractError("configuration replacement must preserve all accepted file allocations")
+        document = {
+            "profile": _CONFIGURATION_PREDECESSOR_PROFILE,
+            "workspace_id": workspace_id, "plan_id": plan_id, "base_graph_id": base_graph_id,
+            "desired_graph_id": desired_graph_id, "authority_ref": authority_ref.descriptor(),
+            "previous": previous.descriptor(), "desired": desired.descriptor(),
+            "previous_instances": ConfigurationInstanceSelectionCodec().encode(previous_instances),
+            "desired_instances": ConfigurationInstanceSelectionCodec().encode(desired_instances),
+            "prior_request_fingerprint": prior_request_fingerprint,
+            "current_realization_fingerprint": current_realization_fingerprint,
+        }
+        return cls(previous, previous_instances, prior_request_fingerprint, current_realization_fingerprint,
+                   sha256(rfc8785.dumps(document)).hexdigest())
+
+
+def _require_configuration_successor(previous, desired):
+    old, new = previous.product, desired.product
+    left, right = old.runtime_contract, new.runtime_contract
+    if previous.reference != desired.reference:
+        if (old.identity.namespace != new.identity.namespace or old.identity.name != new.identity.name
+                or old.identity.contract_revision >= new.identity.contract_revision
+                or previous.reference.descriptor_sha256 == desired.reference.descriptor_sha256):
+            raise RuntimeEffectContractError("configuration successor is not a revision of the same product")
+    if (not set(left.configuration_artifacts).issubset(right.configuration_artifacts)
+            or len(right.configuration_artifacts) != len(left.configuration_artifacts) + 1
+            or not set(previous.public_environment).issubset(desired.public_environment)
+            or not set(left.public_environment).issubset(right.public_environment)):
+        raise RuntimeEffectContractError("configuration successor must preserve existing files and public bindings")
+    allowed_contract = replace(left, configuration_artifacts=right.configuration_artifacts,
+                               public_environment=right.public_environment)
+    allowed_product = replace(old, identity=new.identity, runtime_contract=allowed_contract)
+    if replace(previous, reference=desired.reference, product=allowed_product,
+               public_environment=desired.public_environment, secret_selections=desired.secret_selections) != desired:
+        raise RuntimeEffectContractError("configuration successor changes unrelated runtime material")
+    rotated = [(a, b) for a, b in zip(previous.secret_selections, desired.secret_selections) if a != b]
+    if (len(previous.secret_selections) != len(desired.secret_selections)
+            or any(type(s) is not SecretVersionSelection for s in (*previous.secret_selections, *desired.secret_selections))
+            or len(rotated) > 1):
+        raise RuntimeEffectContractError("configuration replacement requires stable pinned deliveries")
+    for old_selection, new_selection in rotated:
+        uses = [d for d in left.secret_deliveries
+                if (d.reference, getattr(d, "intent", None)) == (old_selection.reference, old_selection.intent)]
+        if (replace(old_selection, version_id=new_selection.version_id) != new_selection
+                or len(uses) != 1 or type(uses[0]) is not SecretFileDelivery):
+            raise RuntimeEffectContractError("configuration replacement may rotate only the same pinned file")
+
+
+def _validate_configuration_predecessor(effect):
+    binding = effect.configuration_predecessor
+    if binding is None:
+        return
+    if (type(binding) is not ConfigurationPredecessor or effect.retained_image_predecessor is not None
+            or effect.kind is not RuntimeEffectKind.CONFIGURATION_ACTIVITY_V1 or effect.runtime_kind is not RuntimeKind.DOCKER
+            or type(effect.operation) is not ReconcileNode or len(effect.products) != 1
+            or effect.operation.target.node_id != effect.products[0].node_id):
+        raise RuntimeEffectContractError("configuration predecessor requires a single Docker reconciliation")
+    source = effect.source
+    expected = ConfigurationPredecessor.for_materials(workspace_id=source.workspace_id, plan_id=source.plan_id,
+        base_graph_id=source.base_graph_id, desired_graph_id=source.desired_graph_id, authority_ref=effect.authority_ref,
+        previous=binding.previous, desired=effect.products[0], previous_instances=binding.previous_instances,
+        desired_instances=effect.configuration_instances, prior_request_fingerprint=binding.prior_request_fingerprint,
+        current_realization_fingerprint=binding.current_realization_fingerprint)
+    if binding != expected:
+        raise RuntimeEffectContractError("configuration predecessor does not match the approved pair")
+
+
 @dataclass(frozen=True, order=True)
 class GatewayTargetId:
     """Stable target identity derived from node id x provider socket."""
@@ -640,6 +764,7 @@ class RuntimeEffectRequest:
     products: tuple[RuntimeProductMaterial, ...] = ()
     configuration_instances: ConfigurationInstanceSelection | None = None
     retained_image_predecessor: RetainedImagePredecessor | None = None
+    configuration_predecessor: ConfigurationPredecessor | None = None
 
     def __post_init__(self) -> None:
         _required_text(self.effect_id, "effect_id")
@@ -726,13 +851,17 @@ class RuntimeEffectRequest:
         )
         _validate_selected_target_material(self.operation, self.products)
         _validate_retained_image_predecessor(self)
+        _validate_configuration_predecessor(self)
         _validate_resolution_grants(self)
 
     def descriptor(self) -> dict[str, object]:
         _validate_selected_target_material(self.operation, self.products)
         _validate_retained_image_predecessor(self)
+        _validate_configuration_predecessor(self)
         return {
             "effect_id": self.effect_id,
+            **({"configuration_predecessor": self.configuration_predecessor.descriptor()}
+               if self.configuration_predecessor is not None else {}),
             **({"retained_image_predecessor": self.retained_image_predecessor.descriptor()}
                if self.retained_image_predecessor is not None else {}),
             **({"configuration_instances": ConfigurationInstanceSelectionCodec().encode(self.configuration_instances)}
@@ -767,15 +896,23 @@ def _validate_resolution_grants(request):
                 raise ValueError
             material = request.products[0]
             request_fingerprint = request_intent_commitment(request.descriptor())
-            selection_fingerprint = secret_material_commitment(request.source.workspace_id, material)
+            desired_commitment = secret_material_commitment(request.source.workspace_id, material)
+            commitments = dict.fromkeys(material.secret_selections, desired_commitment)
+            if request.configuration_predecessor is not None:
+                if len({grant.authorization_id for grant in consumers}) != len(consumers):
+                    raise RuntimeEffectContractError("configuration replacement requires separate version authorizations")
+                previous = request.configuration_predecessor.previous
+                prior_commitment = secret_material_commitment(request.source.workspace_id, previous)
+                for selection in previous.secret_selections:
+                    commitments.setdefault(selection, prior_commitment)
             for grant in consumers:
-                if (grant.selection not in material.secret_selections
+                if (grant.selection not in commitments
                         or grant.operation_id != request.source.request_id
                         or grant.run_id != request.source.run_id.value
                         or grant.activity_id != request.activity_id.value
                         or grant.effect_id != request.effect_id
                         or grant.request_fingerprint != request_fingerprint
-                        or grant.selection_fingerprint != selection_fingerprint):
+                        or grant.selection_fingerprint != commitments[grant.selection]):
                     raise ValueError
         for grant in grants:
             if (grant.workspace_id != request.source.workspace_id

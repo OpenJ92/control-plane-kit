@@ -805,7 +805,8 @@ def _require_original_observation_plan(original, plan, *, request=None):
                 raise ValueError
         return plan.derivation_profile in (
             PlanDerivationProfile.MANAGED_UPDATE_V1, PlanDerivationProfile.RETAINED_IMAGE_INGRESS_V1,
-            PlanDerivationProfile.RETAINED_IMAGE_DECLARED_CHECKS_V1)
+            PlanDerivationProfile.RETAINED_IMAGE_DECLARED_CHECKS_V1,
+            PlanDerivationProfile.RETAINED_CONFIGURATION_DECLARED_CHECKS_V1)
     except (ValueError, TypeError, AttributeError, KeyError, RecursionError):
         pass
     raise OperationsRecordError("effect outcome original plan is invalid") from None
@@ -819,8 +820,11 @@ def _require_replaced_installation(plan, material, receipt):
     """
     if receipt is None or receipt.disposition is not ConfigurationInstallationDisposition.REPLACED:
         raise ValueError
-    if plan.derivation_profile is PlanDerivationProfile.RETAINED_IMAGE_DECLARED_CHECKS_V1:
-        predecessor = material.retained_image_predecessor
+    if plan.derivation_profile in (PlanDerivationProfile.RETAINED_IMAGE_DECLARED_CHECKS_V1,
+            PlanDerivationProfile.RETAINED_CONFIGURATION_DECLARED_CHECKS_V1):
+        predecessor = (material.configuration_predecessor
+            if plan.derivation_profile is PlanDerivationProfile.RETAINED_CONFIGURATION_DECLARED_CHECKS_V1
+            else material.retained_image_predecessor)
         if predecessor is None or receipt.prior_realization_fingerprint != predecessor.current_realization_fingerprint:
             raise ValueError
 

@@ -103,6 +103,101 @@ class ConfigurationInstanceIntentTests(EffectAttemptIntentFixture, unittest.Test
                 "accepted configuration material is unavailable"):
             _propose_configuration(identity, intent, (wrong_slot, before["route"]))
 
+    def test_approved_additive_replacement_births_one_slot_and_preserves_exact_incumbent(self):
+        identity = EffectAttemptIdentity(RunId("run-successor"), "replace", 1)
+        previous = self.configuration_intent()
+        accepted = previous.configuration_instances.instances
+        product = previous.products[0]
+        contract = product.product.runtime_contract
+        added = ConfigurationArtifact("listener", "/etc/service/listener.json",
+            ConfigurationMediaType.JSON, '{"enabled":true}')
+        desired = replace(product, product=replace(product.product, runtime_contract=replace(contract,
+            configuration_artifacts=(*contract.configuration_artifacts, added))))
+        pending = replace(previous, products=(desired,), configuration_instances=None,
+            kind=RuntimeEffectKind.REALIZE_ACTIVITY)
+        with self.assertRaises(OperationsRecordError):
+            _propose_configuration(identity, pending, accepted)
+        selected = _propose_configuration(identity, pending, accepted, allow_new_slots=True)
+        refs = {ref.artifact_id: ref for ref in selected.configuration_instances.instances}
+        self.assertEqual(refs["service-config"], accepted[0])
+        self.assertEqual(refs["listener"].content_digest, added.content_digest)
+        self.assertNotEqual(refs["listener"].allocation_id, accepted[0].allocation_id)
+        wrong = replace(accepted[0], artifact_id="departed")
+        with self.assertRaises(OperationsRecordError):
+            _propose_configuration(identity, pending, (wrong,), allow_new_slots=True)
+        with self.assertRaises(OperationsRecordError):
+            _propose_configuration(identity, pending, (replace(accepted[0], target_path="/different/location.json"),),
+                allow_new_slots=True)
+
+    def test_rotated_old_version_needs_an_independent_grant_bound_to_the_same_replacement(self):
+        from control_plane_kit_core.planning import ReconcileNode, NodeTarget
+        from control_plane_kit_core.runtime_effect_observation import runtime_effect_request_for_intent
+        from control_plane_kit_core import runtime_effects
+        from control_plane_kit_core.secret_version_grants import secret_material_commitment
+        from control_plane_kit_core.policies import PolicyScope
+        from control_plane_kit_operations.runtime_secret_uses import (
+            required_prepared_runtime_secret_uses, secret_authorization_command)
+        from control_plane_kit_core.environment import PublicStaticEnvironmentBinding
+        previous_intent = self.configuration_intent()
+        old = replace(previous_intent.products[0], pull_authority=None)
+        old_selection, = old.secret_selections
+        from control_plane_kit_core.secrets import SecretFileDelivery
+        contract = replace(old.product.runtime_contract, secret_deliveries=(
+            SecretFileDelivery("/run/secrets/policy.json", old_selection.reference, old_selection.intent),))
+        old = replace(old, product=replace(old.product, runtime_contract=contract))
+        added = ConfigurationArtifact("health", "/etc/service/health.json", ConfigurationMediaType.JSON, "{}")
+        desired_contract = replace(contract, configuration_artifacts=(*contract.configuration_artifacts, added))
+        new_selection = replace(old_selection, version_id="version-2")
+        desired = replace(old, product=replace(old.product, runtime_contract=desired_contract), public_environment=(*old.public_environment,
+            PublicStaticEnvironmentBinding("ENABLE_HEALTH", "true")), secret_selections=(new_selection,))
+        identity = EffectAttemptIdentity(RunId("run-b"), "replace", 1)
+        from tests.test_secret_version_dispatch import selected_context, RecordingVersionAdapter, VersionAuthorizer, registration
+        from control_plane_kit_operations.runtime_effects import runtime_effect_request_for_context
+        from control_plane_kit_core.runtime_effect_observation import runtime_effect_intent_for_request
+        context = selected_context(with_authority=True, operation=ReconcileNode(NodeTarget("api")))
+        coordinates = runtime_effect_intent_for_request(runtime_effect_request_for_context(context))
+        intent = replace(coordinates, products=(desired,))
+        prior_instances = previous_intent.configuration_instances
+        intent = _propose_configuration(identity, intent, prior_instances.instances, allow_new_slots=True)
+        language = getattr(runtime_effects, "ConfigurationPredecessor", None)
+        self.assertIsNotNone(language, "configuration replacement must retain its prior selection")
+        binding = language.for_materials(workspace_id=intent.source.workspace_id, plan_id=intent.source.plan_id,
+            base_graph_id=intent.source.base_graph_id, desired_graph_id=intent.source.desired_graph_id,
+            authority_ref=intent.authority_ref, previous=old, desired=desired, previous_instances=prior_instances,
+            desired_instances=intent.configuration_instances, prior_request_fingerprint="1"*64,
+            current_realization_fingerprint="2"*64)
+        intent = replace(intent, configuration_predecessor=binding)
+        self.assertEqual(_decode_runtime_effect_intent(_encode_runtime_effect_intent(intent)), intent)
+        request = runtime_effect_request_for_intent(intent, effect_id=context.intent_event.event_id)
+        self.assertEqual(set(required_prepared_runtime_secret_uses(request, None)), {old_selection, new_selection})
+        options = dict(actor_subject="worker-a", requested_at="2026-12-05T10:00:00Z",
+            actor_scopes=(PolicyScope.SECRET_PROVIDER_USE,), session_id="session-a")
+        before = secret_authorization_command(request, old_selection, **options)
+        after = secret_authorization_command(request, new_selection, **options)
+        self.assertEqual(before.request_fingerprint, runtime_effect_intent_fingerprint(intent))
+        self.assertEqual(after.request_fingerprint, before.request_fingerprint)
+        self.assertEqual(before.selection_fingerprint, secret_material_commitment(intent.source.workspace_id, old))
+        self.assertEqual(after.selection_fingerprint, secret_material_commitment(intent.source.workspace_id, desired))
+        self.assertNotEqual(before.correlation_id, after.correlation_id)
+        with self.assertRaises(InvalidOperationCommand):
+            secret_authorization_command(request, replace(old_selection, version_id="unselected"), **options)
+
+        from control_plane_kit_operations.coordinator import RuntimeInterpreterDispatcher
+        from control_plane_kit_core.runtime_effects import EffectResultKind
+        authorizer = VersionAuthorizer()
+        successor_only = authorizer.authorize_version_resolution(after)
+        # The provider returns the grant it has for the new version when the
+        # dispatcher asks for the old one. No prepared dispatch can use it.
+        authorizer.substitute = lambda grant: successor_only if grant.selection == old_selection else grant
+        adapter = RecordingVersionAdapter()
+        dispatcher = RuntimeInterpreterDispatcher({request.runtime_kind:
+            registration(adapter, exact_version_execute_with_authority=True)}, secret_use_authorizer=authorizer)
+        result = dispatcher.execute_runtime(context, request)
+        self.assertIs(result.kind, EffectResultKind.UNSUPPORTED)
+        self.assertEqual(result.failure.code, "secret.use-not-authorized")
+        self.assertEqual(adapter.calls, [])
+        self.assertIn(old_selection, [command.selection for command in authorizer.version_commands])
+
 
 class ConfigurationCleanupTranslationTests(unittest.TestCase):
     def test_cleanup_without_pinned_runtime_refuses_before_generic_target_access(self):

@@ -412,9 +412,9 @@ class _TwoIngressRuntime(ProfiledRecordingRuntime):
         # Preserve both the profiled consumer/receipt checks and base port behavior.
         if invocations is None:
             return super().execute_with_authority(request, authority)
-        grant, = request.secret_resolution_grants
-        permit = invocations.admit("secret-resolution", authorization_id=grant.authorization_id)
-        invocations.record_outcome(permit, "returned")
+        for grant in request.secret_resolution_grants:
+            permit = invocations.admit("secret-resolution", authorization_id=grant.authorization_id)
+            invocations.record_outcome(permit, "returned")
         if (capture := getattr(self, "capture_original_port", None)) is not None:
             capture(invocations)
         if (before_dispatch := getattr(self, "before_dispatch", None)) is not None:

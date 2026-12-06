@@ -26,3 +26,7 @@ and read-only observation. Historical descriptors omit the field.
 Operations selects the successful prior receipt, checks current registration and
 authorizes dispatch. Docker checks the observed container and mounts before
 removal. The predecessor descriptor contains product pins and fingerprints only.
+
+## Same-image configuration predecessor
+
+For a single owned Docker node adding public startup settings and a read-only file, the request binds the accepted old material and its file allocations to the proposed material and allocations. Both sides identify the same image and runtime access. The predecessor keeps its historical request and observed container fingerprints. A changed selection on an existing protected file requires separate, version-specific authorizations for the old and new reads. Raw credentials are excluded from this evidence. Requests that omit the new optional field keep their original representation.

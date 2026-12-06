@@ -777,7 +777,8 @@ class ActivityPlanningCommandService:
                 invalid_receiver = True
             if invalid_receiver:
                 raise ActivityPlanningError("receiver reference admission is unavailable")
-            if (profile is PlanDerivationProfile.RETAINED_IMAGE_DECLARED_CHECKS_V1
+            if (profile in (PlanDerivationProfile.RETAINED_IMAGE_DECLARED_CHECKS_V1,
+                    PlanDerivationProfile.RETAINED_CONFIGURATION_DECLARED_CHECKS_V1)
                     and retained_image_has_pull_authority(unit_of_work.stores.image_pull_authorities,
                         command.workspace_id, plan, transition.desired.graph, products)):
                 raise InvalidOperationCommand("retained image replacement requires no image pull authority")
