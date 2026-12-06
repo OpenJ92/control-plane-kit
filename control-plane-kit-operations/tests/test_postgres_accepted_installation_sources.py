@@ -716,11 +716,12 @@ class PostgresTwoIngressAcceptanceTests(ManagedApplicationFixture):
             self.assertEqual(changed.rowcount, 1)
         self.assertIsNone(read())
         before = self.rows("cpk_effect_attempts")
-        from control_plane_kit_operations.coordinator import ExecutionCommandPreparationFailure
-        with self.assertRaises(ExecutionCommandPreparationFailure) as caught:
+        from control_plane_kit_operations.cpk_server import CpkServerExecutionCommandFailure
+        with self.assertRaises(CpkServerExecutionCommandFailure) as caught:
             await self.execute_one()
-        self.assertEqual(caught.exception.category, "material-unavailable")
-        self.assertEqual(caught.exception.diagnostic_status, "recorded")
+        diagnostic = caught.exception.descriptor()["error"]["diagnostic"]
+        self.assertEqual(diagnostic["category"], "material-unavailable")
+        self.assertEqual(diagnostic["receipt_status"], "recorded")
         self.assertEqual(self.rows("cpk_effect_attempts"), before)
         self.assertEqual(captured, [])
         self.assertEqual(self.health.native_reads, [])

@@ -655,7 +655,7 @@ class PostgresGraphTopologyStore:
         from .configuration_cleanup_phase_read_bounds import _phase_columns
         columns = _phase_columns(self._connection, "graph", (graph_id,), columns)
         if (read := _active_read(self._connection)) is not None:
-            rows = read.bounded_rows("cpk_graph_versions", columns, "graph_id=%s", (graph_id,))
+            rows = read.immutable_point("cpk_graph_versions", columns, "graph_id=%s", (graph_id,))
             if not rows:
                 raise KeyError("graph is unavailable")
             return _graph_record(rows[0])
@@ -790,7 +790,7 @@ class PostgresRealizedGraphProjectionStore:
         from .configuration_cleanup_phase_read_bounds import _phase_columns
         columns = _phase_columns(self._connection, "projection", (projection_id,), columns)
         if (read := _active_read(self._connection)) is not None:
-            rows = read.bounded_rows("cpk_realized_graph_projections", columns, "projection_id=%s", (projection_id,))
+            rows = read.immutable_point("cpk_realized_graph_projections", columns, "projection_id=%s", (projection_id,))
             if not rows:
                 raise KeyError("realized graph projection is unavailable")
             return _realized_graph_projection_record(rows[0])

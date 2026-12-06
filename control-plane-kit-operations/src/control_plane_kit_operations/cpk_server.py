@@ -99,7 +99,8 @@ from control_plane_kit_operations.provider_policy_reads import (
     ProviderPolicyCurrentReadService,
 )
 from control_plane_kit_operations.coordinator import (
-    ExecuteActivityRun, ExecuteManagedActivityRun, ExecutionCoordinator, ReobserveConnectorConnection,
+    ExecuteActivityRun, ExecuteManagedActivityRun, ExecutionCommandPreparationFailure,
+    ExecutionCoordinator, ReobserveConnectorConnection,
 )
 from control_plane_kit_operations.secret_material_provision_commands import (
     SecretMaterialProvisionCommandService, ProvisionCommandUnavailable, ProvisionRequestConflict,
@@ -316,6 +317,31 @@ class CpkServerHandoffConflict(CpkServerApplicationError):
         kind, identity = self._competitor
         if kind is not None:
             result["error"]["competing_record"] = {"kind": kind, "id": identity}
+        return result
+
+
+class CpkServerExecutionCommandFailure(CpkServerApplicationError):
+    """Expose the coordinator's bounded cause and point to the original command."""
+
+    def __init__(self, command: ExecuteActivityRun, failure: ExecutionCommandPreparationFailure):
+        from control_plane_kit_operations.records import execution_command_public_id
+
+        # Revalidate the closed fields. Never forward the original exception text.
+        cause = ExecutionCommandPreparationFailure(failure.category,
+            phase=failure.phase, diagnostic_status=failure.diagnostic_status)
+        super().__init__(500, f"Execution stopped during {cause.phase.replace('-', ' ')} "
+            f"({cause.category}). Inspect this command in the Run Graph for its last recorded activity and dispatch.")
+        self._diagnostic = {
+            "phase": cause.phase,
+            "category": cause.category,
+            "receipt_status": cause.diagnostic_status,
+            "run_id": command.run_id,
+            "command_id": execution_command_public_id(command.run_id, command.idempotency_key.value),
+        }
+
+    def descriptor(self):
+        result = super().descriptor()
+        result["error"]["diagnostic"] = dict(self._diagnostic)
         return result
 
 
@@ -1982,7 +2008,10 @@ class CpkServerExecutionService:
                 _positive_int(payload, "prior_attempt", default=0))
             result = await self._service.reobserve(ReobserveConnectorConnection(command, context, predecessor))
         else:
-            result = await self._service.execute_managed(ExecuteManagedActivityRun(command, context))
+            try:
+                result = await self._service.execute_managed(ExecuteManagedActivityRun(command, context))
+            except ExecutionCommandPreparationFailure as failure:
+                raise CpkServerExecutionCommandFailure(command, failure) from None
         return result.descriptor()
 
     def handle(self, request: CpkServerRouteRequest) -> Mapping[str, object]:

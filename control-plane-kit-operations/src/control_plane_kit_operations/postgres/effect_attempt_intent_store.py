@@ -131,12 +131,12 @@ class EffectAttemptIntentStore:
         if (read := _active_read(self._connection)) is not None:
             from .configuration_cleanup_phase_read_bounds import _publication_intent_columns
             columns = _publication_intent_columns(read, admitted, columns)
-            rows = read.bounded_rows("cpk_effect_attempt_intents", columns,
+            rows = read.immutable_point("cpk_effect_attempt_intents", columns,
                 "run_id=%s AND activity_id=%s AND attempt=%s",
                 (admitted.run_id.value, admitted.activity_id, admitted.attempt))
             if not rows:
                 raise KeyError(_MISS_ERROR)
-            events = read.bounded_rows("cpk_activity_events",
+            events = read.immutable_point("cpk_activity_events",
                 (("event_type", "text", 128), ("occurred_at AT TIME ZONE 'UTC'", "time", 64),
                  ("payload", "json", 16384)), "event_id=%s AND run_id=%s AND ordinal=%s", rows[0][6:9])
             if len(events) != 1:

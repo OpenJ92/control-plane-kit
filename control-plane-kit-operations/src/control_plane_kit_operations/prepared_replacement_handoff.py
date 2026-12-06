@@ -7,7 +7,7 @@ from control_plane_kit_core.configuration_invocation import configuration_invoca
 from control_plane_kit_core.identity import PrincipalIdentity, PrincipalKind
 from control_plane_kit_core.operations import EffectAttemptFence, EffectAttemptIdentity, EffectAttemptStatus, RunId
 from control_plane_kit_core.operations.lifecycle import ActivityRunStatus
-from control_plane_kit_core.planning.activity_plan import ReconcileNode, WaitForHealthy
+from control_plane_kit_core.planning.activity_plan import WaitForHealthy
 from control_plane_kit_core.policies import PolicyScope
 from control_plane_kit_core.runtime_effect_observation import runtime_effect_request_for_intent
 from control_plane_kit_core.public_ingress import NamedPublicIngress, PublicIngressExposure
@@ -21,7 +21,9 @@ from control_plane_kit_operations._execution_lease_recovery_support import locke
 from control_plane_kit_operations.execution_invocations import ExecutionInvocationDisposition, ExecutionInvocationKind, HANDOFF_PROFILES, SIGNED_CHECK_SCOPES
 from control_plane_kit_operations.postgres.configuration_evidence import _joined_read
 from control_plane_kit_operations.postgres.configuration_preparation_store import _paired_disposition
-from control_plane_kit_operations.prepared_runtime_invocations import prepared_runtime_invocation_profile, require_handoff_version_pins
+from control_plane_kit_operations.prepared_runtime_invocations import (
+    prepared_replacement_handoff_candidate, prepared_runtime_invocation_profile, require_handoff_version_pins,
+)
 from control_plane_kit_operations.records import ActivityPlanStatus, ExecutionCommandReceiptStatus, OperationSessionStatus
 from control_plane_kit_operations.runtime_authorities import RegisteredRuntimeAuthorityStatus
 
@@ -266,8 +268,7 @@ def inspect_handoff(stores, workspace_id, run_id, activity_id, attempt, dispatch
                  and intent.source.desired_graph_id == plan.desired_graph_id
                  and plan.plan.activity(intent.activity_id).operation == intent.operation, "original attempt changed")
         ordinary = type(intent.operation) is WaitForHealthy
-        _require(ordinary or (type(intent.operation) is ReconcileNode and intent.retained_image_predecessor is not None
-                              and intent.configuration_instances is not None), "unsupported handoff operation")
+        _require(ordinary or prepared_replacement_handoff_candidate(intent), "unsupported handoff operation")
         expired = read.query("SELECT lease_expires_at<=statement_timestamp() FROM cpk_execution_requests "
                              "WHERE request_id=%s", (request.identity.request_id,), records=1, octets=1, cells=1)
         _require(len(expired) == 1 and expired[0][0] is True, "worker lease is still current")

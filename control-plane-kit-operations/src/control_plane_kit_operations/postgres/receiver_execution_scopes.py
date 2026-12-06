@@ -49,7 +49,7 @@ changed row can never turn a small probe into an unbounded transported value.
         self.used -= reserved - actual
 
     def read(self, table, columns, where, params, *, order="", maximum=1,
-             point=False, cache=False, page=False, unique=False, phase=None):
+             point=False, cache=False, page=False, unique=False, phase=None, immutable_point=False):
         """Read a complete point or prefix after row-count and size observation.
 
 Each column is (SQL expression, maximum bytes). Expressions explicitly cast
@@ -94,8 +94,12 @@ scalars/JSON/times to text, preserving bytea. Decoding happens after transport.
             # laws, while B1 supplies the same command's transport accounting.
             declared = tuple((expression, "bytes" if not expression.endswith("::text") else "text", cap)
                 for expression, cap in columns)
-            rows = configuration_read.bounded_rows(table, declared, where, params,
-                maximum=1 if point else maximum, order=order, point=point or page)
+            if immutable_point:
+                _require(point and not order and maximum == 1)
+                rows = configuration_read.immutable_point(table, declared, where, params)
+            else:
+                rows = configuration_read.bounded_rows(table, declared, where, params,
+                    maximum=1 if point else maximum, order=order, point=point or page)
             if unique and len(rows) > (1 if point else maximum):
                 raise ReceiverScopeUnavailable("receiver scope evidence is unavailable")
             if publication is not None and phase is not None:

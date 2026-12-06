@@ -72,3 +72,29 @@ class ManagedExecutionApplicationTests(unittest.IsolatedAsyncioTestCase):
                     await self.invoke(application, replace(self.request(), principal=principal))
                 self.assertEqual(caught.exception.status, 403)
                 self.assertEqual(recorder.commands, [])
+
+    async def test_execution_preparation_stop_identifies_exact_run_graph_command(self):
+        import hashlib
+        import rfc8785
+        from unittest.mock import AsyncMock
+        from control_plane_kit_operations.coordinator import ExecutionCommandPreparationFailure
+
+        command_id = hashlib.sha256(rfc8785.dumps(["run-a", "managed-a"])).hexdigest()
+        for surface in ("http", "mcp"):
+            for status in ("recorded", "unacknowledged"):
+                with self.subTest(surface=surface, status=status):
+                    app, recorder = self.application()
+                    failure = ExecutionCommandPreparationFailure("evidence-record-limit",
+                        phase="execution-invocation", diagnostic_status=status)
+                    failure.add_note("confidential-provider-detail")
+                    recorder.execute_managed = AsyncMock(side_effect=failure)
+                    with self.assertRaises(CpkServerApplicationError) as caught:
+                        await self.invoke(app, self.request(surface))
+                    error = caught.exception.descriptor()["error"]
+                    self.assertEqual(error["status"], 500)
+                    self.assertIn("evidence-record-limit", error["message"])
+                    self.assertEqual(error["diagnostic"], {
+                        "phase": "execution-invocation", "category": "evidence-record-limit",
+                        "receipt_status": status, "run_id": "run-a", "command_id": command_id,
+                    })
+                    self.assertNotIn("confidential-provider-detail", str(error))

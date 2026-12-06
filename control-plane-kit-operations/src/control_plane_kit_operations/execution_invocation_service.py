@@ -55,7 +55,9 @@ from control_plane_kit_operations.ordinary_verification_invocations import (
     ordinary_verification_candidate, ordinary_verification_invocation_profile,
     ordinary_verification_authorization_command, require_ordinary_verification_authorization,
 )
-from control_plane_kit_operations.prepared_runtime_invocations import prepared_runtime_invocation_profile
+from control_plane_kit_operations.prepared_runtime_invocations import (
+    prepared_replacement_handoff_candidate, prepared_runtime_invocation_profile,
+)
 from control_plane_kit_operations.effect_attempt_reconciliation import (
     ReconcileEffectAttempt, _valid_reconcile_command, _require_current_claim, _require_historical_lineage,
 )
@@ -187,7 +189,10 @@ class _BoundOrdinaryAcquisitionHandoff(_RuntimeInvocationContext):
         return self.service._admit_runtime(self, kind, None)
 
 
-def _handoff_read(uow, bound):
+def _invocation_read(uow, bound):
+    if type(bound) is _BoundRuntimeInvocations:
+        from .postgres.configuration_evidence import _invocation_input_read
+        return _invocation_input_read(uow.stores.connection)
     if type(bound) in (_BoundHandoffInvocations, _BoundOrdinaryAcquisitionHandoff, *_SIGNED_RECOVERY_PORTS):
         from .postgres.configuration_evidence import _joined_read
         return _joined_read(uow.stores.connection)
@@ -515,7 +520,7 @@ class ExecutionInvocationService:
                         and permit.record.kind is Kind.ORDINARY_VERIFICATION_ACQUISITION)):
                 reference = bound.marker.command
             _require(permit.record.command == reference)
-            with self._unit_of_work_factory() as uow, _capture_invocation_limit(), _handoff_read(uow, bound):
+            with self._unit_of_work_factory() as uow, _capture_invocation_limit(), _invocation_read(uow, bound):
                 stores = uow.stores
                 if type(bound) is _BoundOrdinaryVerificationHandoff:
                     self._lock_ordinary_command(stores, bound)
@@ -598,7 +603,7 @@ class ExecutionInvocationService:
                 original_event_id=attempt.original_start_event.event_id,
                 request_fingerprint=attempt.state.request_fingerprint, kind=handoff_kind)
             _require(marker is not None and marker.command != context.receipt
-                and ((handoff_kind is Kind.PREPARED_RUNTIME_DISPATCH and start.intent.retained_image_predecessor is not None)
+                and ((handoff_kind is Kind.PREPARED_RUNTIME_DISPATCH and prepared_replacement_handoff_candidate(start.intent))
                      or (handoff_kind is Kind.ORDINARY_VERIFICATION_ACQUISITION and ordinary_verification_candidate(start.intent))))
             link = load_handoff(stores, marker.invocation_id)
             require_handoff_worker(link, handoff_id=handoff_id, marker=marker,
@@ -893,7 +898,7 @@ class ExecutionInvocationService:
         marker, failed = None, False
         try:
             _require(type(bound) in (_BoundRuntimeInvocations, _BoundHandoffInvocations) and bound.service is self)
-            with self._unit_of_work_factory() as uow, _handoff_read(uow, bound):
+            with self._unit_of_work_factory() as uow, _invocation_read(uow, bound):
                 reference = bound.context.receipt
                 uow.stores.execution.lock_command_idempotency(reference.run_id, reference.idempotency_key)
                 marker, _, _, _ = self._runtime_history(uow.stores, bound, Kind.PREPARED_RUNTIME_DISPATCH, None)
@@ -1065,7 +1070,7 @@ class ExecutionInvocationService:
         try:
             _require(type(bound) is not _BoundOrdinaryVerificationHandoff or not bound.recording_only)
             self._require_ordinary_support(bound)
-            with self._unit_of_work_factory() as uow, _handoff_read(uow, bound):
+            with self._unit_of_work_factory() as uow, _invocation_read(uow, bound):
                 stores = uow.stores
                 self._lock_ordinary_command(stores, bound)
                 marker, checks, resolutions, authorizations, _ = self._ordinary_history(stores, bound)
@@ -1116,7 +1121,7 @@ class ExecutionInvocationService:
             if acquisition_handoff:
                 _require(kind is Kind.ORDINARY_VERIFICATION_ACQUISITION and authorization_id is None and check is None)
             _require(ordinary or check is None)
-            with self._unit_of_work_factory() as uow, _capture_invocation_limit(), _handoff_read(uow, bound):
+            with self._unit_of_work_factory() as uow, _capture_invocation_limit(), _invocation_read(uow, bound):
                 stores, reference = uow.stores, bound.context.receipt
                 original = bound.marker.command
                 stores.execution.lock_command_idempotency(original.run_id, original.idempotency_key)

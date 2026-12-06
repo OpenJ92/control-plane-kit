@@ -13,6 +13,7 @@ from control_plane_kit_core.planning.saga import derive_schedule, project_activi
 from control_plane_kit_core.policies import PolicyScope
 from control_plane_kit_operations.activity_journal import activity_journal_events
 from control_plane_kit_operations.lifecycle import _RUN_TRANSITIONS
+from control_plane_kit_operations.records import ExecutionCommandDiagnostic
 from .errors import ReadModelError
 
 
@@ -90,6 +91,14 @@ class _Command:
     worker_id: str
     claim_generation: int
     status: str
+    diagnostic: ExecutionCommandDiagnostic | None = None
+
+    def descriptor(self):
+        summary = {"command_id": self.command_id, "worker_id": self.worker_id,
+                   "claim_generation": self.claim_generation, "status": self.status}
+        if self.diagnostic is not None:
+            summary["diagnostic"] = self.diagnostic.descriptor()
+        return summary
 
 
 @dataclass(frozen=True, slots=True)
@@ -140,7 +149,7 @@ class RunGraph:
             "claim": asdict(self.claim) if self.claim is not None else None,
             "activities": [activity.descriptor() for activity in self.activities],
             "attempts": [asdict(attempt) for attempt in self.attempts],
-            "commands": [asdict(command) for command in self.commands],
+            "commands": [command.descriptor() for command in self.commands],
             "invocations": [asdict(invocation) for invocation in self.invocations],
         }
 

@@ -23,6 +23,7 @@ class _Unavailable(ValueError):
 
 
 _COMPOSED_READ = ContextVar("cpk_configuration_composed_read", default=None)
+_INVOCATION_INPUTS = ContextVar("cpk_immutable_invocation_inputs", default=None)
 
 
 @contextmanager
@@ -46,6 +47,20 @@ def _joined_read(connection):
         yield read
     finally:
         _COMPOSED_READ.reset(token)
+
+
+@contextmanager
+def _invocation_input_read(connection):
+    """Share immutable point reads only inside this invocation transaction."""
+    read = _active_read(connection)
+    if read is None:
+        yield
+        return
+    token = _INVOCATION_INPUTS.set((connection, read.accounting, {}))
+    try:
+        yield
+    finally:
+        _INVOCATION_INPUTS.reset(token)
 
 
 @contextmanager
@@ -149,7 +164,26 @@ class _EvidenceRead:
             self.used.statements - reserve.statements + actual.statements)
         return rows
 
+    def immutable_point(self, table, columns, where, params):
+        """Read one append-only value, with the original column limits and decoder."""
+        scope = _INVOCATION_INPUTS.get()
+        if scope is None or scope[0] is not self.connection or scope[1] is not self.accounting:
+            return self.bounded_rows(table, columns, where, params)
+        points = scope[2]
+        key = (table, columns, where, params)
+        rows = points.get(key)
+        if rows is None:
+            rows = self._fetch_rows(table, columns, where, params, maximum=1, order="", point=True, identities=1)
+            if rows:
+                points[key] = rows
+        return self._decode_rows(rows, columns)
+
     def bounded_rows(self, table, columns, where, params, *, maximum=1, order="", point=True, identities=1):
+        rows = self._fetch_rows(table, columns, where, params,
+            maximum=maximum, order=order, point=point, identities=identities)
+        return self._decode_rows(rows, columns)
+
+    def _fetch_rows(self, table, columns, where, params, *, maximum, order, point, identities):
         """Owner-declared fixed columns, measured then guarded before transport.
 
         SQL identifiers/expressions belong to package code, never callers.
@@ -193,6 +227,10 @@ class _EvidenceRead:
             records=fetch_limit, octets=fetch_limit * (sum(bounds) + 1), cells=len(columns) + 1, identities=identities)
         if len(rows) != len(lengths) or any(row[-1] is not True for row in rows):
             raise _Unavailable
+        return rows
+
+    @staticmethod
+    def _decode_rows(rows, columns):
         decoded = []
         for row in rows:
             values = []

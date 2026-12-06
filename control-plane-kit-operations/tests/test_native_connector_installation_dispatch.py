@@ -244,11 +244,12 @@ class NativeConnectorInstallationDispatchTests(CurrentConnectorInstallationFixtu
             else:
                 # The closed capacity proof folds UNCERTAIN. The existing
                 # post-fold context reload cannot spend the exhausted budget.
-                from control_plane_kit_operations.coordinator import ExecutionCommandPreparationFailure
-                with self.assertRaises(ExecutionCommandPreparationFailure) as caught:
+                from control_plane_kit_operations.cpk_server import CpkServerExecutionCommandFailure
+                with self.assertRaises(CpkServerExecutionCommandFailure) as caught:
                     await self.execute_to_native(starts)
-                self.assertEqual(caught.exception.category, "evidence-record-limit")
-                self.assertEqual(caught.exception.diagnostic_status, "recorded")
+                diagnostic = caught.exception.descriptor()["error"]["diagnostic"]
+                self.assertEqual(diagnostic["category"], "evidence-record-limit")
+                self.assertEqual(diagnostic["receipt_status"], "recorded")
                 result = None
         self.assertEqual(len(reads), 1, "native dispatch must acquire a fresh installation proof")
         self.assertEqual(len(starts), 1)

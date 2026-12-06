@@ -1409,7 +1409,7 @@ class PostgresExecutionStore:
             columns = (("event_id", "text", 2048), ("run_id", "text", 2048),
                 ("ordinal", "int", 32), ("event_type", "text", 128), ("occurred_at", "time", 64),
                 ("payload", "json", 16384))
-            rows = read.bounded_rows("cpk_activity_events", columns, "event_id=%s", (event_id,))
+            rows = read.immutable_point("cpk_activity_events", columns, "event_id=%s", (event_id,))
             if not rows:
                 raise KeyError("missing activity event")
             return _activity_event(rows[0])
@@ -2040,14 +2040,14 @@ def _require_handoff_resolution_owner(store, record, parent, request, attempt, i
     from control_plane_kit_operations.prepared_replacement_handoff import _material_fingerprint
     from control_plane_kit_operations.prepared_replacement_handoff_approval import load_handoff
     from control_plane_kit_operations.prepared_runtime_invocations import (
-        handoff_dispatch_command_key, prepared_runtime_invocation_profile, require_handoff_worker,
+        handoff_dispatch_command_key, prepared_replacement_handoff_candidate, prepared_runtime_invocation_profile, require_handoff_worker,
     )
     from control_plane_kit_operations.runtime_secret_uses import secret_authorization_command
     from control_plane_kit_operations.secret_providers import AuthorizedSecretVersionUse, validate_authorized_secret_use
     from .configuration_evidence import _active_read
     from .stores import PostgresStoreBundle
 
-    if (marker is None or intent.intent.retained_image_predecessor is None
+    if (marker is None or not prepared_replacement_handoff_candidate(intent.intent)
             or record.command.idempotency_key != handoff_dispatch_command_key("prepared-handoff:" + marker.invocation_id)):
         return False
     stores = PostgresStoreBundle(store._connection)
@@ -2293,9 +2293,8 @@ def _require_invocation_owners(store, record, *, fresh=False, receipt_identity_r
                 original_command = original_marker.command if original_marker is not None else (
                     None if origin is None else origin.command)
                 if original_command is not None and original_command != record.command:
-                    if (original_marker is None or intent.intent.retained_image_predecessor is None
-                            or not _require_handoff_resolution_owner(store, record, parent, request, attempt,
-                                intent, original_marker, authorized)):
+                    if not _require_handoff_resolution_owner(store, record, parent, request, attempt,
+                            intent, original_marker, authorized):
                         from .runtime_observation_source import original_observation_source
                         from control_plane_kit_operations.runtime_secret_uses import OperationalSecretUse
                         _, _, observation_profile, _ = original_observation_source(store._connection, intent,
