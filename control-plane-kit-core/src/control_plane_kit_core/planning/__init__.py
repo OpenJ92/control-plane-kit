@@ -313,6 +313,7 @@ from control_plane_kit_core.planning.management_compiler import (
     compile_existing_runtime_bootstrap_activity_plan,
     compile_managed_update_activity_plan, compile_retained_image_ingress_activity_plan,
     compile_retained_image_declared_checks_activity_plan, compile_retained_configuration_declared_checks_activity_plan,
+    match_retained_replacement_checks, RetainedReplacementChecks, RetainedReplacementKind,
     resolve_management_observation,
 )
 
@@ -324,6 +325,7 @@ __all__ += [
     "compile_managed_verification_bootstrap_activity_plan",
     "compile_retained_image_ingress_activity_plan", "compile_retained_image_declared_checks_activity_plan",
     "compile_retained_configuration_declared_checks_activity_plan",
+    "match_retained_replacement_checks", "RetainedReplacementChecks", "RetainedReplacementKind",
     "compile_existing_runtime_bootstrap_activity_plan",
     "resolve_management_observation",
 ]

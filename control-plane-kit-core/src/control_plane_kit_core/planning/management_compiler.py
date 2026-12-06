@@ -4,6 +4,7 @@ Requests describe required observations. They neither grant authority nor prove
 readiness, successful transport, or freshness of an execution attempt.
 """
 from dataclasses import dataclass, replace
+from enum import Enum
 import hashlib
 import re
 
@@ -704,6 +705,41 @@ def compile_retained_configuration_declared_checks_activity_plan(
     if node_id is None:
         return _review_blocked(_compile_graph_activity_plan(current, desired, diff=diff), diff)
     return _compile_retained_reconciliation(current, desired, diff, node_id, declared_checks=True)
+
+
+class RetainedReplacementKind(str, Enum):
+    IMAGE = "image"
+    CONFIGURATION = "configuration"
+
+
+@dataclass(frozen=True)
+class RetainedReplacementChecks:
+    kind: RetainedReplacementKind
+    node_id: str
+    check_ids: tuple[str, ...]
+
+
+def match_retained_replacement_checks(
+        plan: ActivityPlan, current: ValidatedGraph, desired: ValidatedGraph,
+) -> RetainedReplacementChecks | None:
+    """Recognize the exact declared-check plan. Recognition grants no dispatch authority."""
+    _require_pair(current, desired)
+    if not plan.ready_for_execution or not plan.activities:
+        return None
+    diff = diff_graphs(current, desired)
+    if _managed_image_update_shape(current, desired, diff, declared_checks=True):
+        kind = RetainedReplacementKind.IMAGE
+        node_id = diff.changes[0].subject.owner.node_id
+    else:
+        node_id = _retained_configuration_target(current, desired, diff)
+        if node_id is None:
+            return None
+        kind = RetainedReplacementKind.CONFIGURATION
+    canonical = _compile_retained_reconciliation(current, desired, diff, node_id, declared_checks=True)
+    if plan != canonical:
+        return None
+    checks = desired.graph.node(node_id).block_spec.verification.checks
+    return RetainedReplacementChecks(kind, node_id, tuple(check.check_id for check in checks))
 
 
 def _compile_retained_reconciliation(current, desired, diff, node_id, *, declared_checks):

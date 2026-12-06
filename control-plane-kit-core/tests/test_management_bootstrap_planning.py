@@ -2240,6 +2240,8 @@ class RetainedImageDeclaredChecksTests(unittest.TestCase):
         health, = (a.operation for a in plan.activities if isinstance(a.operation, core.ObserveNodeHealth))
         self.assertIs(health.health_kind, NodeHealthReadKind.LIVENESS)
         self.assertFalse(any(isinstance(a.operation, WaitForHealthy) for a in plan.activities))
+        recognized = core.match_retained_replacement_checks(plan, *(validate_graph(graph) for graph in pair))
+        self.assertEqual(recognized.check_ids, ())
 
     def test_mixed_checks_on_the_replaced_node_remain_review_blocked(self):
         from control_plane_kit_core.topology.graph import Endpoint, LiteralAddress
@@ -2404,3 +2406,22 @@ class RetainedConfigurationDeclaredChecksTests(unittest.TestCase):
                 left, right = (graph.update_node(replace(graph.node("workload"),
                     secret_deliveries=(*graph.node("workload").secret_deliveries, extra))) for graph in (before, after))
                 self.assertEqual(self.compile(left, right).ready_for_execution, expected)
+
+
+class RetainedReplacementRecognitionTests(unittest.TestCase):
+    def test_exact_saved_plan_identifies_replacement_and_its_own_checks(self):
+        for fixture, kind in ((RetainedImageDeclaredChecksTests(), "image"),
+                (RetainedConfigurationDeclaredChecksTests(), "configuration")):
+            with self.subTest(kind=kind):
+                current, desired = fixture.pair()
+                plan = fixture.compile(current, desired)
+                saved = ActivityPlanDescriptorCodec().decode(ActivityPlanDescriptorCodec().encode(plan))
+                pair = validate_graph(current), validate_graph(desired)
+                matched = core.match_retained_replacement_checks(saved, *pair)
+                self.assertEqual((matched.kind.value, matched.node_id, matched.check_ids),
+                    (kind, "workload", ("live", "ready")))
+                # Removing the final wait leaves a valid plan with a different meaning.
+                truncated = ActivityPlan(tuple(a for a in saved.activities if type(a.operation) is not WaitForHealthy))
+                self.assertIsNone(core.match_retained_replacement_checks(truncated, *pair))
+                self.assertIsNone(core.match_retained_replacement_checks(saved, pair[1], pair[1]))
+                self.assertIsNone(core.match_retained_replacement_checks(ActivityPlan(()), *pair))
