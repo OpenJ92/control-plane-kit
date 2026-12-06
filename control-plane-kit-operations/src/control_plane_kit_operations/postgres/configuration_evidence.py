@@ -49,6 +49,21 @@ def _joined_read(connection):
 
 
 @contextmanager
+def _invocation_input_read(connection):
+    """Share immutable point reads only inside this invocation transaction."""
+    if _active_read(connection) is None:
+        yield
+        return
+    with _joined_read(connection) as read:
+        previous = read.immutable_points
+        read.immutable_points = {}
+        try:
+            yield
+        finally:
+            read.immutable_points = previous
+
+
+@contextmanager
 def _composed_read(connection):
     """Bind one command-local ledger and cache across existing evidence owners."""
     from control_plane_kit_operations._configuration_preparation import _configuration_accounting
@@ -95,6 +110,7 @@ class _EvidenceRead:
             self.accounting = _ConfigurationAccounting()
         self.sources = {}
         self.refs = {}
+        self.immutable_points = None
 
     @property
     def used(self):
@@ -149,7 +165,24 @@ class _EvidenceRead:
             self.used.statements - reserve.statements + actual.statements)
         return rows
 
+    def immutable_point(self, table, columns, where, params):
+        """Read one append-only value, with the original column limits and decoder."""
+        if self.immutable_points is None:
+            return self.bounded_rows(table, columns, where, params)
+        key = (table, columns, where, params)
+        rows = self.immutable_points.get(key)
+        if rows is None:
+            rows = self._fetch_rows(table, columns, where, params, maximum=1, order="", point=True, identities=1)
+            if rows:
+                self.immutable_points[key] = rows
+        return self._decode_rows(rows, columns)
+
     def bounded_rows(self, table, columns, where, params, *, maximum=1, order="", point=True, identities=1):
+        rows = self._fetch_rows(table, columns, where, params,
+            maximum=maximum, order=order, point=point, identities=identities)
+        return self._decode_rows(rows, columns)
+
+    def _fetch_rows(self, table, columns, where, params, *, maximum, order, point, identities):
         """Owner-declared fixed columns, measured then guarded before transport.
 
         SQL identifiers/expressions belong to package code, never callers.
@@ -193,6 +226,10 @@ class _EvidenceRead:
             records=fetch_limit, octets=fetch_limit * (sum(bounds) + 1), cells=len(columns) + 1, identities=identities)
         if len(rows) != len(lengths) or any(row[-1] is not True for row in rows):
             raise _Unavailable
+        return rows
+
+    @staticmethod
+    def _decode_rows(rows, columns):
         decoded = []
         for row in rows:
             values = []

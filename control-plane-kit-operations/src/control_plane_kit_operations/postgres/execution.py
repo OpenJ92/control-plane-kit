@@ -1409,7 +1409,7 @@ class PostgresExecutionStore:
             columns = (("event_id", "text", 2048), ("run_id", "text", 2048),
                 ("ordinal", "int", 32), ("event_type", "text", 128), ("occurred_at", "time", 64),
                 ("payload", "json", 16384))
-            rows = read.bounded_rows("cpk_activity_events", columns, "event_id=%s", (event_id,))
+            rows = read.immutable_point("cpk_activity_events", columns, "event_id=%s", (event_id,))
             if not rows:
                 raise KeyError("missing activity event")
             return _activity_event(rows[0])

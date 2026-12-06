@@ -615,7 +615,7 @@ class PostgresActivityHistoryStore:
                     (plan_id,), records=1, octets=1, cells=1)
             rows = _Transport(self._connection, read).read("cpk_activity_plans",
                 _columns(_PLAN, json_columns=("payload",), ceilings=ceilings),
-                "plan_id=%s", (plan_id,), point=True, phase=("plan", (plan_id,)))
+                "plan_id=%s", (plan_id,), point=True, phase=("plan", (plan_id,)), immutable_point=True)
             if not rows:
                 raise KeyError("missing activity plan")
             record = _plan_record(_decode(rows[0], _PLAN, json_columns=("payload",),

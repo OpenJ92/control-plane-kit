@@ -375,10 +375,13 @@ class PostgresPreparedRuntimeAdmissionTests(_PreparedRuntimeInvocationFixture, u
             self.assertEqual(len({connection for connection, _ in fetched}), 2)
             self.assertEqual(len(fetched), len(set(fetched)),
                 "an invocation transaction fetched the same saved start intent more than once")
+            for grant in self.authorizations[1:]:
+                self.invoke("secret-resolution", grant)
             self.revoke()
             with self.assertRaises(operations.ExecutionInvocationDenied):
                 self.port.admit("prepared-runtime-dispatch")
-        self.assertEqual(self.calls, [("secret-resolution", self.authorizations[0].authorization_id)])
+        self.assertEqual(self.calls, [("secret-resolution", grant.authorization_id) for grant in self.authorizations])
+        self.assertEqual(self.service.inspect_runtime_dispatch(self.port).disposition.value, "denied")
 
     def test_revocation_between_tls_uses_denies_next_without_final_call(self):
         self.invoke("secret-resolution", self.authorizations[0])
