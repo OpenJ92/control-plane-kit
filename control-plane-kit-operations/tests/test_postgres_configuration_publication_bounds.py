@@ -314,6 +314,25 @@ class PostgresConfigurationPublicationReceiverTests(ReceiverCanonicalAcceptanceF
         self.assertEqual(checked, ["pre_id", "bound"])
         self.assertEqual(self.receiver_origin().first_accepted_action_id, accepted.action.action_id)
 
+    def test_publication_preparation_uses_each_verified_receiver_origin_once(self):
+        self.desired_receiver("one-origin", graph=self.canonical_receiver_graph)
+        claimed, _, _ = self.retained_success("one-origin")
+        prepare = advancement_module._prepare_receiver_advancement
+        visits = []
+
+        def observed(stores, *args):
+            with mock.patch.object(stores.graphs, "receiver_introduction",
+                    wraps=stores.graphs.receiver_introduction) as lookup:
+                result = prepare(stores, *args)
+            self.assertTrue(result[2], "the saved revision must have a receiver origin")
+            visits.extend(call.args for call in lookup.call_args_list)
+            self.assertCountEqual(visits, [(binding.workspace_id, receiver) for receiver, binding in result[2].items()])
+            return result
+
+        with mock.patch.object(advancement_module, "_prepare_receiver_advancement", observed):
+            self.budgeted_advance(claimed, "one-origin")
+        self.assertTrue(visits)
+
     def test_second_history_failure_rolls_back_actual_witness_within_peak(self):
         self.desired_receiver("late-history", graph=self.canonical_receiver_graph)
         claimed, _, _ = self.retained_success("late-history")

@@ -20,6 +20,7 @@ from control_plane_kit_operations.records import OperationsRecordError
 # Shared cumulative transport allowance, independent of native collection caps.
 MAX_CONFIGURATION_EVIDENCE_RECORDS = 8192
 MAX_CONFIGURATION_EVIDENCE_BYTES = 40 * 1024 * 1024
+MAX_PUBLICATION_SNAPSHOT_BYTES = 3 * 1024 * 1024
 
 
 class ConfigurationEvidenceCapacityError(ValueError):
@@ -98,6 +99,33 @@ class ConfigurationAcceptedTransferRecord:
 
     def __repr__(self) -> str:
         return "ConfigurationAcceptedTransferRecord(<redacted>)"
+
+
+@dataclass(frozen=True, slots=True)
+class PublicationCapacityLimit:
+    """The exact public preflight comparison that refused publication."""
+
+    gate: str
+    dimension: str
+    estimated: int
+    limit: int
+
+    def __post_init__(self):
+        _require(type(self.gate) is str and self.gate in ("snapshot", "future-read", "publication"))
+        _require(type(self.dimension) is str and self.dimension in ("records", "accounted-bytes"))
+        if self.gate == "snapshot":
+            _require(self.dimension == "accounted-bytes")
+            expected_limit = MAX_PUBLICATION_SNAPSHOT_BYTES
+        elif self.dimension == "records":
+            expected_limit = MAX_CONFIGURATION_EVIDENCE_RECORDS
+        else:
+            expected_limit = MAX_CONFIGURATION_EVIDENCE_BYTES
+        _require(type(self.limit) is int and self.limit == expected_limit)
+        _require(type(self.estimated) is int and self.limit < self.estimated < 2**53)
+
+    def descriptor(self):
+        self.__post_init__()
+        return {"gate": self.gate, "dimension": self.dimension, "estimated": self.estimated, "limit": self.limit}
 
 
 @dataclass(frozen=True)

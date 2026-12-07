@@ -239,7 +239,12 @@ def _validate_receiver_reference(stores, workspace, graph_id, projection_id, *, 
 
 
 def _validate_receiver_execution(stores, request, guard):
-    """Check original execution against held truth and return its verified material.
+    material, _, _ = _verified_receiver_execution_sources(stores, request, guard)
+    return material
+
+
+def _verified_receiver_execution_sources(stores, request, guard):
+    """Check the pinned execution, both membership sets and their receiver origins.
 
     The command owner enters L and its request/run/session prefix first. This
     workspace suffix never asks whether the original work is nonconflicting:
@@ -270,13 +275,13 @@ def _validate_receiver_execution(stores, request, guard):
         for item, bindings in zip((base, desired), expected, strict=True):
             _require(stores.graphs.receiver_bindings(workspace.workspace_id,
                 item.source_authored_graph_id, item.projection_id) == bindings)
-        return material
-    current_bindings, desired_bindings, _, _ = _receiver_source_parts(stores, workspace)
+        return material, expected, {}
+    current_bindings, desired_bindings, _, origins = _receiver_source_parts(stores, workspace)
     # Pins above bind each side to its original projection. One fresh complete
     # traversal checks their origins and acceptance; keep side/order/multiplicity
     # in these comparisons rather than treating membership as a combined set.
     _require((current_bindings, desired_bindings) == expected)
-    return material
+    return material, expected, origins
 
 
 def _validate_receiver_execution_approval(stores, request):

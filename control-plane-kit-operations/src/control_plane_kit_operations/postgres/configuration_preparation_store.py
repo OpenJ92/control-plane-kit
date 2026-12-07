@@ -11,7 +11,7 @@ from control_plane_kit_operations.configuration_preparation import (
 )
 from control_plane_kit_operations._configuration_protection import _ProtectiveConfigurationAllocation
 from control_plane_kit_operations.records import OperationsRecordError
-from .configuration_evidence import _Capacity, _EvidenceRead, _Unavailable, _COMPOSED_READ
+from .configuration_evidence import _Capacity, _EvidenceRead, _PublicationCapacity, _Unavailable, _COMPOSED_READ
 from .configuration_source import read_source
 
 
@@ -643,11 +643,14 @@ class ConfigurationPreparationStore:
         try:
             with _configuration_accounting(("configuration-advancement", workspace_id, run_id), join=True):
                 yield
+        except _PublicationCapacity as error:
+            capacity = error.detail
         except (_Capacity, _Unavailable):
-            pass
+            capacity = None
         else:
             return
-        raise CurrentGraphAdvancementConflict("configuration advancement evidence is unavailable") from None
+        raise CurrentGraphAdvancementConflict("configuration advancement evidence is unavailable",
+            capacity=capacity) from None
 
     def _configure_run(self, run_id, *, replay_request_id=None, replay_activity_id=None):
         """Bounded catalog-free routing from the plan's exact pinned graphs."""

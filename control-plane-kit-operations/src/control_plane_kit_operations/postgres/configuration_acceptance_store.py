@@ -31,7 +31,7 @@ from control_plane_kit_operations.connector_installation import (
 )
 from control_plane_kit_operations.effect_outcome_evidence import ExecutionEffectOutcome
 from control_plane_kit_operations.records import OperationsRecordError
-from .configuration_evidence import _EvidenceRead, _Unavailable, _Capacity, _joined_read
+from .configuration_evidence import _EvidenceRead, _Unavailable, _Capacity, _PublicationCapacity, _joined_read
 from .activity_history import PostgresActivityHistoryStore, _action_record
 from .execution import PostgresExecutionStore, _activity_event
 from .graph_store import (
@@ -1893,18 +1893,30 @@ class ConfigurationAcceptanceStore:
     def _preflight(self, prepared):
         """Admit separate material, native-consumer and publication S/H gates."""
         from control_plane_kit_operations.configuration_preparation import (
-            ConfigurationCapacityDecision, configuration_evidence_capacity,
+            MAX_CONFIGURATION_EVIDENCE_BYTES, MAX_CONFIGURATION_EVIDENCE_RECORDS, MAX_PUBLICATION_SNAPSHOT_BYTES,
+            ConfigurationCapacityDecision, PublicationCapacityLimit, configuration_evidence_capacity,
         )
-        snapshot, future, publication = self._publication_budgets(prepared)
-        if snapshot.accounted_bytes > 3 * 1024 * 1024:
-            raise _Capacity
-        for footprint in (future.settled, future.peak):
-            if configuration_evidence_capacity(footprint) is not ConfigurationCapacityDecision.WITHIN_LIMITS:
+
+        def require_capacity(gate, footprint):
+            decision = configuration_evidence_capacity(footprint)
+            if decision is ConfigurationCapacityDecision.RECORD_LIMIT:
+                raise _PublicationCapacity(PublicationCapacityLimit(
+                    gate, "records", footprint.records, MAX_CONFIGURATION_EVIDENCE_RECORDS))
+            if decision is ConfigurationCapacityDecision.BYTE_LIMIT:
+                raise _PublicationCapacity(PublicationCapacityLimit(
+                    gate, "accounted-bytes", footprint.accounted_bytes, MAX_CONFIGURATION_EVIDENCE_BYTES))
+            if decision is not ConfigurationCapacityDecision.WITHIN_LIMITS:
                 raise _Capacity
+
+        snapshot, future, publication = self._publication_budgets(prepared)
+        if snapshot.accounted_bytes > MAX_PUBLICATION_SNAPSHOT_BYTES:
+            raise _PublicationCapacity(PublicationCapacityLimit(
+                "snapshot", "accounted-bytes", snapshot.accounted_bytes, MAX_PUBLICATION_SNAPSHOT_BYTES))
+        for footprint in (future.settled, future.peak):
+            require_capacity("future-read", footprint)
         prior = prepared.evidence_read.used
         for footprint in (publication.settled, publication.peak):
-            if configuration_evidence_capacity(prior.plus(footprint)) is not ConfigurationCapacityDecision.WITHIN_LIMITS:
-                raise _Capacity
+            require_capacity("publication", prior.plus(footprint))
 
     def _publication_budgets(self, prepared):
         """Pure composition of the fixed source query positions and captured facts."""
@@ -2286,9 +2298,17 @@ class ConfigurationAcceptanceStore:
             def retained(graph_id, projection_id):
                 return chain(point("graph", (graph_id,)), point("projection", (projection_id,)), binding_material(graph_id, projection_id))
 
+            # The post-CAS source read sees Current and Desired at the same
+            # projection. Its membership memo lasts for that one read only.
+            source_memberships = {(prepared.plan.desired_graph_id, prepared.desired_projection.projection_id)}
+
             def origin_budget(origin):
-                return chain(point("introduction", (workspace, origin.receiver_id)),
-                    binding_material(origin.introducing_graph_id, origin.introducing_realized_projection_id),
+                key = (origin.introducing_graph_id, origin.introducing_realized_projection_id)
+                membership = empty
+                if key not in source_memberships:
+                    membership = binding_material(*key)
+                    source_memberships.add(key)
+                return chain(point("introduction", (workspace, origin.receiver_id)), membership,
                     point("origin-action", (origin.introducing_action_id, origin.introducing_session_id, workspace)),
                     point("projection", (origin.introducing_realized_projection_id,)), point("graph", (origin.introducing_graph_id,)), unit)
 
@@ -2341,9 +2361,9 @@ class ConfigurationAcceptanceStore:
             relationships = dict(bounds.receiver_receipts)
             relationships[(action_id, prepared.plan.session_id)] = (request_id, run_id,
                 prepared.plan.desired_graph_id, prepared.desired_projection.projection_id)
-            actions = {(origins[binding.receiver_id].first_accepted_action_id or action_id,
-                origins[binding.receiver_id].first_accepted_session_id or prepared.plan.session_id) for binding in after}
-            for selected_action, session_id in sorted(actions, key=lambda item: (item[0] is not None, item[0] or "", item[1])):
+            actions = dict.fromkeys((origins[binding.receiver_id].first_accepted_action_id or action_id,
+                origins[binding.receiver_id].first_accepted_session_id or prepared.plan.session_id) for binding in after)
+            for selected_action, session_id in actions:
                 selected_request, selected_run, graph_id, projection_id = relationships[(selected_action, session_id)]
                 receipts = receipts.then(point("acceptance-action", (selected_action, session_id)))
                 if selected_request not in seen_requests:
@@ -2351,9 +2371,9 @@ class ConfigurationAcceptanceStore:
                     seen_requests.add(selected_request)
                 receipts = chain(receipts, collection("events", (selected_run,)), collection("advancement-actions", (session_id, selected_run)),
                     collection("bindings", (workspace, graph_id, projection_id)))
-            sources = chain(retained(plan.desired_graph_id, desired.projection_id), retained(plan.desired_graph_id, desired.projection_id),
-                *(origin_budget(origins[binding.receiver_id]) for binding in after), receipts,
-                *(origin_budget(origins[binding.receiver_id]) for binding in after))
+            receivers = dict.fromkeys(binding.receiver_id for binding in after)
+            sources = chain(retained(plan.desired_graph_id, desired.projection_id),
+                *(origin_budget(origins[receiver]) for receiver in receivers), receipts)
             body = chain(body, history, comparison, witness, sources, comparison, history)
         if before_ids:
             # This gate precedes clock/IDs. Keep both ordinal allocators, all
