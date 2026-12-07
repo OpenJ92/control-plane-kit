@@ -2383,6 +2383,35 @@ class RetainedConfigurationDeclaredChecksTests(unittest.TestCase):
                 self.assertEqual(len(plan.activities), 6)
                 self.assertEqual(self.compile(after, after).activities, ())
 
+    def test_retained_data_credential_only_rotation_and_restoration(self):
+        from control_plane_kit_core.secret_selections import SecretVersionSelection
+        from control_plane_kit_core.secrets import SecretFileDelivery
+
+        graph, _ = self.pair()
+        target = graph.node("workload")
+        custody = SecretFileDelivery("/run/secrets/master", SecretReference("secret://workspace/master"),
+            SecretUseIntent.SECRETS_CUSTODY_ROOT_KEY)
+        key = SecretVersionSelection(custody.reference, custody.intent, "master-v1")
+        node = replace(target, lifecycle=ResourceLifecycle.owned_with_retained_data("records"),
+            secret_deliveries=(*target.secret_deliveries, custody),
+            secret_selections=(*target.secret_selections, key))
+        before = graph.update_node(node)
+        def rotate(credential):
+            return before.update_node(replace(node, secret_selections=tuple(
+                replace(selection, version_id="next") if selection.intent == credential else selection
+                for selection in node.secret_selections)))
+        after = rotate(SecretUseIntent.APPLICATION_CONTROL_TOKEN)
+        for source, destination in ((before, after), (after, before)):
+            plan = self.compile(source, destination)
+            self.assertTrue(plan.ready_for_execution)
+            matched = core.match_retained_replacement_checks(plan, validate_graph(source), validate_graph(destination))
+            self.assertEqual((matched.node_id, matched.check_ids), ("workload", ("live", "ready")))
+            self.assertEqual([a.operation.target.node_id for a in plan.activities
+                if isinstance(a.operation, ReconcileNode)], ["workload"])
+        for bad in (rotate(custody.intent), after.update_node(replace(after.node("workload"),
+                lifecycle=ResourceLifecycle.owned_with_retained_data("different")))):
+            self.assertFalse(self.compile(before, bad).ready_for_execution)
+
     def test_access_image_and_unrelated_work_do_not_acquire_configuration_authority(self):
         before, after = self.pair()
         target = after.node("workload")

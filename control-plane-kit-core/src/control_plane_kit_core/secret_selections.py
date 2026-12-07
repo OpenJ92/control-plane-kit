@@ -57,6 +57,22 @@ class SecretVersionSelection:
 SecretSelection = UnselectedSecretUse | SecretVersionSelection
 
 
+def single_access_file_rotation(deliveries, before, after) -> bool:
+    """Exactly one selected access credential changes version on its original file."""
+    if len(before) != len(after) or any(type(v) is not SecretVersionSelection for v in (*before, *after)):
+        return False
+    changes = [(a, b) for a, b in zip(before, after) if a != b]
+    if len(changes) != 1:
+        return False
+    old, new = changes[0]
+    if ((old.reference, old.intent) != (new.reference, new.intent)
+            or old.intent not in (SecretUseIntent.APPLICATION_CONTROL_TOKEN,
+                                  SecretUseIntent.SECRETS_PROVIDER_CREDENTIALS_DOCUMENT)):
+        return False
+    uses = [d for d in deliveries if (d.reference, getattr(d, "intent", None)) == (old.reference, old.intent)]
+    return len(uses) == 1 and type(uses[0]) is SecretFileDelivery
+
+
 def secret_selection_key(value):
     return value.reference.reference_id, value.intent.value
 

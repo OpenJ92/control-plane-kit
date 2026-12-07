@@ -154,6 +154,34 @@ class ConfigurationPredecessorTests(unittest.TestCase):
             with self.subTest(candidate=candidate.node_id), self.assertRaises(ValueError):
                 runtime_effects.ConfigurationPredecessor.for_materials(**dict(args, desired=candidate))
 
+    def test_credential_only_pair_preserves_product_mounts_and_file_allocations(self):
+        from control_plane_kit_core.lifecycle import ResourceLifecycle
+        from control_plane_kit_core.products import RetainedDataMount
+        from control_plane_kit_core.secret_selections import SecretVersionSelection
+        from control_plane_kit_core.secrets import SecretFileDelivery, SecretReference, SecretUseIntent
+
+        _, args = self.pair()
+        material = args["previous"]
+        credential = SecretFileDelivery("/run/secrets/credentials", SecretReference("secret://workspace/access"),
+            SecretUseIntent.SECRETS_PROVIDER_CREDENTIALS_DOCUMENT)
+        contract = replace(material.product.runtime_contract,
+            lifecycle=ResourceLifecycle.owned_with_retained_data("records"),
+            retained_data_mounts=(RetainedDataMount("records", "/var/lib/records"),),
+            secret_deliveries=(credential,))
+        first = SecretVersionSelection(credential.reference, credential.intent, "v1")
+        old = replace(material, product=replace(material.product, runtime_contract=contract), secret_selections=(first,))
+        new = replace(old, secret_selections=(replace(first, version_id="v2"),))
+        expanded = args["desired_instances"]
+        args["desired_instances"] = args["previous_instances"]
+        binding = runtime_effects.ConfigurationPredecessor
+        for source, destination in ((old, new), (new, old)):
+            proof = binding.for_materials(**dict(args, previous=source, desired=destination))
+            self.assertEqual(binding.from_descriptor(proof.descriptor()), proof)
+        with self.assertRaises(ValueError):
+            binding.for_materials(**dict(args, previous=old, desired=new, desired_instances=expanded))
+        with self.assertRaises(ValueError):
+            binding.for_materials(**dict(args, previous=old, desired=old))
+
     def test_rotated_file_requires_distinct_issuer_commitments_for_old_and_new_versions(self):
         from control_plane_kit_core.secret_selections import SecretVersionSelection
         from control_plane_kit_core.secret_version_grants import secret_material_commitment
