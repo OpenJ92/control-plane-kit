@@ -262,6 +262,42 @@ class PostgresConfigurationPublicationReceiverTests(ReceiverCanonicalAcceptanceF
         accepted = self.budgeted_advance(claimed, "fit-initial")
         self.assertEqual(self.receiver_origin().first_accepted_action_id, accepted.action.action_id)
 
+    def test_settled_forecast_has_no_duplicate_retained_receiver_read(self):
+        from control_plane_kit_operations import receiver_lifecycle
+        from control_plane_kit_operations._configuration_acceptance import _PUBLICATION_SCOPE
+
+        suffix = "shared-receiver"
+        self.desired_receiver(suffix, graph=self.canonical_receiver_graph)
+        claimed, _, _ = self.retained_success(suffix)
+        command = self.publication_command(claimed, suffix)
+        ids = iter(("event-advance-" + suffix, "action-advance-" + suffix))
+        retained = receiver_lifecycle._retained_receiver_material
+        verification_costs = []
+
+        def measure_retained(stores, workspace, graph, projection):
+            owner = _PUBLICATION_SCOPE.get()
+            if owner is None or not owner._publication_published or graph != command.desired_graph_id:
+                return retained(stores, workspace, graph, projection)
+            ledger = _ACCOUNTING.get()
+            start = ledger.used.records
+            bindings = retained(stores, workspace, graph, projection)
+            self.assertEqual(len(bindings), 1)
+            verification_costs.append(ledger.used.records - start)
+            return bindings
+
+        with _publication_budget_observation(self, self.database_url) as (trace, factory):
+            with mock.patch.object(receiver_lifecycle, "_retained_receiver_material", measure_retained):
+                result = CurrentGraphAdvancementCommandService(factory,
+                    clock=self.now, id_factory=lambda: next(ids)).execute(command)
+        self.assertFalse(result.replayed)
+        _assert_publication_and_cold_fit(self, trace, self.database_url)
+        bound = trace["phases"]["bound"]
+        actual = trace["final"].records - bound["prior"].records
+        self.assertTrue(verification_costs)
+        # A single accepted receiver now belongs to the same Current and Desired.
+        # Keep the safety margin below one whole extra verified graph traversal.
+        self.assertLess(bound["publication"].settled.records - actual, min(verification_costs))
+
     def test_teardown_actual_publication_and_native_cold_reader_fit(self):
         self.desired_receiver("fit-before", graph=self.canonical_receiver_graph)
         claimed, _, _ = self.retained_success("fit-before")
