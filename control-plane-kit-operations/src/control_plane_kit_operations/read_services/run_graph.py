@@ -12,6 +12,7 @@ from control_plane_kit_core.planning.codec import activity_operation_descriptor
 from control_plane_kit_core.planning.saga import derive_schedule, project_activity_journal
 from control_plane_kit_core.policies import PolicyScope
 from control_plane_kit_operations.activity_journal import activity_journal_events
+from control_plane_kit_operations.execution_read_measurement import ExecutionEvidenceReads
 from control_plane_kit_operations.lifecycle import _RUN_TRANSITIONS
 from control_plane_kit_operations.records import ExecutionCommandDiagnostic
 from .errors import ReadModelError
@@ -35,6 +36,16 @@ class RunGraphReadError(ReadModelError):
 
 
 @dataclass(frozen=True, slots=True)
+class _ReadSubtotal:
+    state: str = "unknown"
+    known_fetched_rows: int = 0
+
+    def descriptor(self):
+        return {"state": self.state, "known_fetched_rows": self.known_fetched_rows,
+                "fetched_rows": self.known_fetched_rows if self.state == "complete" else None}
+
+
+@dataclass(frozen=True, slots=True)
 class RunGraphActivity:
     activity_id: str
     operation: str
@@ -45,6 +56,7 @@ class RunGraphActivity:
     waiting_dependents: tuple[str, ...]
     blocked_reason: str | None
     uncertain: bool
+    evidence_reads: _ReadSubtotal = _ReadSubtotal()
 
     def descriptor(self):
         return {
@@ -54,6 +66,7 @@ class RunGraphActivity:
             "unmet_prerequisites": list(self.unmet_prerequisites),
             "dependents": list(self.dependents), "waiting_dependents": list(self.waiting_dependents),
             "blocked_reason": self.blocked_reason,
+            "evidence_reads": self.evidence_reads.descriptor(),
         }
 
 
@@ -92,12 +105,15 @@ class _Command:
     claim_generation: int
     status: str
     diagnostic: ExecutionCommandDiagnostic | None = None
+    evidence_reads: ExecutionEvidenceReads | None = None
 
     def descriptor(self):
         summary = {"command_id": self.command_id, "worker_id": self.worker_id,
                    "claim_generation": self.claim_generation, "status": self.status}
         if self.diagnostic is not None:
             summary["diagnostic"] = self.diagnostic.descriptor()
+        summary["evidence_reads"] = (self.evidence_reads.descriptor() if self.evidence_reads is not None
+                                     else {"state": "unknown", "fetched_rows": None})
         return summary
 
 
@@ -120,6 +136,47 @@ class _PublicationClosure:
 
 
 @dataclass(frozen=True, slots=True)
+class _RunReadSubtotal:
+    rows: _ReadSubtotal = _ReadSubtotal()
+    unattributed_rows: int = 0
+    overflow_rows: int = 0
+
+    def descriptor(self):
+        return {**self.rows.descriptor(), "unit": "evidence-rows-fetched", "unattributed_rows": self.unattributed_rows,
+                "overflow_rows": self.overflow_rows}
+
+
+def _read_subtotals(commands, activities, planned):
+    by_activity = defaultdict(int)
+    total = overhead = overflow = measured = 0
+    exact = bool(commands)
+    for command in commands:
+        reads = command.evidence_reads
+        if reads is None:
+            exact = False
+            continue
+        measured += 1
+        total += reads.fetched_rows
+        overhead += reads.unattributed_rows
+        overflow += reads.overflow_rows
+        exact = exact and reads.state == "complete"
+        for activity_id, rows in reads.activities:
+            if activity_id not in planned:
+                raise RunGraphReadError("unavailable")
+            by_activity[activity_id] += rows
+
+    state = "unknown"
+    if measured:
+        state = "complete" if exact else "partial"
+    # Overflow retains the count of fetched rows, but drops their activity IDs.
+    # Missing/partial commands may have performed work on any planned activity.
+    activity_state = "partial" if overflow else state
+    return (_RunReadSubtotal(_ReadSubtotal(state, total), overhead, overflow),
+            tuple(replace(activity, evidence_reads=_ReadSubtotal(activity_state, by_activity[activity.activity_id]))
+                  for activity in activities))
+
+
+@dataclass(frozen=True, slots=True)
 class RunGraph:
     workspace_id: str
     run_id: str
@@ -137,6 +194,7 @@ class RunGraph:
     commands: tuple[_Command, ...]
     invocations: tuple[_Invocation, ...]
     publication_closure: _PublicationClosure | None = None
+    evidence_reads: _RunReadSubtotal = _RunReadSubtotal()
 
     def descriptor(self):
         return {
@@ -150,6 +208,7 @@ class RunGraph:
             "activities": [activity.descriptor() for activity in self.activities],
             "attempts": [asdict(attempt) for attempt in self.attempts],
             "commands": [command.descriptor() for command in self.commands],
+            "evidence_reads": self.evidence_reads.descriptor(),
             "invocations": [asdict(invocation) for invocation in self.invocations],
         }
 
@@ -234,6 +293,8 @@ def project_run_graph(*, workspace_id, run, request, plan, events, snapshot_at,
     _verify_journal(run, events)
     projection = project_activity_journal(plan.plan, activity_journal_events(events))
     activities = _activities(plan.plan, projection, activity_id)
+    command_views = tuple(_Command(**row) for row in commands)
+    reads, activities = _read_subtotals(command_views, activities, {a.activity_id.value for a in plan.plan.activities})
 
     # A retry may have claimed the request for a newer run.
     claim = None
@@ -250,8 +311,8 @@ def project_run_graph(*, workspace_id, run, request, plan, events, snapshot_at,
         workspace_id, run.run_id, request.identity.request_id, request.approval_request_id,
         request.approval_decision_id, plan.plan_id,
         run.status.value, snapshot_at, events[-1].ordinal, claim, activity_id,
-        activities, tuple(attempt_views), tuple(_Command(**row) for row in commands),
-        tuple(_Invocation(**row) for row in invocations),
+        activities, tuple(attempt_views), command_views,
+        tuple(_Invocation(**row) for row in invocations), evidence_reads=reads,
     )
 
 

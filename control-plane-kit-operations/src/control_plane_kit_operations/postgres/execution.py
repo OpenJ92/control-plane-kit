@@ -755,7 +755,7 @@ class PostgresExecutionStore:
             raise OperationsRecordError("execution command diagnostic frontier is invalid")
         self._connection.execute(
             "UPDATE cpk_execution_command_receipts SET diagnostic=%s::jsonb "
-            "WHERE run_id=%s AND idempotency_key=%s", (_json(diagnostic.descriptor()), run_id, idempotency_key))
+            "WHERE run_id=%s AND idempotency_key=%s", (_json(diagnostic.storage_descriptor()), run_id, idempotency_key))
         return self.command_receipt_for_idempotency(run_id, idempotency_key)
 
     def get_request(self, request_id: str) -> ExecutionRequestRecord:
@@ -1618,23 +1618,26 @@ def _run_from_descriptor(value: object) -> ActivityRunRecord:
 
 
 def _result_descriptor(record: ExecutionCommandResultRecord) -> dict[str, object]:
-    return {
+    from control_plane_kit_operations.execution_read_measurement import with_evidence_reads
+    return with_evidence_reads({
         "run": _run_descriptor(record.run),
         "status": record.status.value,
         "effects_attempted": record.effects_attempted,
         "activity_id": record.activity_id,
-    }
+    }, record.evidence_reads, maximum_bytes=16384)
 
 
 def _result_from_descriptor(value: object) -> ExecutionCommandResultRecord:
-    if type(value) is not dict or frozenset(value) != _RESULT_DESCRIPTOR_KEYS:
+    if type(value) is not dict or frozenset(value) - {"evidence_reads"} != _RESULT_DESCRIPTOR_KEYS:
         raise OperationsRecordError("persisted execution command result is malformed")
+    from control_plane_kit_operations.execution_read_measurement import ExecutionEvidenceReads
     try:
         return ExecutionCommandResultRecord(
             run=_run_from_descriptor(value["run"]),
             status=CoordinatorStatus(value["status"]),
             effects_attempted=value["effects_attempted"],
             activity_id=value["activity_id"],
+            evidence_reads=(None if "evidence_reads" not in value else ExecutionEvidenceReads.from_descriptor(value["evidence_reads"])),
         )
     except (TypeError, ValueError):
         raise OperationsRecordError(

@@ -286,3 +286,7 @@ current runtime/permission/lease, original intent copying and dispatch equality
 checks remain authoritative. Post-fold classification uses ordinary context.
 
 The retained-image declared-checks worker reads the existing connector installation and authenticates the gateway before replacement. It checks the prior incarnation in the replacement receipt and requires each independent HTTP wait to run through the registered sample adapter.
+
+## #2174 observed evidence reads
+
+Optional `ExecutionEvidenceReads` uses existing receipt result/diagnostic persistence. The execution owner selects real activity attribution and seals completed or partial samples; replay preserves the retained sample. Legacy omission stays unknown. See [measurement contract](execution_read_measurement.py.md) for counting scope, payload fitting and the explicit old-reader rollback limitation. No schema or transaction-ownership change.

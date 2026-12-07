@@ -959,6 +959,37 @@
       "motivation": "Closed original StartRuntime remote-TLS target profile binds exact retained registration and required-use roles without current authority or effects."
     },
     {
+      "module": "control_plane_kit_operations.execution_read_measurement",
+      "destination": "control_plane_kit_operations.execution_read_measurement",
+      "source": "control-plane-kit-operations/src/control_plane_kit_operations/execution_read_measurement.py",
+      "owner": "operation",
+      "role": "durable-control-plane-operation",
+      "semantic_roles": [
+        "validation"
+      ],
+      "movement": "remain",
+      "migration_prerequisites": [],
+      "canonical_public_exports": [
+        "ExecutionEvidenceReads"
+      ],
+      "internal_dependencies": [
+        "control_plane_kit_core.planning",
+        "control_plane_kit_operations._configuration_preparation"
+      ],
+      "known_package_consumers": [
+        "control_plane_kit_operations.records",
+        "control_plane_kit_operations.coordinator",
+        "control_plane_kit_operations.postgres.execution",
+        "control_plane_kit_operations.postgres.configuration_evidence",
+        "control_plane_kit_operations.read_services.run_graph"
+      ],
+      "optional_external_dependencies": [],
+      "protecting_tests": [
+        "tests/test_execution_evidence_reads.py"
+      ],
+      "motivation": "Actual evidence-fetch counts retained by existing command receipt transactions; no read allowance or execution authority."
+    },
+    {
       "module": "control_plane_kit_operations.execution_invocation_service",
       "destination": "control_plane_kit_operations.execution_invocation_service",
       "source": "control-plane-kit-operations/src/control_plane_kit_operations/execution_invocation_service.py",
@@ -2406,8 +2437,10 @@
         "control_plane_kit_core.planning.saga",
         "control_plane_kit_core.policies",
         "control_plane_kit_operations.activity_journal",
+        "control_plane_kit_operations.execution_read_measurement",
         "control_plane_kit_operations.lifecycle",
-        "control_plane_kit_operations.read_services.errors"
+        "control_plane_kit_operations.read_services.errors",
+        "control_plane_kit_operations.records"
       ],
       "known_package_consumers": [
         "control_plane_kit_operations.read_services",

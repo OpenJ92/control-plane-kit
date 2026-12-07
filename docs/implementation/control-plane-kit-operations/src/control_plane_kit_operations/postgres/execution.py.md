@@ -26,3 +26,7 @@ B2 advancement events now require the private prepared owner and exact original
 record. Typed workspace/request/plan/revision locators derive from that owner;
 public standalone advancement insertion refuses. Unrelated kinds retain NULL
 locators. The event and paired action/header remain in the caller's transaction.
+
+## #2174 observed evidence reads
+
+Optional `ExecutionEvidenceReads` uses existing receipt result/diagnostic persistence. The execution owner selects real activity attribution and seals completed or partial samples; replay preserves the retained sample. Legacy omission stays unknown. See [measurement contract](../execution_read_measurement.py.md) for counting scope, payload fitting and the explicit old-reader rollback limitation. No schema or transaction-ownership change.

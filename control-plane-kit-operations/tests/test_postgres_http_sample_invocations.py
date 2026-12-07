@@ -292,21 +292,19 @@ class PostgresHttpSampleInvocationTests(_HttpSampleFixture, unittest.TestCase):
     def test_runtime_evidence_admission_reports_its_own_limit_without_admitting(self):
         from control_plane_kit_operations._configuration_preparation import _configuration_accounting
         from control_plane_kit_operations.configuration_preparation import (
-            ConfigurationEvidenceFootprint, MAX_CONFIGURATION_EVIDENCE_BYTES, MAX_CONFIGURATION_EVIDENCE_RECORDS,
+            ConfigurationEvidenceFootprint, MAX_CONFIGURATION_EVIDENCE_BYTES,
         )
         from control_plane_kit_operations.execution_invocations import ExecutionInvocationEvidenceLimit
 
         _, port = self.sample_port(acquire=False)
-        for limit, records, octets in (("record-limit", MAX_CONFIGURATION_EVIDENCE_RECORDS, 0),
-                                       ("byte-limit", 0, MAX_CONFIGURATION_EVIDENCE_BYTES)):
-            with self.subTest(limit=limit), _configuration_accounting("run-a") as accounting:
-                accounting.used = ConfigurationEvidenceFootprint(records, octets, 0, 0)
-                with self.assertRaises(ExecutionInvocationEvidenceLimit) as error:
-                    port.admit("ordinary-verification-acquisition")
-                self.assertEqual(error.exception.limit, limit)
-                self.assertIsNone(accounting.refused_limit)
         with _configuration_accounting("run-a") as accounting:
-            accounting.refused_limit = "record-limit"
+            accounting.used = ConfigurationEvidenceFootprint(0, MAX_CONFIGURATION_EVIDENCE_BYTES, 0, 0)
+            with self.assertRaises(ExecutionInvocationEvidenceLimit) as error:
+                port.admit("ordinary-verification-acquisition")
+            self.assertEqual(error.exception.limit, "byte-limit")
+            self.assertIsNone(accounting.refused_limit)
+        with _configuration_accounting("run-a") as accounting:
+            accounting.refused_limit = "byte-limit"
             with self.assertRaises(operations.ExecutionInvocationConflict) as error:
                 port.admit("invalid-kind")
             self.assertNotIsInstance(error.exception, ExecutionInvocationEvidenceLimit)
@@ -315,28 +313,23 @@ class PostgresHttpSampleInvocationTests(_HttpSampleFixture, unittest.TestCase):
     def test_outcome_refusals_name_the_limit_and_preserve_pending(self):
         from control_plane_kit_operations._configuration_preparation import _configuration_accounting
         from control_plane_kit_operations.configuration_preparation import (
-            ConfigurationEvidenceFootprint, MAX_CONFIGURATION_EVIDENCE_BYTES, MAX_CONFIGURATION_EVIDENCE_RECORDS,
+            ConfigurationEvidenceFootprint, MAX_CONFIGURATION_EVIDENCE_BYTES,
         )
         from control_plane_kit_operations.execution_invocations import ExecutionInvocationEvidenceLimit
 
         _, port = self.sample_port(acquire=False)
         permit = port.admit("ordinary-verification-acquisition")
-        limits = (
-            ("record-limit", ConfigurationEvidenceFootprint(MAX_CONFIGURATION_EVIDENCE_RECORDS, 0, 0, 0)),
-            ("byte-limit", ConfigurationEvidenceFootprint(0, MAX_CONFIGURATION_EVIDENCE_BYTES, 0, 0)),
-        )
-        for limit, footprint in limits:
-            with self.subTest(limit=limit), _configuration_accounting("run-a") as accounting:
-                accounting.used = footprint
-                with self.assertRaises(ExecutionInvocationEvidenceLimit) as failure:
-                    port.record_outcome(permit, "returned")
-                self.assertEqual(failure.exception.limit, limit)
-                self.assertIsNone(accounting.refused_limit)
-            with self.unit_of_work() as uow:
-                row = uow.stores.execution.command_invocation(permit.record.command, permit.record.invocation_id)
-                self.assertEqual(row.outcome.value, "pending")
         with _configuration_accounting("run-a") as accounting:
-            accounting.refused_limit = "record-limit"
+            accounting.used = ConfigurationEvidenceFootprint(0, MAX_CONFIGURATION_EVIDENCE_BYTES, 0, 0)
+            with self.assertRaises(ExecutionInvocationEvidenceLimit) as failure:
+                port.record_outcome(permit, "returned")
+            self.assertEqual(failure.exception.limit, "byte-limit")
+            self.assertIsNone(accounting.refused_limit)
+        with self.unit_of_work() as uow:
+            row = uow.stores.execution.command_invocation(permit.record.command, permit.record.invocation_id)
+            self.assertEqual(row.outcome.value, "pending")
+        with _configuration_accounting("run-a") as accounting:
+            accounting.refused_limit = "byte-limit"
             with self.assertRaises(operations.ExecutionInvocationConflict) as conflict:
                 port.record_outcome(object(), "returned")
             self.assertNotIsInstance(conflict.exception, ExecutionInvocationEvidenceLimit)

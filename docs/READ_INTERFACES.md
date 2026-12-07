@@ -648,3 +648,26 @@ committed event ordinal. Each invocation names its activity, disposition and
 outcome. For example, returned secret lookups alongside a planned Docker
 dispatch show that the lookups finished and the runtime never received a dispatch
 permit for that slot. A run can still be marked running at this point.
+
+## Read the evidence cost of a run
+
+The HTTP Run Graph and MCP `get_run_graph` expose `evidence_reads` on the
+run, each activity and each recorded execution command. The unit is one
+row fetched by the Operations evidence reader. Fetching the same row twice
+counts twice. A command records the observed count up to completion or a
+recorded interruption. Reopening the graph or replaying an existing result
+preserves the recorded cost.
+
+At run and activity level, `known_fetched_rows` is a subtotal and
+`fetched_rows` is the exact total when available. A complete observation
+can report zero. For partial coverage or a historical command without a
+measurement, the exact total is null. A command's own `state` identifies
+whether its recorded count covers the whole command.
+
+`unattributed_rows` are observed outside a selected activity.
+`overflow_rows` retain reads whose activity details exceeded the receipt's
+size or entry bound. Both are included in the run subtotal. For example,
+ten recorded rows can mean seven against the activity and three during
+command preparation. Focusing on an activity keeps the full run subtotal
+beside the selected activity's own subtotal. All counts use the existing
+workspace read permission.

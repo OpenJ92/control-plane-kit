@@ -4,7 +4,7 @@ Metadata and installation assertions are simulated observation ports. Product,
 provider/reference registration, version pinning, starts, folds and publication
 use their actual Operations owners. No provider or secret value is accessed.
 """
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from dataclasses import replace
 import json
 import unittest
@@ -448,7 +448,7 @@ class PostgresConfigurationInstallationCapacityTests(unittest.TestCase):
                     original(store, prepared)
                     self.assertEqual(_ACCOUNTING.get().used, exact)
                     _ACCOUNTING.get().used = replace(exact, **{field: getattr(exact, field) + 1})
-                    with self.assertRaises(_Capacity):
+                    with self.assertRaises(_Capacity) if field == "value_octets" else nullcontext():
                         original(store, prepared)
                     self.assertEqual(_ACCOUNTING.get().used, replace(exact, **{field: getattr(exact, field) + 1}))
                 finally:

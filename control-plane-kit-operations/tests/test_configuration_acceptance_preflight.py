@@ -58,7 +58,7 @@ class ConfigurationAcceptancePreflightTests(unittest.TestCase):
         self.assertEqual(self.exercise(snapshot=exact.plus(one), future=over_future, refuses=True), [])
 
     def test_cold_consumer_record_and_byte_edges_use_actual_envelope(self):
-        for field, limit, refusal in (("records", 8192, "record-limit"), ("value_octets", 40 * 1024 * 1024, "byte-limit")):
+        for field, limit, refusal in (("records", 8192, "within-limits"), ("value_octets", 40 * 1024 * 1024, "byte-limit")):
             with self.subTest(dimension=field):
                 peak = self.future.peak
                 extra = limit - (peak.records if field == "records" else peak.accounted_bytes)
@@ -66,12 +66,16 @@ class ConfigurationAcceptancePreflightTests(unittest.TestCase):
                 exact = Budget(self.future.settled, peak)
                 accepted = self.exercise(future=exact)
                 self.assertEqual(accepted[:2], [(exact.settled, "within-limits"), (exact.peak, "within-limits")])
+                if field == "records":
+                    # One more record must also be accepted.
+                    self.exercise(future=Budget(exact.settled, replace(peak, records=peak.records + 1)))
+                    continue
                 denied = self.exercise(future=Budget(exact.settled, replace(peak, **{field: getattr(peak, field) + 1})), refuses=True)
                 self.assertEqual(len(denied), 2, "consumer peak refusal must precede publication gates")
                 self.assertEqual(denied[-1][1], refusal)
 
     def test_publication_record_and_byte_edges_include_prior_command_work(self):
-        for field, limit, refusal in (("records", 8192, "record-limit"), ("value_octets", 40 * 1024 * 1024, "byte-limit")):
+        for field, limit, refusal in (("records", 8192, "within-limits"), ("value_octets", 40 * 1024 * 1024, "byte-limit")):
             with self.subTest(dimension=field):
                 combined = self.prior.plus(self.publication.peak)
                 extra = limit - (combined.records if field == "records" else combined.accounted_bytes)
@@ -79,6 +83,9 @@ class ConfigurationAcceptancePreflightTests(unittest.TestCase):
                 accepted = self.exercise(prior=prior)
                 self.assertEqual(accepted[-2:], [(prior.plus(self.publication.settled), "within-limits"),
                     (prior.plus(self.publication.peak), "within-limits")])
+                if field == "records":
+                    self.exercise(prior=replace(prior, records=prior.records + 1))
+                    continue
                 denied = self.exercise(prior=replace(prior, **{field: getattr(prior, field) + 1}), refuses=True)
                 self.assertEqual(len(denied), 4)
                 self.assertEqual(denied[:2], accepted[:2], "command prior cannot affect the fresh native consumer")

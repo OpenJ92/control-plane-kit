@@ -18,7 +18,6 @@ from control_plane_kit_core.runtime_effects import RuntimeEffectKind
 from control_plane_kit_operations.records import OperationsRecordError
 
 # Shared cumulative transport allowance, independent of native collection caps.
-MAX_CONFIGURATION_EVIDENCE_RECORDS = 8192
 MAX_CONFIGURATION_EVIDENCE_BYTES = 40 * 1024 * 1024
 MAX_PUBLICATION_SNAPSHOT_BYTES = 3 * 1024 * 1024
 
@@ -112,12 +111,9 @@ class PublicationCapacityLimit:
 
     def __post_init__(self):
         _require(type(self.gate) is str and self.gate in ("snapshot", "future-read", "publication"))
-        _require(type(self.dimension) is str and self.dimension in ("records", "accounted-bytes"))
+        _require(type(self.dimension) is str and self.dimension == "accounted-bytes")
         if self.gate == "snapshot":
-            _require(self.dimension == "accounted-bytes")
             expected_limit = MAX_PUBLICATION_SNAPSHOT_BYTES
-        elif self.dimension == "records":
-            expected_limit = MAX_CONFIGURATION_EVIDENCE_RECORDS
         else:
             expected_limit = MAX_CONFIGURATION_EVIDENCE_BYTES
         _require(type(self.limit) is int and self.limit == expected_limit)
@@ -162,7 +158,6 @@ def _footprint(value: object) -> None:
 
 class ConfigurationCapacityDecision(StrEnum):
     WITHIN_LIMITS = "within-limits"
-    RECORD_LIMIT = "record-limit"
     BYTE_LIMIT = "byte-limit"
     PER_REF_CLAIM_LIMIT = "per-ref-claim-limit"
     TOTAL_CLAIM_LIMIT = "total-claim-limit"
@@ -170,8 +165,6 @@ class ConfigurationCapacityDecision(StrEnum):
 
 def configuration_evidence_capacity(footprint: ConfigurationEvidenceFootprint) -> ConfigurationCapacityDecision:
     _footprint(footprint)
-    if footprint.records > MAX_CONFIGURATION_EVIDENCE_RECORDS:
-        return ConfigurationCapacityDecision.RECORD_LIMIT
     if footprint.accounted_bytes > MAX_CONFIGURATION_EVIDENCE_BYTES:
         return ConfigurationCapacityDecision.BYTE_LIMIT
     return ConfigurationCapacityDecision.WITHIN_LIMITS

@@ -65,6 +65,10 @@ class PostgresRecordedHandoffTests(_OrdinaryHandoffContinuationFixture, unittest
         with self.unit_of_work() as uow:
             after = uow.stores.execution.ordinary_verification_invocations(self.marker, self.old_port.profile)
             self.assertEqual(after, before)
+            receipt = uow.stores.execution.command_receipt_for_idempotency(self.run_id, command.execution.idempotency_key.value)
+            self.assertIsNotNone(receipt.result.evidence_reads)
+            self.assertEqual(receipt.result.evidence_reads.state, "partial")
+            self.assertGreater(receipt.result.evidence_reads.fetched_rows, 0)
 
     def test_historical_returns_without_verdict_remain_uncertain(self):
         command, locator, adapter = self.interrupted(persist=False)
@@ -155,6 +159,14 @@ class PostgresRecordedHandoffTests(_OrdinaryHandoffContinuationFixture, unittest
         with self.unit_of_work() as uow:
             receipt = uow.stores.execution.command_receipt_for_idempotency(self.run_id, command.execution.idempotency_key.value)
             self.assertEqual(receipt.status.value, "completed")
+        self.assertIsNotNone(receipt.result.evidence_reads)
+        self.assertEqual(receipt.result.evidence_reads.state, 'partial')
+        self.assertGreater(receipt.result.evidence_reads.fetched_rows, 0)
+        asyncio.run(self.coordinator(adapter).execute_handoff(command, **locator))
+        with self.unit_of_work() as uow:
+            replay = uow.stores.execution.command_receipt_for_idempotency(self.run_id, command.execution.idempotency_key.value)
+        self.assertEqual(replay.result.evidence_reads, receipt.result.evidence_reads)
+        self.assertEqual(len(adapter.sends), 1)
 
     def test_failed_reply_contradicting_a_stored_pass_is_refused(self):
         from dataclasses import replace

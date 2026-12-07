@@ -19,7 +19,7 @@ from control_plane_kit_core.planning import (
 from control_plane_kit_core.policies import ApprovalPolicy, PolicyScope
 from control_plane_kit_operations.activity_run_retry import RetryFailedActivityRun
 from control_plane_kit_operations.activity_run_retry_interpreter import ActivityRunRetryCommandService
-from control_plane_kit_operations.configuration_preparation import MAX_CONFIGURATION_EVIDENCE_RECORDS
+from control_plane_kit_operations.receiver_execution_scopes import MAX_EVENTS
 from control_plane_kit_operations.execution_lease_recovery import RecoveryAuthority
 from control_plane_kit_operations.execution_leases import ExecutionLeaseFence
 from control_plane_kit_operations.lifecycle import (
@@ -198,7 +198,9 @@ class RunGraphReadTests(RunGraphPostgresFixture, unittest.TestCase):
         from control_plane_kit_operations.read_services.run_graph import RunGraphReadError
         measurements = []
         before = self.read("run-a", measurements=measurements)
-        event_count = MAX_CONFIGURATION_EVIDENCE_RECORDS + 1
+        # Exercise the journal's own collection bound even if unrelated
+        # evidence reads have no cumulative row limit.
+        event_count = 2 * MAX_EVENTS + 1
         self.connection.execute(
             """INSERT INTO cpk_activity_events (event_id, run_id, ordinal, event_type, occurred_at)
                SELECT 'run-b-renewal-' || n, 'run-b', 100+n, 'request_claim_renewed', %s
