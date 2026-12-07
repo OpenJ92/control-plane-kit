@@ -236,27 +236,41 @@ class ConfigurationAcceptanceStore:
 
     @_closed_evidence
     def _accepted_transfer(self, read, key, ref, revision):
-        """Own successful completion and original receipt; never current permission."""
+        """Require the named transfer and return its original receipt."""
+        if type(revision) is not int or not 0 <= revision <= 9007199254740991:
+            raise _Unavailable
+        _, receipt = self._transfer_disposition(read, key, ref, required_revision=revision)
+        return receipt
+
+    @_closed_evidence
+    def _transfer_disposition(self, read, key, ref, *, required_revision=None):
+        """Read the current claim once, then prove its receipt if it was transferred."""
         accounting = _ACCOUNTING.get()
         if (accounting is None or not accounting.active or read.accounting is not accounting
                 or read.connection is not self._connection or accounting.execution_context != _execution_context()
-                or type(key) is not tuple or len(key) != 4
-                or type(revision) is not int or not 0 <= revision <= 9007199254740991):
+                or type(key) is not tuple or len(key) != 4):
             raise _Unavailable
         _validate_ref(ref)
         identity = EffectAttemptIdentity(RunId(key[0]), key[1], key[2])
         if key[3] != ref.artifact_id:
             raise _Unavailable
         from .configuration_cleanup_phase_read_bounds import _cleanup_transfer_dependencies
-        _cleanup_transfer_dependencies(read, key, ref, revision)
+        if required_revision is not None:
+            _cleanup_transfer_dependencies(read, key, ref, required_revision)
         paired = _paired_disposition(read, key, ref)
-        if paired.kind != "accepted-current" or paired.acceptance_revision != revision:
+        if required_revision is not None and (
+                paired.kind != "accepted-current" or paired.acceptance_revision != required_revision):
             raise _Unavailable
+        if paired.kind != "accepted-current":
+            return paired, None
+        revision = paired.acceptance_revision
+        if required_revision is None:
+            _cleanup_transfer_dependencies(read, key, ref, revision)
         digest = sha256(ConfigurationInstanceRefCodec().encode_canonical_bytes(ref)).hexdigest()
         memo = ("configuration-accepted-transfer", *key, ref.workspace_id, ref.allocation_id, digest, revision)
         _require_publication_proof(read, "sources", memo)
         if memo in read.sources:
-            return read.sources[memo]
+            return paired, read.sources[memo]
         rows = read.bounded_rows("cpk_configuration_claim_transfers", _TRANSFER_COLUMNS,
             "(run_id,activity_id,attempt,artifact_id)=(%s,%s,%s,%s)", key)
         if len(rows) != 1:
@@ -313,7 +327,7 @@ class ConfigurationAcceptanceStore:
         read.sources[memo] = result
         if owner is not None and owner._prospective_transfer(memo) is not None:
             owner._publication_transfer_proofs.add(memo)
-        return result
+        return paired, result
 
     def _prospective_transfer(self, memo):
         prepared = self._issued
@@ -866,11 +880,9 @@ class ConfigurationAcceptanceStore:
         # A newer outstanding use does not erase its direct birth's transfer
         # provenance. Each distinct original must prove its own disposition.
         for key in dict.fromkeys((tuple(row[3:7]), tuple(row[7:11]))):
-            disposition = _paired_disposition(read, key, evidence.ref)
+            disposition, _ = self._transfer_disposition(read, key, evidence.ref)
             if bound_readback and disposition.kind == "cleanup-closed":
                 raise _Unavailable
-            if disposition.kind == "accepted-current":
-                self._accepted_transfer(read, key, evidence.ref, disposition.acceptance_revision)
         source = evidence.source
         if source.identity.run_id.value != run.run_id:
             plan, request, run = self._original_use(read, row, source)
@@ -1641,9 +1653,7 @@ class ConfigurationAcceptanceStore:
         birth = _decode(row, read)
         if row[16] is not True or birth.identity != birth.birth_identity or birth.ref != exact_ref:
             raise _Unavailable
-        disposition = _paired_disposition(read, tuple(row[:4]), exact_ref)
-        if disposition.kind == "accepted-current":
-            self._accepted_transfer(read, tuple(row[:4]), exact_ref, disposition.acceptance_revision)
+        self._transfer_disposition(read, tuple(row[:4]), exact_ref)
         # Known pending/failed/staged allocations need no successful outcome
         # merely to be observed absent. Their reciprocal claim remains protective.
         return birth
@@ -1849,7 +1859,7 @@ class ConfigurationAcceptanceStore:
             self._accepted_transfer(read, tuple(item.row[:4]), item.ref, item.row[-1])
 
     def _require_current_slots(self, read, slots):
-        from .configuration_preparation_store import _paired_disposition, _require_unreserved
+        from .configuration_preparation_store import _require_unreserved
         for slot in slots:
             row = self._ref(read, slot[3:7])
             _, ref, _, _ = _decode_ref(row)
@@ -1858,10 +1868,8 @@ class ConfigurationAcceptanceStore:
                 original = self._ref(read, key)
                 if _decode_ref(original)[1] != ref:
                     raise _Unavailable
-                disposition = _paired_disposition(read, key, ref)
-                if disposition.kind == "accepted-current":
-                    self._accepted_transfer(read, key, ref, disposition.acceptance_revision)
-                elif disposition.kind != "outstanding":
+                disposition, _ = self._transfer_disposition(read, key, ref)
+                if disposition.kind not in ("outstanding", "accepted-current"):
                     raise _Unavailable
 
     @_closed_evidence
@@ -2141,7 +2149,8 @@ class ConfigurationAcceptanceStore:
 
         def transfer_budget(key):
             memo = transfers[key]
-            result = native_accepted  # Fresh D also runs on every warm T hit.
+            # The caller already counted the fresh disposition on this visit.
+            result = empty
             if memo in transfer_memo:
                 return result
             identity, _ = key
@@ -2215,11 +2224,9 @@ class ConfigurationAcceptanceStore:
             accepted = paired.then(q(1, 1, 1, 4))
             closed = paired.then(q(1, 1, 1, 3))
             transferred = key in transferred_keys
-            success = accepted.then(accepted) if transferred else paired
-            # A fresh closure refuses at either disposition position. An
-            # outstanding key changed to accepted reaches both pair/anchor
-            # checks before the unknown frozen transfer memo refuses.
-            alternatives = (closed, accepted.then(closed) if transferred else accepted.then(accepted))
+            success = accepted if transferred else paired
+            # A changed disposition still pays for its actual anchor before refusal.
+            alternatives = (closed, accepted)
             peak = F(*(max(getattr(value.peak, field) for value in (success, *alternatives))
                 for field in ("records", "value_octets", "scalar_markers", "statements")))
             return Budget(success.settled, peak)

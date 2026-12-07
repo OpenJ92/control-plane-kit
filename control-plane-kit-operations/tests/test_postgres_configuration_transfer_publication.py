@@ -160,6 +160,30 @@ class PostgresConfigurationTransferPublicationTests(ConfigurationTransferredCons
     def test_new_source_transferred_birth_publication_and_cold_reader_fit(self):
         self.measure_fit(reused=True)
 
+    def test_current_slot_checks_each_transfer_once_per_verification(self):
+        command = self.carry_command()
+        original = ConfigurationAcceptanceStore._require_current
+        query = _EvidenceRead.query
+        checks = []
+
+        def verify(store, prepared):
+            key = self.key(self.refs[0])
+            calls = []
+            def measured(read, statement, params, **options):
+                if query_role(statement) == "pair" and tuple(params[5:9]) == key:
+                    calls.append(key)
+                return query(read, statement, params, **options)
+
+            with mock.patch.object(_EvidenceRead, "query", measured):
+                result = original(store, prepared)
+            self.assertEqual(calls, [key])
+            checks.append(prepared.plan.plan_id)
+            return result
+
+        with mock.patch.object(ConfigurationAcceptanceStore, "_require_current", verify):
+            self.advance(command)
+        self.assertTrue(checks)
+
     def test_bound_transfer_dependency_loss_refuses_without_cold_fallback(self):
         command, visited = self.carry_command(), []
         original, query = ConfigurationAcceptanceStore._preflight, _EvidenceRead.query
