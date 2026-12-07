@@ -32,6 +32,7 @@ from control_plane_kit_core.topology import (
     diff_graphs,
     validate_graph,
 )
+from control_plane_kit_core.secret_selections import paired_access_input_rotation
 from control_plane_kit_core.types import Protocol, RuntimeKind
 from control_plane_kit_operations.deployment_transitions import (
     Deploy,
@@ -125,8 +126,10 @@ def runtime_management_plan_profile(
                         and not runtime_management_planning_is_unsupported(transition, registered_products=registered_products)):
                     return PlanDerivationProfile.EXISTING_RUNTIME_BOOTSTRAP_V1
                 return None
-        stateful_selection = any(node.lifecycle.data for node in _managed_selection_nodes(before, after))
-        if stateful_selection or _managed_content_runtime(before, after) is not None:
+        retained_selection = any(node.lifecycle.data or paired_access_input_rotation(
+            node.secret_deliveries, before.node(node.node_id).secret_selections, node.secret_selections,
+        ) for node in _managed_selection_nodes(before, after))
+        if retained_selection or _managed_content_runtime(before, after) is not None:
             profile = PlanDerivationProfile.RETAINED_CONFIGURATION_DECLARED_CHECKS_V1
             candidate = derive_activity_plan(transition, profile=profile)
             if candidate.activities and candidate.ready_for_execution:

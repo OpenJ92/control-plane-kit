@@ -57,6 +57,31 @@ class SecretVersionSelection:
 SecretSelection = UnselectedSecretUse | SecretVersionSelection
 
 
+def paired_access_input_rotation(deliveries, before, after) -> bool:
+    """Two preselected control-token versions rotate on their original env and file bindings."""
+    if len(before) != len(after):
+        return False
+    changed = []
+    for old, new in zip(before, after, strict=True):
+        if type(old) is not SecretVersionSelection or type(new) is not SecretVersionSelection:
+            return False
+        if (old.reference, old.intent) != (new.reference, new.intent):
+            return False
+        if old.version_id != new.version_id:
+            if old.intent is not SecretUseIntent.APPLICATION_CONTROL_TOKEN:
+                return False
+            changed.append((old.reference, old.intent))
+    if len(changed) != 2 or changed[0] == changed[1]:
+        return False
+    kinds = []
+    for use in changed:
+        matches = [d for d in deliveries if (d.reference, getattr(d, "intent", None)) == use]
+        if len(matches) != 1:
+            return False
+        kinds.append(type(matches[0]))
+    return set(kinds) == {SecretEnvironmentDelivery, SecretFileDelivery}
+
+
 def single_access_file_rotation(deliveries, before, after) -> bool:
     """Exactly one selected access credential changes version on its original file."""
     if len(before) != len(after) or any(type(v) is not SecretVersionSelection for v in (*before, *after)):

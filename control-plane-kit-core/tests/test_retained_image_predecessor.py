@@ -241,3 +241,18 @@ class ConfigurationPredecessorTests(unittest.TestCase):
                         dict(desired=replace(new, secret_selections=(first[0], new.secret_selections[1])))):
             with self.subTest(fields=list(changes)), self.assertRaises(ValueError):
                 binding.for_materials(**{**paired, **changes})
+
+        # Even when the graph pair agrees on delivery locations, only the
+        # original environment/file pair of access inputs can use this profile.
+        for incompatible in (
+            (deliveries[0], SecretEnvironmentDelivery("SECOND", deliveries[1].reference, intent)),
+            (deliveries[0], replace(deliveries[1], intent=SecretUseIntent.SECRETS_CUSTODY_ROOT_KEY)),
+            (*deliveries, SecretFileDelivery("/run/secrets/duplicate", deliveries[0].reference, intent)),
+        ):
+            changed_contract = replace(contract, secret_deliveries=incompatible)
+            product = replace(material.product, runtime_contract=changed_contract)
+            choices = tuple(SecretVersionSelection(d.reference, d.intent, "v1") for d in incompatible[:2])
+            source = replace(old, product=product, secret_selections=choices)
+            destination = replace(source, secret_selections=tuple(replace(s, version_id="v2") for s in choices))
+            with self.subTest(deliveries=incompatible), self.assertRaises(ValueError):
+                binding.for_materials(**{**paired, "previous": source, "desired": destination})

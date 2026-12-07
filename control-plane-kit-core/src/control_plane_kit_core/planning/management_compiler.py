@@ -35,7 +35,7 @@ from control_plane_kit_core.receiver_configuration import (
     ReceiverNodeControlConfigurationCodec, select_receiver_node_control_configuration_artifact,
 )
 from control_plane_kit_core.receiver_management_routes import ReceiverManagementRoutesCodec, ReceiverManagementRoutesError
-from control_plane_kit_core.secret_selections import SecretVersionSelection, normalize_secret_selections, single_access_file_rotation
+from control_plane_kit_core.secret_selections import SecretVersionSelection, normalize_secret_selections, paired_access_input_rotation, single_access_file_rotation
 from control_plane_kit_core.secrets import SecretFileDelivery, SecretUseIntent
 from control_plane_kit_core.topology.changes import (
     AddedChange, FieldSubject, ModifiedChange, RemovedChange, StructuralField,
@@ -506,7 +506,7 @@ def _unique_receiver_routes(node):
 
 
 def _retained_configuration_target(current, desired, diff):
-    """An owned instance adds public configuration or rotates one retained-data credential."""
+    """Recognize supported configuration additions and protected-input rotations on one owned node."""
     changes = diff.changes
     if not changes or not all(isinstance(change, ModifiedChange)
             and isinstance(change.subject, FieldSubject)
@@ -526,6 +526,12 @@ def _retained_configuration_target(current, desired, diff):
             return None
         wrapper = _retained_update_wrapper(current, desired, node_id, declared_checks=True, allow_retained_data=True)
         return node_id if wrapper is not None else None
+    if len(changes) == 1 and changes[0].subject.field is StructuralField.SECRET_SELECTIONS:
+        if (replace(after, secret_selections=before.secret_selections) != before
+                or not paired_access_input_rotation(before.secret_deliveries, before.secret_selections, after.secret_selections)
+                or _retained_update_wrapper(current, desired, node_id, declared_checks=True) is None):
+            return None
+        return node_id
     restored = replace(after, public_environment=before.public_environment,
         configuration_artifacts=before.configuration_artifacts, secret_selections=before.secret_selections,
         metadata=before.metadata)
