@@ -30,3 +30,8 @@ removal. The predecessor descriptor contains product pins and fingerprints only.
 ## Same-image configuration predecessor
 
 For a single owned Docker node adding public startup settings and a read-only file, the request binds the accepted old material and its file allocations to the proposed material and allocations. Both sides identify the same image and runtime access. The predecessor keeps its historical request and observed container fingerprints. A changed selection on an existing protected file requires separate, version-specific authorizations for the old and new reads. Raw credentials are excluded from this evidence. Requests that omit the new optional field keep their original representation.
+
+A credential-only replacement on a stateful node binds the old and new selected
+versions to the same product and exactly the same public-file allocations.
+Every retained data resource must have a registered mount. The interpreter
+checks the actual mounted volumes against this pair before replacing the node.

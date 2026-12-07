@@ -55,6 +55,7 @@ from control_plane_kit_core.runtime_authority import (
     RuntimeEffectContractError,
     normalize_runtime_authority_deliveries,
 )
+from control_plane_kit_core.lifecycle import ResourceLifecycle
 from control_plane_kit_core.secrets import (
     CredentialReference,
     SecretResolutionError,
@@ -63,7 +64,7 @@ from control_plane_kit_core.secrets import (
 )
 from control_plane_kit_core.secret_selections import (
     SecretSelection, SecretVersionSelection, normalize_secret_selections,
-    secret_selections_from_descriptor,
+    secret_selections_from_descriptor, single_access_file_rotation,
 )
 from control_plane_kit_core.secret_version_grants import (
     ResolutionGrant, SecretVersionResolutionGrant, resolution_grant_key,
@@ -521,7 +522,10 @@ class ConfigurationPredecessor:
                 material.runtime_authority_deliveries, instances)
             if any(access.authority_ref != authority_ref for access in material.runtime_authority_deliveries):
                 raise RuntimeEffectContractError("configuration predecessor runtime authority changed")
-        if not set(previous_instances.instances) < set(desired_instances.instances):
+        if previous.product.runtime_contract.lifecycle.data:
+            if previous_instances != desired_instances:
+                raise RuntimeEffectContractError("credential rotation cannot change file allocations")
+        elif not set(previous_instances.instances) < set(desired_instances.instances):
             raise RuntimeEffectContractError("configuration replacement must preserve all accepted file allocations")
         document = {
             "profile": _CONFIGURATION_PREDECESSOR_PROFILE,
@@ -540,6 +544,14 @@ class ConfigurationPredecessor:
 def _require_configuration_successor(previous, desired):
     old, new = previous.product, desired.product
     left, right = old.runtime_contract, new.runtime_contract
+    if left.lifecycle.data or right.lifecycle.data:
+        retained_ids = {mount.resource_id for mount in left.retained_data_mounts}
+        if (not retained_ids
+                or left.lifecycle != ResourceLifecycle.owned_with_retained_data(*retained_ids)
+                or replace(previous, secret_selections=desired.secret_selections) != desired
+                or not single_access_file_rotation(left.secret_deliveries, previous.secret_selections, desired.secret_selections)):
+            raise RuntimeEffectContractError("retained data replacement requires the same mounts and a single credential change")
+        return
     if previous.reference != desired.reference:
         if (old.identity.namespace != new.identity.namespace or old.identity.name != new.identity.name
                 or old.identity.contract_revision >= new.identity.contract_revision

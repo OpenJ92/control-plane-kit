@@ -35,7 +35,7 @@ from control_plane_kit_core.receiver_configuration import (
     ReceiverNodeControlConfigurationCodec, select_receiver_node_control_configuration_artifact,
 )
 from control_plane_kit_core.receiver_management_routes import ReceiverManagementRoutesCodec, ReceiverManagementRoutesError
-from control_plane_kit_core.secret_selections import SecretVersionSelection, normalize_secret_selections
+from control_plane_kit_core.secret_selections import SecretVersionSelection, normalize_secret_selections, single_access_file_rotation
 from control_plane_kit_core.secrets import SecretFileDelivery, SecretUseIntent
 from control_plane_kit_core.topology.changes import (
     AddedChange, FieldSubject, ModifiedChange, RemovedChange, StructuralField,
@@ -277,7 +277,7 @@ def _managed_update_shape(current, desired, diff):
     )
 
 
-def _retained_update_eligible(before, after, *, declared_checks=False):
+def _retained_update_eligible(before, after, *, declared_checks=False, allow_retained_data=False):
     """Shared replacement posture; relation owners separately constrain changes."""
     # Compiled Node.secret_deliveries includes active socket-derived deliveries.
     if before.secret_deliveries != after.secret_deliveries:
@@ -287,7 +287,7 @@ def _retained_update_eligible(before, after, *, declared_checks=False):
             if ((not declared_checks and (_independent_verification(node) or node.runtime_authority_deliveries))
                     or node.lifecycle.ownership is not ResourceOwnership.OWNED
                     or node.lifecycle.compute is not ResourcePersistence.EPHEMERAL
-                    or node.lifecycle.data):
+                    or (node.lifecycle.data and not allow_retained_data)):
                 return False
             selections = normalize_secret_selections(node.secret_deliveries, node.secret_selections)
             if any(type(value) is not SecretVersionSelection for value in selections):
@@ -297,14 +297,14 @@ def _retained_update_eligible(before, after, *, declared_checks=False):
     return True
 
 
-def _retained_update_wrapper(current, desired, node_id, *, declared_checks=False):
+def _retained_update_wrapper(current, desired, node_id, *, declared_checks=False, allow_retained_data=False):
     """Select the exact receiver for an eligible retained workload update."""
     before, after = current.graph.nodes[node_id], desired.graph.nodes[node_id]
     runtime = desired.graph.runtimes[after.runtime_id]
     surface, _ = _selected_surface(after)
     if (runtime.management is None or surface is None
             or (not declared_checks and NodeHealthReadKind.READINESS not in surface.health_reads)
-            or not _retained_update_eligible(before, after, declared_checks=declared_checks)):
+            or not _retained_update_eligible(before, after, declared_checks=declared_checks, allow_retained_data=allow_retained_data)):
         return None
     try:
         _, gateway, connector, _, _ = _pin_path(desired, after.runtime_id, PlanGraphSide.DESIRED_GRAPH)
@@ -506,7 +506,7 @@ def _unique_receiver_routes(node):
 
 
 def _retained_configuration_target(current, desired, diff):
-    """One owned instance adds public configuration, retaining its access and image."""
+    """An owned instance adds public configuration or rotates one retained-data credential."""
     changes = diff.changes
     if not changes or not all(isinstance(change, ModifiedChange)
             and isinstance(change.subject, FieldSubject)
@@ -517,6 +517,15 @@ def _retained_configuration_target(current, desired, diff):
         return None
     node_id, = targets
     before, after = current.graph.node(node_id), desired.graph.node(node_id)
+    if before.lifecycle.data:
+        if (len(changes) != 1 or changes[0].subject.field is not StructuralField.SECRET_SELECTIONS
+                or any(data.persistence is not ResourcePersistence.RETAINED for data in before.lifecycle.data)
+                or desired.graph.update_node(replace(after, secret_selections=before.secret_selections)) != current.graph
+                or not _same_image_product_successor(before, after, configuration_update=True)
+                or not single_access_file_rotation(before.secret_deliveries, before.secret_selections, after.secret_selections)):
+            return None
+        wrapper = _retained_update_wrapper(current, desired, node_id, declared_checks=True, allow_retained_data=True)
+        return node_id if wrapper is not None else None
     restored = replace(after, public_environment=before.public_environment,
         configuration_artifacts=before.configuration_artifacts, secret_selections=before.secret_selections,
         metadata=before.metadata)
@@ -698,7 +707,7 @@ def _compile_retained_image(current, desired, *, declared_checks):
 
 def compile_retained_configuration_declared_checks_activity_plan(
         current: ValidatedGraph, desired: ValidatedGraph) -> ActivityPlan:
-    """Replace a same-image instance only for its declared public configuration change."""
+    """Replace one same-image instance using the approved configuration pair and its declared checks."""
     _require_pair(current, desired)
     diff = diff_graphs(current, desired)
     node_id = _retained_configuration_target(current, desired, diff)

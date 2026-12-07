@@ -7,3 +7,7 @@ The new profile targets strengthen admission with exact active registrations, im
 Provenance: existing image admission methods are isomorphic registered-material/refusal laws; new-profile selection, strict wire identity and closed-family refusal are new laws of #2017. Target-only checkpoint initially fails on the absent enum; deeper cases must execute green after implementation. Run through unchanged owning Docker test.sh; no credentials/provider effects.
 
 The retained-image cases use registered versions of the same product. They exercise unchanged access and declared checks, and reject tag and platform changes at plan admission.
+
+The stateful credential cases change one selected file version while keeping the
+custody key and data resource fixed. Both graph directions use the same profile.
+Revoking the product or omitting its retained mount prevents admission.

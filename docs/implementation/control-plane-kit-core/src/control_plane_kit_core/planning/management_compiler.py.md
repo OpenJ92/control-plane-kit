@@ -339,3 +339,10 @@ sample contract keeps its own verification activity after the signed observation
 Unsupported or partly covered verification contracts produce a review activity.
 See `RetainedImageDeclaredChecksTests` in the owning test module. Operations
 selects profiles and checks registered products.
+
+For an owned node with ephemeral compute and retained data, the same-image
+configuration profile also recognizes a single selected access-credential file
+changing version in either direction. The product pin, mounts, custody-key
+selection, runtime access, verification contract and all other graph values
+must agree. The planner schedules the node's declared checks on the successor.
+Recognition alone cannot attest to the identity of a mounted volume.
