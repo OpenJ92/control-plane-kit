@@ -218,3 +218,41 @@ class ConfigurationPredecessorTests(unittest.TestCase):
                 replace(bound, secret_resolution_grants=(grant,))
         with self.assertRaises(ValueError):
             replace(bound, configuration_predecessor=None, secret_resolution_grants=(old_grant,))
+
+    def test_paired_access_versions_bind_both_sides_without_changing_allocations(self):
+        from control_plane_kit_core.secret_selections import SecretVersionSelection
+        from control_plane_kit_core.secrets import SecretEnvironmentDelivery, SecretFileDelivery, SecretReference, SecretUseIntent
+
+        _, args = self.pair()
+        material = args["previous"]
+        intent = SecretUseIntent.APPLICATION_CONTROL_TOKEN
+        deliveries = (SecretEnvironmentDelivery("ACCESS", SecretReference("secret://workspace/access"), intent),
+                      SecretFileDelivery("/run/secrets/policy", SecretReference("secret://workspace/policy"), intent))
+        contract = replace(material.product.runtime_contract, secret_deliveries=deliveries)
+        first = tuple(SecretVersionSelection(d.reference, d.intent, "v1") for d in deliveries)
+        old = replace(material, product=replace(material.product, runtime_contract=contract), secret_selections=first)
+        new = replace(old, secret_selections=tuple(replace(s, version_id="v2") for s in first))
+        paired = dict(args, previous=old, desired=new, desired_instances=args["previous_instances"])
+        binding = runtime_effects.ConfigurationPredecessor
+        proof = binding.for_materials(**paired)
+        self.assertEqual(binding.from_descriptor(proof.descriptor()), proof)
+        for changes in (dict(desired_instances=args["desired_instances"]),
+                        dict(desired=replace(new, runtime_authority_deliveries=())),
+                        dict(desired=replace(new, secret_selections=(first[0], new.secret_selections[1])))):
+            with self.subTest(fields=list(changes)), self.assertRaises(ValueError):
+                binding.for_materials(**{**paired, **changes})
+
+        # Even when the graph pair agrees on delivery locations, only the
+        # original environment/file pair of access inputs can use this profile.
+        for incompatible in (
+            (deliveries[0], SecretEnvironmentDelivery("SECOND", deliveries[1].reference, intent)),
+            (deliveries[0], replace(deliveries[1], intent=SecretUseIntent.SECRETS_CUSTODY_ROOT_KEY)),
+            (*deliveries, SecretFileDelivery("/run/secrets/duplicate", deliveries[0].reference, intent)),
+        ):
+            changed_contract = replace(contract, secret_deliveries=incompatible)
+            product = replace(material.product, runtime_contract=changed_contract)
+            choices = tuple(SecretVersionSelection(d.reference, d.intent, "v1") for d in incompatible[:2])
+            source = replace(old, product=product, secret_selections=choices)
+            destination = replace(source, secret_selections=tuple(replace(s, version_id="v2") for s in choices))
+            with self.subTest(deliveries=incompatible), self.assertRaises(ValueError):
+                binding.for_materials(**{**paired, "previous": source, "desired": destination})
