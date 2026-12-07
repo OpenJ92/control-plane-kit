@@ -438,3 +438,85 @@ class RetainedConfigurationAdmissionTests(unittest.TestCase):
         self.assertIsNone(runtime_management_plan_profile(transition, registered_products=available))
         self.assertTrue(runtime_management_execution_is_unsupported(current, desired, plan,
             registered_products=available, derivation_profile=profile))
+
+
+class StatefulCredentialAdmissionTests(unittest.TestCase):
+    profile = PlanDerivationProfile.RETAINED_CONFIGURATION_DECLARED_CHECKS_V1
+
+    def pair(self, *, mount_data=True):
+        from control_plane_kit_core.lifecycle import ResourceLifecycle
+        from control_plane_kit_core.products import RetainedDataMount
+        from control_plane_kit_core.secret_selections import SecretVersionSelection
+        from control_plane_kit_core.secrets import SecretFileDelivery, SecretReference, SecretUseIntent
+
+        credential = SecretFileDelivery("/run/secrets/credentials.json", SecretReference("secret://provider/login"),
+            SecretUseIntent.SECRETS_PROVIDER_CREDENTIALS_DOCUMENT)
+        custody = SecretFileDelivery("/run/secrets/master.key", SecretReference("secret://provider/master"),
+            SecretUseIntent.SECRETS_CUSTODY_ROOT_KEY)
+        graph, _, _, catalog = managed_update_graphs(self, application_artifacts=(APPLICATION,),
+            application_deliveries=(credential, custody))
+        node = graph.node("api-x")
+        original, = (p for p in catalog if p.reference.identity.key == node.metadata["product_identity"])
+        product = original.descriptor_document.product
+        lifecycle = ResourceLifecycle.owned_with_retained_data("store")
+        contract = replace(product.runtime_contract, lifecycle=lifecycle,
+            retained_data_mounts=(RetainedDataMount("store", "/var/lib/records"),) if mount_data else ())
+        registered = RegisteredProduct.from_document(workspace_id=original.workspace_id,
+            descriptor_document=ProductDescriptorCodec().encode_document(replace(product, runtime_contract=contract)),
+            source=InlineDescriptorSource(), imported_by="operator-a", imported_at=original.imported_at)
+        selections = tuple(SecretVersionSelection(d.reference, d.intent, "original") for d in (credential, custody))
+        before = replace(node, lifecycle=lifecycle, metadata=selected_metadata(registered), secret_selections=selections)
+        after = replace(before, secret_selections=tuple(replace(s, version_id="maintenance")
+            if s.reference == credential.reference else s for s in before.secret_selections))
+        products = tuple(registered if p == original else p for p in catalog)
+        return graph.update_node(before), graph.update_node(after), products, registered
+
+    def test_rotate_and_restore_admit_same_active_stateful_product_with_complete_mount_map(self):
+        current, desired, products, registered = self.pair()
+        for before, after in ((current, desired), (desired, current)):
+            transition = Deploy(validate_graph(before), validate_graph(after))
+            self.assertIs(runtime_management_plan_profile(transition, registered_products=products), self.profile)
+            plan = derive_activity_plan(transition, profile=self.profile)
+            self.assertTrue(plan.ready_for_execution)
+            self.assertFalse(runtime_management_execution_is_unsupported(before, after, plan,
+                derivation_profile=self.profile, registered_products=products))
+            revoked = tuple(replace(p, status=RegisteredProductStatus.REVOKED) if p == registered else p for p in products)
+            self.assertIsNone(runtime_management_plan_profile(transition, registered_products=revoked))
+            self.assertTrue(runtime_management_execution_is_unsupported(before, after, plan,
+                derivation_profile=self.profile, registered_products=revoked))
+
+    def test_stateful_credential_replacement_refuses_unmapped_retained_data_at_both_admissions(self):
+        before, after, products, _ = self.pair(mount_data=False)
+        transition = Deploy(validate_graph(before), validate_graph(after))
+        plan = derive_activity_plan(transition, profile=self.profile)
+        self.assertTrue(plan.ready_for_execution, "the graph alone cannot prove the registered mount mapping")
+        self.assertIsNone(runtime_management_plan_profile(transition, registered_products=products))
+        self.assertTrue(runtime_management_execution_is_unsupported(before, after, plan,
+            derivation_profile=self.profile, registered_products=products))
+
+    def test_custody_rotation_and_unregistered_delivery_are_refused(self):
+        from control_plane_kit_core.secrets import SecretUseIntent
+
+        before, after, products, registered = self.pair()
+        node = before.node("api-x")
+        custody_change = replace(node, secret_selections=tuple(replace(s, version_id="another-key")
+            if s.intent is SecretUseIntent.SECRETS_CUSTODY_ROOT_KEY else s for s in node.secret_selections))
+        transition = Deploy(validate_graph(before), validate_graph(before.update_node(custody_change)))
+        self.assertIsNone(runtime_management_plan_profile(transition, registered_products=products))
+
+        # The graph can claim a valid rotation while pinning a product that
+        # declares none of its deliveries. Both catalog consumers must refuse.
+        product = registered.descriptor_document.product
+        without = replace(product, runtime_contract=replace(product.runtime_contract, secret_deliveries=()))
+        mismatch = RegisteredProduct.from_document(workspace_id=registered.workspace_id,
+            descriptor_document=ProductDescriptorCodec().encode_document(without),
+            source=InlineDescriptorSource(), imported_by="operator-a", imported_at=registered.imported_at)
+        catalog = tuple(mismatch if p == registered else p for p in products)
+        before, after = (g.update_node(replace(g.node("api-x"), metadata=selected_metadata(mismatch)))
+            for g in (before, after))
+        transition = Deploy(validate_graph(before), validate_graph(after))
+        plan = derive_activity_plan(transition, profile=self.profile)
+        self.assertTrue(plan.ready_for_execution)
+        self.assertIsNone(runtime_management_plan_profile(transition, registered_products=catalog))
+        self.assertTrue(runtime_management_execution_is_unsupported(before, after, plan,
+            derivation_profile=self.profile, registered_products=catalog))

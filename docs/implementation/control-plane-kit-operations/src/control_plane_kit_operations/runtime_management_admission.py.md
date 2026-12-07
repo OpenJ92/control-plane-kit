@@ -194,3 +194,9 @@ origin constraints, including for older records. Each effect still requires its
 own current authority, worker fence and installation evidence.
 
 The retained-image profile compares both active products and the gateway bindings for the approved graph pair. Checks declared by the workload determine the replacement verification steps. A change to the image tag or supported platforms falls outside this profile.
+
+For a selected credential change on a managed node with retained data, preparation
+asks the declared-checks configuration compiler for the plan. Both preparation
+and execution require the same active product reference on both sides and a
+registered mount for every retained resource in the graph. The product supplies
+the container paths. Docker verifies the actual mounts during execution.

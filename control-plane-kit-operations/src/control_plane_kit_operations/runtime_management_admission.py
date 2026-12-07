@@ -125,8 +125,8 @@ def runtime_management_plan_profile(
                         and not runtime_management_planning_is_unsupported(transition, registered_products=registered_products)):
                     return PlanDerivationProfile.EXISTING_RUNTIME_BOOTSTRAP_V1
                 return None
-        config_runtime = _managed_content_runtime(before, after)
-        if config_runtime is not None:
+        stateful_selection = any(node.lifecycle.data for node in _managed_selection_nodes(before, after))
+        if stateful_selection or _managed_content_runtime(before, after) is not None:
             profile = PlanDerivationProfile.RETAINED_CONFIGURATION_DECLARED_CHECKS_V1
             candidate = derive_activity_plan(transition, profile=profile)
             if candidate.activities and candidate.ready_for_execution:
@@ -566,6 +566,14 @@ def _registered_configuration_successor(current, desired, plan, registered_produ
         return False
     previous, successor = (registered.descriptor_document.product for registered in (old, new))
     left, right = previous.runtime_contract, successor.runtime_contract
+    if before.lifecycle.data and (
+        old.reference != new.reference
+        or {mount.resource_id for mount in left.retained_data_mounts}
+            != {resource.resource_id for resource in before.lifecycle.data}
+    ):
+        # The graph names retained resources. Only the registered product binds
+        # those identities to the paths Docker must preserve across replacement.
+        return False
     if (before.metadata.get("oci_image") != previous.image.execution_reference
             or after.metadata.get("oci_image") != successor.image.execution_reference
             or replace(successor, identity=previous.identity, runtime_contract=left) != previous):
