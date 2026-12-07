@@ -9,7 +9,7 @@ closed stage/reason/correlation with acceptance unverified. Unrepresentable
 correlation re-raises the original failure. Per-call state distinguishes an
 unchanged body exception from a new exit exception; result construction remains
 in the body. A commit request is not a physical commit, and even a postcommit
-close failure stays unverified. No diagnostic SQL, events, exception attributes,
+close failure stays unverified. No diagnostic SQL, events, arbitrary exception text,
 second execution or persistent state is added. Detail is available only after
 already-read run/request linkage binds the requested workspace, run and plan;
 otherwise fresh and replay failures use unknown/internal-error and echo only the
@@ -79,3 +79,11 @@ run in the same workspace. The diagnostic then gives their IDs and the fixed
 next action `inspect-run-history`. It carries no exception text. An uncertain
 identity or transaction exit retains the ordinary diagnostic. Inspecting the
 run requires the usual workspace read permission.
+
+
+If configuration publication refuses an evidence estimate, the workspace-bound
+diagnostic reports the evaluated gate, dimension, estimate, and limit. These
+integers count records or accounted bytes. They describe a preflight estimate
+before publication. The HTTP error still reports acceptance as unverified.
+An unbound request, a different failure, or an error during transaction exit
+cannot inherit this detail. The plain command keeps its existing conflict type.

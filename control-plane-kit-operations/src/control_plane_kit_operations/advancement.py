@@ -26,6 +26,7 @@ from control_plane_kit_core.planning import (
 )
 from control_plane_kit_core.policies import PolicyScope
 from control_plane_kit_operations.activity_journal import activity_journal_events
+from control_plane_kit_operations.configuration_preparation import PublicationCapacityLimit
 from control_plane_kit_operations.execution_leases import ExecutionLeaseFence
 from control_plane_kit_operations.lifecycle import ExecutionWorkerAuthority
 from control_plane_kit_operations.records import (
@@ -60,6 +61,10 @@ class CurrentGraphAdvancementNotFound(CurrentGraphAdvancementError):
 class CurrentGraphAdvancementConflict(CurrentGraphAdvancementError):
     """Raised when pinned graph, plan, request, or workspace truth disagrees."""
 
+    def __init__(self, *args, capacity: PublicationCapacityLimit | None = None):
+        super().__init__(*args)
+        self.capacity = capacity
+
 
 class CurrentGraphAdvancementDenied(CurrentGraphAdvancementError):
     """Raised when worker authority cannot advance this run."""
@@ -84,18 +89,25 @@ class CurrentGraphAdvancementFailure:
     plan_id: str
     idempotency_key: str
     blocker: CurrentPublicationBlocker | None = None
+    capacity: PublicationCapacityLimit | None = None
 
     def __post_init__(self):
         if type(self.stage) is not str or type(self.reason) is not str or self.stage not in {
                 "preconditions", "receiver-validation", "configuration-acceptance",
                 "publication", "transaction-exit", "unknown"} or self.reason not in {
-                "denied", "not-found", "conflict", "incomplete", "idempotency-conflict", "internal-error"}:
+                "denied", "not-found", "conflict", "incomplete", "idempotency-conflict", "internal-error", "capacity"}:
             raise ValueError("advancement diagnostic category is invalid")
         for value in (self.workspace_id, self.run_id, self.plan_id, self.idempotency_key):
             if (type(value) is not str or not value or len(value.encode("utf-8")) > 512
                     or any(ord(character) < 32 or ord(character) == 127 for character in value)):
                 raise ValueError("advancement diagnostic correlation is invalid")
 
+        if self.reason == "capacity":
+            if self.stage != "configuration-acceptance" or type(self.capacity) is not PublicationCapacityLimit:
+                raise ValueError("invalid publication capacity context")
+            self.capacity.__post_init__()
+        elif self.capacity is not None:
+            raise ValueError("unexpected publication capacity context")
         if self.blocker is not None:
             from control_plane_kit_operations.competing_execution_retirement import CurrentPublicationBlocker
             if (type(self.blocker) is not CurrentPublicationBlocker or self.stage != "publication"
@@ -110,6 +122,8 @@ class CurrentGraphAdvancementFailure:
                 "plan_id": self.plan_id, "idempotency_key": self.idempotency_key}}
         if self.blocker is not None:
             result["blocker"] = self.blocker.descriptor()
+        if self.capacity is not None:
+            result["capacity"] = self.capacity.descriptor()
         return result
 
 
@@ -362,11 +376,15 @@ class CurrentGraphAdvancementCommandService:
             reason = reasons.get(type(error), "internal-error")
             if not progress.workspace_bound:
                 stage, reason = "unknown", "internal-error"
+            capacity = error.capacity if (stage, reason) == ("configuration-acceptance", "conflict") else None
+            if capacity is not None:
+                reason = "capacity"
             diagnostic = None
             try:
                 diagnostic = CurrentGraphAdvancementFailure(stage, reason,
                     command.workspace_id, command.run_id, command.plan_id, command.idempotency_key.value,
-                    blocker=progress.blocker if (stage, reason) == ("publication", "conflict") else None)
+                    blocker=progress.blocker if (stage, reason) == ("publication", "conflict") else None,
+                    capacity=capacity)
             except Exception:
                 # Reporting must never replace an unrepresentable original failure.
                 pass
@@ -571,7 +589,7 @@ class CurrentGraphAdvancementCommandService:
 
 def _prepare_receiver_advancement(stores, workspace, request, run, guard, current_projection, desired_projection):
     from control_plane_kit_operations.receiver_lifecycle import (
-        _retained_receiver_material, _receiver_origin, _validate_receiver_execution,
+        _retained_receiver_material, _verified_receiver_execution_sources,
         _validate_receiver_execution_approval,
     )
     from control_plane_kit_operations.receiver_execution_scopes import ExecutionReceiverScope
@@ -587,13 +605,13 @@ def _prepare_receiver_advancement(stores, workspace, request, run, guard, curren
             consumers.update(stores.configuration_acceptance._installation_nodes(graph))
         if not before and not after and not consumers:
             return None
-        _validate_receiver_execution(stores, request, guard)
+        (original, derived), bindings, origins = _verified_receiver_execution_sources(stores, request, guard)
+        if bindings != (before, after):
+            raise ValueError("receiver membership changed during preparation")
         _validate_receiver_execution_approval(stores, request)
-        original, derived = stores.execution._receiver_execution_material(request.identity, guard)
         scopes = tuple(set(derived.scopes) | {ExecutionReceiverScope(item.runtime_id, item.node_id)
                                             for item in before + after}
             | {ExecutionReceiverScope(*key) for key in consumers})
-        origins = {item.receiver_id: _receiver_origin(stores, item) for item in before + after}
         evidence = stores.execution.receiver_scope_evidence(workspace.workspace_id, scopes, guard)
         if evidence.state != "complete":
             raise ValueError("incomplete receiver execution evidence")

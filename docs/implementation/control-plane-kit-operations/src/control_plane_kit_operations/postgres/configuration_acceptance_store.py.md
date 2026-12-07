@@ -146,3 +146,13 @@ surface is added. At this milestone the 4096-record/16-MiB shared budget, 3-MiB 
 existing limits are unchanged; selected examples do not establish maximal
 combination capacity. Source-level proof and simulated adapters do not establish
 provider terminality or release live deployment.
+
+### Receiver evidence when publishing Current
+
+The publication forecast follows the read performed after the workspace pointer
+moves. At that point Current and Desired name the same projection. The source
+reader verifies it once, checks each distinct receiver origin, and loads each
+origin's introducing membership once per graph/projection pair. The forecast
+uses that same order and includes the separate checks of the originating action
+and its acceptance receipt. The history reads on either side of the write each
+have their own budget.

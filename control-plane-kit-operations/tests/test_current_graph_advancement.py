@@ -253,6 +253,21 @@ class CurrentGraphAdvancementContractTests(unittest.TestCase):
             with self.subTest(fields=tuple(invalid)), self.assertRaises(ValueError):
                 replace(failure, **invalid)
 
+    def test_capacity_diagnostic_rejects_unbounded_or_mismatched_context(self):
+        from control_plane_kit_operations.advancement import CurrentGraphAdvancementFailure
+        from control_plane_kit_operations.configuration_preparation import PublicationCapacityLimit
+
+        limit = PublicationCapacityLimit("publication", "records", 8193, 8192)
+        failure = CurrentGraphAdvancementFailure("configuration-acceptance", "capacity",
+            "workspace", "run", "plan", "key", capacity=limit)
+        for fields in ({"stage": "transaction-exit"}, {"reason": "conflict"}, {"capacity": None}):
+            with self.subTest(fields=fields), self.assertRaises(ValueError):
+                replace(failure, **fields)
+        for fields in ({"gate": "private"}, {"dimension": "private"}, {"estimated": 8192},
+                {"estimated": 2**53}, {"estimated": True}, {"limit": 7}, {"gate": "snapshot"}):
+            with self.subTest(fields=fields), self.assertRaises(ValueError):
+                replace(limit, **fields)
+
     def assert_invalid_run(self, callback, canaries: tuple[str, ...]) -> None:
         with self.assertRaises(Exception) as captured:
             callback()
@@ -612,6 +627,34 @@ class CurrentGraphAdvancementTests(LifecycleLockFixture, unittest.TestCase):
         with self.unit_of_work() as uow:
             after = (self.advancement_truth(), uow.stores.execution.events_for_run("run-a"))
         self.assertEqual(after, before)
+
+    def test_advancement_diagnostic_identifies_failed_publication_budget(self):
+        from unittest.mock import patch
+        from control_plane_kit_operations._configuration_preparation import _OrdinarySuffixBudget as Budget
+        from control_plane_kit_operations.configuration_preparation import ConfigurationEvidenceFootprint as Footprint
+        from control_plane_kit_operations.postgres.configuration_acceptance_store import ConfigurationAcceptanceStore
+
+        self.seed_succeeded_run()
+        before = self.advancement_truth()
+        zero = Footprint(0, 0, 0, 0)
+        normal = ConfigurationAcceptanceStore._publication_budgets
+
+        for dimension, limit in (("records", 8192), ("accounted-bytes", 40 * 1024 * 1024)):
+            with self.subTest(dimension=dimension):
+                def over_by_one(store, prepared):
+                    snapshot, future, _ = normal(store, prepared)
+                    used = prepared.evidence_read.used
+                    remainder = (Footprint(limit + 1 - used.records, 0, 0, 0)
+                        if dimension == "records" else Footprint(0, limit + 1 - used.accounted_bytes, 0, 0))
+                    return snapshot, future, Budget(zero, remainder)
+
+                with patch.object(ConfigurationAcceptanceStore, "_publication_budgets", over_by_one):
+                    diagnostic = self.advancement_route_failure(self.command()).descriptor()["error"]["diagnostic"]
+                self.assertEqual((diagnostic["stage"], diagnostic["reason"], diagnostic["acceptance"]),
+                    ("configuration-acceptance", "capacity", "unverified"))
+                self.assertEqual(diagnostic["capacity"], {"gate": "publication", "dimension": dimension,
+                    "estimated": limit + 1, "limit": limit})
+                self.assertEqual(self.advancement_truth(), before)
 
     def test_advancement_diagnostic_does_not_infer_rollback_from_exit_failure(self):
         for after_commit in (False, True):

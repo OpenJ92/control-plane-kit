@@ -18,6 +18,12 @@ class _Capacity(ConfigurationEvidenceCapacityError):
     pass
 
 
+class _PublicationCapacity(_Capacity):
+    def __init__(self, detail):
+        super().__init__("configuration publication capacity exceeded")
+        self.detail = detail
+
+
 class _Unavailable(ValueError):
     pass
 

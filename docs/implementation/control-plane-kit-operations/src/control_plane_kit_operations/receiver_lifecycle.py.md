@@ -24,3 +24,8 @@ existing approval owner, using the same original parent/child receipt proof;
 it does not layer the generic approval policy over that owner. The shared proof
 reads no rotation progress/checkpoint. Both approval and receiver truth are
 rechecked at the fresh owner's existing final postwrite boundary.
+
+Within advancement preparation, the verified execution material, both ordered
+binding sets and receiver origins are reusable for that read under the lifecycle
+lock. Approval is checked separately. Publication rereads mutable receiver
+evidence after the write.
