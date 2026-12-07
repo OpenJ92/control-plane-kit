@@ -520,3 +520,33 @@ class StatefulCredentialAdmissionTests(unittest.TestCase):
         self.assertIsNone(runtime_management_plan_profile(transition, registered_products=catalog))
         self.assertTrue(runtime_management_execution_is_unsupported(before, after, plan,
             derivation_profile=self.profile, registered_products=catalog))
+
+
+class PairedAccessRotationTests(unittest.TestCase):
+    def test_one_reconciliation_for_paired_versions_both_directions(self):
+        from control_plane_kit_core.secret_selections import SecretVersionSelection
+        from control_plane_kit_core.secrets import SecretEnvironmentDelivery, SecretFileDelivery, SecretReference, SecretUseIntent
+
+        intent = SecretUseIntent.APPLICATION_CONTROL_TOKEN
+        login = SecretEnvironmentDelivery("ACCESS", SecretReference("secret://provider/access"), intent)
+        policy = SecretFileDelivery("/run/secrets/policy", SecretReference("secret://provider/policy"), intent)
+        graph, _, _, products = managed_update_graphs(self, application_artifacts=(APPLICATION,),
+            application_deliveries=(login, policy))
+        node = graph.node("api-x")
+        registered, = (p for p in products if p.reference.identity.key == node.metadata["product_identity"])
+        node = replace(node, metadata=selected_metadata(registered))
+        old = tuple(SecretVersionSelection(d.reference, d.intent, "before") for d in (login, policy))
+        new = tuple(replace(s, version_id="after") for s in old)
+        before, after = (graph.update_node(replace(node, secret_selections=s)) for s in (old, new))
+        for base, desired in ((before, after), (after, before)):
+            transition = Deploy(validate_graph(base), validate_graph(desired))
+            profile = runtime_management_plan_profile(transition, registered_products=products)
+            self.assertIs(profile, PlanDerivationProfile.RETAINED_CONFIGURATION_DECLARED_CHECKS_V1)
+            plan = derive_activity_plan(transition, profile=profile)
+            self.assertTrue(plan.ready_for_execution)
+            self.assertEqual([a.operation.target.node_id for a in plan.activities
+                              if type(a.operation) is ReconcileNode], ["api-x"])
+            self.assertFalse(runtime_management_execution_is_unsupported(base, desired, plan,
+                registered_products=products, derivation_profile=profile))
+            self.assertTrue(runtime_management_execution_is_unsupported(base, desired, plan,
+                registered_products=(), derivation_profile=profile))
