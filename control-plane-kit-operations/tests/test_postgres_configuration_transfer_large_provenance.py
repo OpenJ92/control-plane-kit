@@ -3,12 +3,17 @@
 Runtime acknowledgements are simulated and transfers are recorded reader-defense
 premises, not a writer.
 """
+from contextlib import contextmanager, ExitStack
+from copy import deepcopy
 from dataclasses import replace
+from uuid import uuid4
 import json
 import unittest
 from unittest import mock
 
 import psycopg
+from psycopg import sql
+from psycopg.conninfo import make_conninfo
 
 from control_plane_kit_core.algebra import DeploymentTopology, DockerRuntime
 from control_plane_kit_core.configuration_instances import ConfigurationInstanceRefCodec
@@ -200,7 +205,8 @@ class PostgresConfigurationTransferLargeProvenanceTests(ConfigurationTransferFix
             provenance=difference(cold["accounting"].used, snapshots[0]), graph_widths=graph_widths)
         return state
 
-    def construct(self, padding, *, nodes=8, final_metadata_width=None, outstanding_tail=False, refuses=False):
+    @contextmanager
+    def history(self, padding, *, nodes=8, outstanding_tail=False):
         self.base = acceptance_fixture.PostgresConfigurationAcceptanceTests()
         try:
             self.base.setUp()
@@ -251,55 +257,87 @@ class PostgresConfigurationTransferLargeProvenanceTests(ConfigurationTransferFix
             refs = tuple(ref for original in originals.values()
                 for ref in original.intent.configuration_instances.instances)
             self.assertEqual(len(refs), 2 * nodes)
-            before = self.transfer_snapshot()
-            extra = compile_topology(DeploymentTopology("extra", DockerRuntime(runtime_id="runtime-b")))
-            final_graph = graph.add_runtime(extra.runtimes["runtime-b"])
-            with self.base.unit_of_work() as uow:
-                uow.stores.graphs.save(GraphVersionRecord.from_graph(graph_id="graph-final",
-                    workspace_id="workspace-a", version=nodes + 3, graph=final_graph,
-                    created_by="operator-a", created_at="2026-07-22T12:00:30Z",
-                    metadata={} if final_metadata_width is None else
-                        {"padding": "a" * (final_metadata_width - 15)}))
-                uow.commit()
-            command = carry.admit("final", "graph-final", StartRuntime(RuntimeTarget("runtime-b")))
-            self.execute_admitted(command, configuration=False)
-            # Diagnostic SQL outside command accounting checks the temporal
-            # width premise; real database clocks and stored history stay intact.
-            temporal_widths = [width for row in self.connection.execute(
-                "SELECT octet_length(claimed_at::text),octet_length(lease_expires_at::text) "
-                "FROM cpk_execution_requests WHERE workspace_id='workspace-a' AND claimed_at IS NOT NULL"
-            ).fetchall() for width in row]
-            temporal_widths += [row[0] for row in self.connection.execute(
-                "SELECT octet_length(occurred_at::text) FROM cpk_activity_events").fetchall()]
-            temporal_widths += [row[0] for row in self.connection.execute(
-                "SELECT octet_length(created_at::text) FROM cpk_activity_runs").fetchall()]
-            self.assertTrue(temporal_widths)
-            self.assertTrue(all(22 <= width <= 29 for width in temporal_widths))
-            final_claim_widths = self.connection.execute(
-                "SELECT octet_length(claimed_at::text),octet_length(lease_expires_at::text) "
-                "FROM cpk_execution_requests WHERE request_id='request-final'").fetchone()
-            self.assertTrue(all(22 <= width <= 29 for width in final_claim_widths))
-            final_run_width = self.connection.execute("SELECT octet_length(created_at::text) "
-                "FROM cpk_activity_runs WHERE run_id='run-final'").fetchone()[0]
-            self.assertTrue(22 <= final_run_width <= 29)
-            measured = self.measure_final(command, originals, refs, refuses=refuses)
-            measured["final_context_time_octets"] = sum(final_claim_widths) + final_run_width
-            self.assertEqual(self.transfer_snapshot(), before)
-            # Independent diagnostic SQL is outside the command/read accounting.
-            widths = self.connection.execute("SELECT graph_id,octet_length(metadata::text) "
-                "FROM cpk_graph_versions WHERE graph_id LIKE 'graph-n%' ORDER BY graph_id").fetchall()
-            self.assertEqual(widths, [("graph-" + node, padding + 15) for node in node_ids])
-            if not refuses:
-                for graph_id, width in widths:
-                    self.assertEqual(measured["graph_widths"][graph_id], {width})
-            self.assertEqual(self.connection.execute("SELECT octet_length(metadata::text) "
-                "FROM cpk_graph_versions WHERE graph_id='graph-final'").fetchone(),
-                (2 if final_metadata_width is None else final_metadata_width,))
-            measured.update(ref_bytes=tuple(ConfigurationInstanceRefCodec().encode_canonical_bytes(ref) for ref in refs),
-                graph=DEFAULT_GRAPH_CODEC.encode(final_graph), metadata_octets=sum(width for _, width in widths))
-            return measured
+            yield carry, graph, originals, refs
         finally:
             self.assertTrue(self.base.doCleanups(), "nested large-provenance fixture cleanup failed")
+
+    def final_case(self, history, padding, *, final_metadata_width=None, refuses=False):
+        carry, graph, originals, refs = history
+        node_ids = tuple(originals)
+        nodes = len(node_ids)
+        before = self.transfer_snapshot()
+        extra = compile_topology(DeploymentTopology("extra", DockerRuntime(runtime_id="runtime-b")))
+        final_graph = graph.add_runtime(extra.runtimes["runtime-b"])
+        with self.base.unit_of_work() as uow:
+            uow.stores.graphs.save(GraphVersionRecord.from_graph(graph_id="graph-final",
+                workspace_id="workspace-a", version=nodes + 3, graph=final_graph,
+                created_by="operator-a", created_at="2026-07-22T12:00:30Z",
+                metadata={} if final_metadata_width is None else
+                    {"padding": "a" * (final_metadata_width - 15)}))
+            uow.commit()
+        command = carry.admit("final", "graph-final", StartRuntime(RuntimeTarget("runtime-b")))
+        self.execute_admitted(command, configuration=False)
+        # Diagnostic SQL outside command accounting checks the temporal
+        # width premise; real database clocks and stored history stay intact.
+        temporal_widths = [width for row in self.connection.execute(
+            "SELECT octet_length(claimed_at::text),octet_length(lease_expires_at::text) "
+            "FROM cpk_execution_requests WHERE workspace_id='workspace-a' AND claimed_at IS NOT NULL"
+        ).fetchall() for width in row]
+        temporal_widths += [row[0] for row in self.connection.execute(
+            "SELECT octet_length(occurred_at::text) FROM cpk_activity_events").fetchall()]
+        temporal_widths += [row[0] for row in self.connection.execute(
+            "SELECT octet_length(created_at::text) FROM cpk_activity_runs").fetchall()]
+        self.assertTrue(temporal_widths)
+        self.assertTrue(all(22 <= width <= 29 for width in temporal_widths))
+        final_claim_widths = self.connection.execute(
+            "SELECT octet_length(claimed_at::text),octet_length(lease_expires_at::text) "
+            "FROM cpk_execution_requests WHERE request_id='request-final'").fetchone()
+        self.assertTrue(all(22 <= width <= 29 for width in final_claim_widths))
+        final_run_width = self.connection.execute("SELECT octet_length(created_at::text) "
+            "FROM cpk_activity_runs WHERE run_id='run-final'").fetchone()[0]
+        self.assertTrue(22 <= final_run_width <= 29)
+        measured = self.measure_final(command, originals, refs, refuses=refuses)
+        measured["final_context_time_octets"] = sum(final_claim_widths) + final_run_width
+        self.assertEqual(self.transfer_snapshot(), before)
+        # Independent diagnostic SQL is outside the command/read accounting.
+        widths = self.connection.execute("SELECT graph_id,octet_length(metadata::text) "
+            "FROM cpk_graph_versions WHERE graph_id LIKE 'graph-n%' ORDER BY graph_id").fetchall()
+        self.assertEqual(widths, [("graph-" + node, padding + 15) for node in node_ids])
+        if not refuses:
+            for graph_id, width in widths:
+                self.assertEqual(measured["graph_widths"][graph_id], {width})
+        self.assertEqual(self.connection.execute("SELECT octet_length(metadata::text) "
+            "FROM cpk_graph_versions WHERE graph_id='graph-final'").fetchone(),
+            (2 if final_metadata_width is None else final_metadata_width,))
+        measured.update(ref_bytes=tuple(ConfigurationInstanceRefCodec().encode_canonical_bytes(ref) for ref in refs),
+            graph=DEFAULT_GRAPH_CODEC.encode(final_graph), metadata_octets=sum(width for _, width in widths))
+        return measured
+
+    def construct(self, padding):
+        with self.history(padding) as history:
+            return self.final_case(history, padding)
+
+    @contextmanager
+    def copy_history(self):
+        # Keep every historical timestamp identical across boundary cases.
+        # PostgreSQL allows its sole template connection to issue the copy.
+        template = self.connection
+        database = "threshold_" + uuid4().hex
+        template.execute(sql.SQL("CREATE DATABASE {} TEMPLATE {}").format(
+            sql.Identifier(database), sql.Identifier(template.info.dbname)))
+        try:
+            url = make_conninfo(self.base.database_url, dbname=database)
+            with psycopg.connect(url, autocommit=True) as connection, ExitStack() as scope:
+                engine = self.base.engine
+                for owner in (self, self.base, engine):
+                    scope.enter_context(mock.patch.object(owner, "connection", connection))
+                for owner in (self.base, engine, engine.tracker):
+                    scope.enter_context(mock.patch.object(owner, "database_url", url))
+                scope.enter_context(mock.patch.object(engine, "ids", deepcopy(engine.ids)))
+                yield
+        finally:
+            template.execute(sql.SQL("DROP DATABASE {}").format(sql.Identifier(database)))
+
 
     def test_large_historical_provenance_keeps_current_material_small(self):
         small = self.construct(0)
@@ -345,29 +383,32 @@ class PostgresConfigurationTransferLargeProvenanceTests(ConfigurationTransferFix
         limit, calibration_width = 40 * 1024 * 1024, 500000
         prior_slope, publication_slope = 5, 3
         total_slope = prior_slope + publication_slope
-        # Conservatively scale the eight-receipt proof (114 timestamp cells)
-        # to twelve receipts. Each SQL timestamp width varies by at most
-        # seven bytes, plus four transaction IDs by at most nineteen each.
-        prior_variation = 171 * 7 + 4 * 19
-        publication_variation, margin = 105, 1400
+        # Only the final execution is new in each copy. Its three database
+        # timestamps have at most seven bytes of width variation per read.
+        # Allow 24 timestamp cells and four transaction IDs before publication,
+        # and 15 timestamp cells in the publication forecast.
+        prior_variation = 24 * 7 + 4 * 19
+        publication_variation, margin = 105, 360
         self.assertGreater(margin, prior_variation + publication_variation)
-        def build(width, *, refuses=False):
-            self.assertGreaterEqual(width, calibration_width)
-            self.assertLessEqual(width, 1048576)
-            return self.construct(1_000_000, nodes=12, final_metadata_width=width,
-                outstanding_tail=True, refuses=refuses)
-        calibration = build(calibration_width)
-        def total(case, phase):
-            return case["prior"].plus(getattr(case["publication"], phase))
-        gap = total(calibration, "peak").accounted_bytes - total(calibration, "settled").accounted_bytes
-        self.assertGreaterEqual(gap, margin + prior_variation + publication_variation + total_slope - 1)
-        fit_width = calibration_width + (limit - margin - total(calibration, "peak").accounted_bytes) // total_slope
-        refuse_width = calibration_width + (
-            limit + margin - total(calibration, "peak").accounted_bytes + total_slope - 1) // total_slope
-        self.assertGreater(fit_width, calibration_width)
-        self.assertGreater(refuse_width, fit_width)
-        fits = build(fit_width)
-        refuses = build(refuse_width, refuses=True)
+        with self.history(1_000_000, nodes=12, outstanding_tail=True) as history:
+            def build(width, *, refuses=False):
+                self.assertGreaterEqual(width, calibration_width)
+                self.assertLessEqual(width, 1048576)
+                with self.copy_history():
+                    return self.final_case(history, 1_000_000, final_metadata_width=width,
+                        refuses=refuses)
+            calibration = build(calibration_width)
+            def total(case, phase):
+                return case["prior"].plus(getattr(case["publication"], phase))
+            gap = total(calibration, "peak").accounted_bytes - total(calibration, "settled").accounted_bytes
+            self.assertGreaterEqual(gap, margin + prior_variation + publication_variation + total_slope - 1)
+            fit_width = calibration_width + (limit - margin - total(calibration, "peak").accounted_bytes) // total_slope
+            refuse_width = calibration_width + (
+                limit + margin - total(calibration, "peak").accounted_bytes + total_slope - 1) // total_slope
+            self.assertGreater(fit_width, calibration_width)
+            self.assertGreater(refuse_width, fit_width)
+            fits = build(fit_width)
+            refuses = build(refuse_width, refuses=True)
         for case, width in ((fits, fit_width), (refuses, refuse_width)):
             delta = width - calibration_width
             self.assertEqual(case["ref_bytes"], calibration["ref_bytes"])
