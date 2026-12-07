@@ -156,3 +156,9 @@ origin's introducing membership once per graph/projection pair. The forecast
 uses that same order and includes the separate checks of the originating action
 and its acceptance receipt. The history reads on either side of the write each
 have their own budget.
+
+When verifying a slot, Operations reads the paired claim and reference once for
+each distinct source or birth. If that read proves an accepted transfer, the
+same call verifies the original transfer receipt. Even a warm receipt requires
+a fresh claim check on the next visit. Publication and future-reader budgets
+count one pair and its applicable anchor per visit.
