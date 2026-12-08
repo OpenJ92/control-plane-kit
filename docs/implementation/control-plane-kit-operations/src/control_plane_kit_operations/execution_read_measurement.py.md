@@ -1,0 +1,15 @@
+# Execution evidence read measurement
+
+Issue #2174 records observed transport, not a query allowance. Each command has a task/thread-local collector. `_EvidenceRead.query` counts actual fetched rows immediately after fetch, before shape validation; repeated projections and rereads count again, cache hits do not. Reservations, identity weighting, unrelated SQL and provider work are excluded. A failed fetch makes coverage partial; it does not invent a count for rows never returned by the cursor.
+
+The typed `ExecutionEvidenceReads` descriptor has `state` (`complete` or `partial`), `fetched_rows`, `unattributed_rows`, `overflow_rows`, and `activities` (sorted activity-ID/count entries). All counts are nonnegative integers, never booleans. The total equals overhead plus overflow plus attributed rows. Activity attribution begins only after the coordinator selects the actual activity; next-scheduled result IDs are not attribution. At most16 activity identities are retained; later activity rows accumulate as explicit overflow, not overhead.
+
+Existing command result and diagnostic JSON carry an optional measurement. Completion persists it in the existing transaction; acknowledged preparation failures retain partial observations in their existing diagnostic transaction. Replay reads the immutable stored measurement and does not accumulate retries. A crash before sealing, legacy omission or a payload with no telemetry space remains unknown. No new table, column, commit boundary or provider effect is introduced.
+
+The enclosing result16384-byte and diagnostic1024-byte limits remain unchanged. Conservative `json.dumps(ensure_ascii=True)` UTF-8 length includes spaces and the complete envelope; it upper-bounds the PostgreSQL JSONB text spelling for these scalar data. Optional activity entries are removed deterministically into overflow until the sample fits. If even the scalar sample does not fit, it is omitted without rejecting the original valid command payload. This bounds retained telemetry, not reads or SQL work.
+
+Reader compatibility: new readers accept legacy omission. Old exact-key receipt readers reject the new optional field. Deploying a writer requires the corresponding receipt readers; rolling back to an older reader after new measured receipts have been written is not supported by this increment. No live upgrade, migration, history rewrite or reset is performed here.
+
+Owning tests: `tests/test_execution_evidence_reads.py`; run using the ordinary Operations Docker gate. Raw row data, credentials, SQL text and provider bodies are never retained in this measurement. Process loss and unknown fetch outcomes remain explicit limitations.
+
+Public diagnostic descriptors retain their original four keys; only `storage_descriptor()` includes telemetry. Run Graph validates measured activity identities before projecting them. Measurement fields are excluded from semantic result/diagnostic equality, so fitting optional telemetry cannot alter execution or retry behavior. Measurement equality itself remains exact and is asserted explicitly by tests.

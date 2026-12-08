@@ -56,9 +56,9 @@ class ReceiverExecutionScopeQueryTests(ReceiverExecutionScopeFixture, unittest.T
                 read.bounded_rows(*point)
             self.assertEqual(len(recording.calls), calls)
 
-    def test_shared_bounded_point_transport_uses_8192_record_allowance(self):
+    def test_shared_bounded_point_transport_crosses_former_record_cap(self):
         # Literal policy edges; injected prior work is not a large-history claim.
-        for prior in (4096, 8190):
+        for prior in (4096, 8192, 12000):
             with self.subTest(prior=prior), _configuration_accounting("point-query"):
                 recording = QueryRecorder(self.connection)
                 read = _EvidenceRead(recording)
@@ -68,27 +68,19 @@ class ReceiverExecutionScopeQueryTests(ReceiverExecutionScopeFixture, unittest.T
                 self.assertEqual(rows, (("workspace-a",),))
                 self.assertEqual(read.used.records, prior + 2)
                 self.assertEqual(len(recording.calls), 2)
-                if prior == 8190:
-                    exhausted = read.used
-                    with self.assertRaises(_Capacity):
-                        read.bounded_rows("cpk_workspaces", (("workspace_id", "text", 2048),),
-                            "workspace_id=%s", ("workspace-a",))
-                    self.assertEqual(read.used, exhausted)
-                    self.assertEqual(len(recording.calls), 2)
 
-    def test_shared_candidate_transport_uses_allowance_above_4096_prior_records(self):
+    def test_shared_candidate_transport_uses_allowance_above_former_record_cap(self):
         module = self.require_scopes()
         self.admit()
         with _configuration_accounting("candidate-query"):
             recording = QueryRecorder(self.connection)
             read = _EvidenceRead(recording)
-            read.used = ConfigurationEvidenceFootprint(4096, 0, 0, 0)
+            read.used = ConfigurationEvidenceFootprint(8192, 0, 0, 0)
             before = read.used
             found = _ExecutionScopeStorage(recording, read).candidates(
                 "workspace-a", (module.ExecutionReceiverScope("docker", None),))
             self.assertEqual(found, ("execution-a",))
             self.assertGreater(read.used.records, before.records)
-            self.assertLessEqual(read.used.records, 8192)
             self.assertGreater(read.used.accounted_bytes, before.accounted_bytes)
             self.assertLessEqual(read.used.accounted_bytes, 16 * 1024 * 1024)
 
@@ -108,43 +100,41 @@ class ReceiverExecutionScopeQueryTests(ReceiverExecutionScopeFixture, unittest.T
             self.assertLessEqual(read.used.records, 4096)
             self.assertLessEqual(read.used.accounted_bytes, 16 * 1024 * 1024)
 
-    def test_shared_exhausted_record_or_byte_allowance_refuses_before_candidate_transport(self):
+    def test_shared_exhausted_byte_allowance_refuses_before_candidate_transport(self):
         module = self.require_scopes()
         self.admit()
         # Explicit local ledger boundaries, not evidence of a naturally huge
         # application history. Actual candidate reads still use PostgreSQL.
-        for used in (ConfigurationEvidenceFootprint(8192, 0, 0, 0),
-                     ConfigurationEvidenceFootprint(0, 40 * 1024 * 1024, 0, 0)):
-            with self.subTest(used=used), _configuration_accounting("candidate-query"):
-                recording = QueryRecorder(self.connection)
-                read = _EvidenceRead(recording)
-                read.used = used
-                with self.assertRaises(module.ReceiverScopeCapacity):
-                    _ExecutionScopeStorage(recording, read).candidates(
-                        "workspace-a", (module.ExecutionReceiverScope("docker", None),))
-                self.assertEqual(recording.calls, [])
-                self.assertEqual(read.used, used)
+        used = ConfigurationEvidenceFootprint(0, 40 * 1024 * 1024, 0, 0)
+        with _configuration_accounting("candidate-query"):
+            recording = QueryRecorder(self.connection)
+            read = _EvidenceRead(recording)
+            read.used = used
+            with self.assertRaises(module.ReceiverScopeCapacity):
+                _ExecutionScopeStorage(recording, read).candidates(
+                    "workspace-a", (module.ExecutionReceiverScope("docker", None),))
+            self.assertEqual(recording.calls, [])
+            self.assertEqual(read.used, used)
 
     def test_shared_full_shortened_prefix_refuses_before_duplicate_request_deduplication(self):
         module = self.require_scopes()
         self.seed_fanout(groups=1, nodes=2, copies=1)
-        # Two scope rows share one real admitted request. Both independent
-        # reservation ceilings shorten the page to two, which cannot prove
+        # Two scope rows share one real admitted request. The byte
+        # reservation ceiling shortens the page to two, which cannot prove
         # exhaustion even though deduplication would yield only one request.
-        for used in (ConfigurationEvidenceFootprint(8190, 0, 0, 0),
-                     ConfigurationEvidenceFootprint(0, 40 * 1024 * 1024 - 8800, 0, 0)):
-            with self.subTest(used=used), _configuration_accounting("candidate-query"):
-                recording = QueryRecorder(self.connection)
-                read = _EvidenceRead(recording)
-                read.used = used
-                with self.assertRaises(module.ReceiverScopeCapacity):
-                    _ExecutionScopeStorage(recording, read).candidates(
-                        "workspace-a", (module.ExecutionReceiverScope("runtime-0", None),))
-                self.assertEqual(len(recording.calls), 1)
-                self.assertEqual(recording.calls[0][1][-1], 2)
-                self.assertEqual(read.used.records, used.records + 2)
-                self.assertLessEqual(read.used.records, 8192)
-                self.assertLessEqual(read.used.accounted_bytes, 40 * 1024 * 1024)
+        used = ConfigurationEvidenceFootprint(0, 40 * 1024 * 1024 - 8800, 0, 0)
+        with _configuration_accounting("candidate-query"):
+            recording = QueryRecorder(self.connection)
+            read = _EvidenceRead(recording)
+            read.used = used
+            with self.assertRaises(module.ReceiverScopeCapacity):
+                _ExecutionScopeStorage(recording, read).candidates(
+                    "workspace-a", (module.ExecutionReceiverScope("runtime-0", None),))
+            self.assertEqual(len(recording.calls), 1)
+            self.assertEqual(recording.calls[0][1][-1], 2)
+            self.assertEqual(read.used.records, used.records + 2)
+            self.assertLessEqual(read.used.records, 8192)
+            self.assertLessEqual(read.used.accounted_bytes, 40 * 1024 * 1024)
 
     def seed_fanout(self, *, groups, nodes, copies):
         runtimes = tuple(DockerRuntime(runtime_id="runtime-" + str(group), children=tuple(

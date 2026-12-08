@@ -35,7 +35,7 @@ class OrdinaryHandoffRefusalCases:
         proposal = self.preview(self.b)
         before = self.read()
         with _configuration_accounting(self.run_id) as accounting:
-            accounting.used = ConfigurationEvidenceFootprint(8192, 0, 0, 0)
+            accounting.used = ConfigurationEvidenceFootprint(0, 40 * 1024 * 1024, 0, 0)
             with self.assertRaises(ValueError):
                 self.approval(self.b, proposal)
         self.assertEqual(self.read(), before)

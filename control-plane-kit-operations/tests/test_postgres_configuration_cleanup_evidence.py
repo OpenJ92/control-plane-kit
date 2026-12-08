@@ -282,20 +282,19 @@ class PostgresConfigurationCleanupEvidenceTests(ConfigurationCleanupPostgresFixt
         self.assertGreater(observed["rows"], 0)
         # Explicit fault injection proves global-budget exhaustion is retained
         # across the next helper. It is not a claim of natural producer capacity.
-        for exhausted in (ConfigurationEvidenceFootprint(8192, 0, 0, 0),
-                          ConfigurationEvidenceFootprint(0, 40 * 1024 * 1024, 0, 0)):
-            entered = []
+        exhausted = ConfigurationEvidenceFootprint(0, 40 * 1024 * 1024, 0, 0)
+        entered = []
 
-            def exhaust(reader, sql, params, **kwargs):
-                if not entered:
-                    entered.append(True)
-                    reader.used = exhausted
-                return actual_query(reader, sql, params, **kwargs)
+        def exhaust(reader, sql, params, **kwargs):
+            if not entered:
+                entered.append(True)
+                reader.used = exhausted
+            return actual_query(reader, sql, params, **kwargs)
 
-            before = self.truth()
-            with mock.patch.object(_EvidenceRead, "query", exhaust):
-                self.assert_unavailable(self.inspect(), "capacity")
-            self.assertEqual(self.truth(), before)
+        before = self.truth()
+        with mock.patch.object(_EvidenceRead, "query", exhaust):
+            self.assert_unavailable(self.inspect(), "capacity")
+        self.assertEqual(self.truth(), before)
 
     def test_snapshot_is_coherent_read_only_fresh_and_rolls_back_on_all_exits(self):
         original = self.inspect()

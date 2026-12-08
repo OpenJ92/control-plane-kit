@@ -49,7 +49,7 @@ class ExecutionInvocationEvidenceLimit(ExecutionInvocationConflict):
     """A command-local capacity refusal observed during invocation admission or acknowledgement."""
 
     def __init__(self, limit):
-        if limit not in ("record-limit", "byte-limit"):
+        if limit != "byte-limit":
             raise OperationsRecordError("invalid invocation evidence limit")
         super().__init__()
         self.limit = limit

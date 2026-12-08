@@ -1901,15 +1901,12 @@ class ConfigurationAcceptanceStore:
     def _preflight(self, prepared):
         """Admit separate material, native-consumer and publication S/H gates."""
         from control_plane_kit_operations.configuration_preparation import (
-            MAX_CONFIGURATION_EVIDENCE_BYTES, MAX_CONFIGURATION_EVIDENCE_RECORDS, MAX_PUBLICATION_SNAPSHOT_BYTES,
+            MAX_CONFIGURATION_EVIDENCE_BYTES, MAX_PUBLICATION_SNAPSHOT_BYTES,
             ConfigurationCapacityDecision, PublicationCapacityLimit, configuration_evidence_capacity,
         )
 
         def require_capacity(gate, footprint):
             decision = configuration_evidence_capacity(footprint)
-            if decision is ConfigurationCapacityDecision.RECORD_LIMIT:
-                raise _PublicationCapacity(PublicationCapacityLimit(
-                    gate, "records", footprint.records, MAX_CONFIGURATION_EVIDENCE_RECORDS))
             if decision is ConfigurationCapacityDecision.BYTE_LIMIT:
                 raise _PublicationCapacity(PublicationCapacityLimit(
                     gate, "accounted-bytes", footprint.accounted_bytes, MAX_CONFIGURATION_EVIDENCE_BYTES))

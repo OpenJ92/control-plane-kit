@@ -13,17 +13,8 @@ Receiver scope evidence joins the active configuration reader when invoked by
 advancement. Repeated prepare/finish reads retain their actual costs in the
 same command ledger; a fresh storage instance does not reset accounting.
 
-## #1993 shared record policy
+## Evidence accounting in #2174
 
-When candidate discovery joins a configuration command, its remaining-record
-calculation consumes `MAX_CONFIGURATION_EVIDENCE_RECORDS` (8192) from the
-existing capacity owner. This is distinct from the unchanged native
-`MAX_CANDIDATE_ROWS = 4096` and the unrelated 4096-byte row reservation estimate.
-The query still intersects native cardinality, remaining transport bytes and
-prior shared accounting before SQL. A filled shortened prefix still refuses
-before request deduplication; no history read or freshness check is removed.
-Focused owner validation passed at `1dacbc4a`; full validation is pending.
+Candidate discovery intersects its native candidate cardinality with the remaining transport bytes and the shared accounted-byte allowance. A full shortened prefix refuses before deduplication so a partial candidate list cannot authorize execution.
 
-A receiver lookup joining configuration evidence reserves against both the remaining
-40 MiB of shared accounted evidence and its own 16 MiB returned-value limit.
-Standalone lookups use the receiver limit.
+Candidate discovery permits up to 4,096 candidates. A receiver lookup has its own 16 MiB returned-value limit. When it joins a command, it also reserves against that command’s remaining 40 MiB accounted-byte allowance.

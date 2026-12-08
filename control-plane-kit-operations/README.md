@@ -9,11 +9,15 @@ It is not a hosted API process and it does not contain concrete Docker,
 Cloudflare, or secret-provider SDKs. `cpk-server` composes these services behind
 HTTP and MCP; external interpreters perform runtime IO.
 
-Operations allows up to 40 MiB of accounted configuration evidence and 8,192
-records in a shared read budget. PostgreSQL readers use the remaining allowance
-before fetching rows. A receiver lookup also has its own 16 MiB returned-value
-limit. A lookup must fit both budgets when it participates in a command.
+The shared configuration-evidence reader allows 40 MiB of accounted evidence per
+command. PostgreSQL readers check the remaining bytes before fetching rows.
+Receiver lookups also have a 16 MiB returned-value limit. A command can read
+more than 8,192 rows within these limits.
 
+The Run Graph reports how many evidence rows Operations fetched while processing
+execution commands. Reading the same row twice counts twice. Reservations and
+estimates contribute no rows. Incomplete measurements show what was observed,
+and receipts written before measurement began have unknown cost.
 
 The package is pre-alpha. Its durable boundaries and tests are substantial, but
 recovery, fencing, and executable-program hardening remain active roadmap work.

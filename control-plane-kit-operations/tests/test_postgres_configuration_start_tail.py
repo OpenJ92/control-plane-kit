@@ -78,7 +78,7 @@ class PostgresConfigurationStartTailTests(ConfigurationPreparationFixture, unitt
                 self.assertLessEqual(peak - _components(tail["prior"])[index], forecast[index],
                     "temporary query reservation exceeded admitted peak")
 
-    def _prior_pressure(self, component):
+    def test_prior_bytes_plus_settled_tail_fit_but_peak_refuses_before_clock_and_ids(self):
         command = self.configuration_command()
         before = self.complete_start_snapshot()
         service, ids = self.start_service_with_sequence("must-not-be-used")
@@ -99,16 +99,10 @@ class PostgresConfigurationStartTailTests(ConfigurationPreparationFixture, unitt
                 self.assertEqual(shape.widths, installation_widths(self.connection,
                     rfc8785.dumps(command.intent.descriptor())))
                 future = kwargs["reserved_future"]
-                if component == "records":
-                    extra = 8192 - accounting.used.records - future.records
-                    self.assertGreater(extra, 0)
-                    accounting.used = accounting.used.plus(Footprint(extra, 0, 0, 0))
-                    self.assertEqual(accounting.used.plus(future).records, 8192)
-                else:
-                    extra = 40 * 1024 * 1024 - accounting.used.plus(future).accounted_bytes
-                    self.assertGreater(extra, 0)
-                    accounting.used = accounting.used.plus(Footprint(0, extra, 0, 0))
-                    self.assertEqual(accounting.used.plus(future).accounted_bytes, 40 * 1024 * 1024)
+                extra = 40 * 1024 * 1024 - accounting.used.plus(future).accounted_bytes
+                self.assertGreater(extra, 0)
+                accounting.used = accounting.used.plus(Footprint(0, extra, 0, 0))
+                self.assertEqual(accounting.used.plus(future).accounted_bytes, 40 * 1024 * 1024)
             decision = actual_capacity(**dict(kwargs, current=accounting.used))
             calls.append((accounting.used, kwargs["reserved_future"], decision))
             if len(calls) == 1:
@@ -123,17 +117,9 @@ class PostgresConfigurationStartTailTests(ConfigurationPreparationFixture, unitt
             service.execute(command)
         self.assertTrue(calls, "test missed the real start capacity decision")
         self.assertGreaterEqual(len(calls), 2, "missing the separate peak admission decision")
-        expected = (values.ConfigurationCapacityDecision.RECORD_LIMIT if component == "records"
-            else values.ConfigurationCapacityDecision.BYTE_LIMIT)
-        self.assertIs(calls[-1][2], expected)
+        self.assertIs(calls[-1][2], values.ConfigurationCapacityDecision.BYTE_LIMIT)
         self.assertEqual(calls[-1][0], calls[0][0], "admission must not discard injected prior work")
-        self.assertGreater(getattr(calls[-1][1], "records" if component == "records" else "accounted_bytes"),
-            getattr(calls[0][1], "records" if component == "records" else "accounted_bytes"))
+        self.assertGreater(calls[-1][1].accounted_bytes,
+            calls[0][1].accounted_bytes)
         self.assertEqual(ids.calls, [])
         self.assertEqual(self.complete_start_snapshot(), before)
-
-    def test_prior_records_plus_settled_tail_fit_but_peak_refuses_before_clock_and_ids(self):
-        self._prior_pressure("records")
-
-    def test_prior_bytes_plus_settled_tail_fit_but_peak_refuses_before_clock_and_ids(self):
-        self._prior_pressure("bytes")

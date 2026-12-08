@@ -193,9 +193,10 @@ def _commands(read, run, planned, events):
                     or datetime.fromisoformat(events[ordinal - 1].occurred_at) > datetime.fromisoformat(diagnostic.occurred_at)):
                 raise _Unavailable
         command_id = execution_command_public_id(run.run_id, key)
+        outcome = receipt.result or diagnostic
         commands[key] = receipt, dict(command_id=command_id, worker_id=receipt.worker_id,
                                       claim_generation=receipt.claim_generation, status=receipt.status.value,
-                                      diagnostic=diagnostic)
+                                      diagnostic=diagnostic, evidence_reads=outcome.evidence_reads if outcome else None)
     return commands
 
 

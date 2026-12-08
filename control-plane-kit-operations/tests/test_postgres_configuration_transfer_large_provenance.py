@@ -148,7 +148,7 @@ class PostgresConfigurationTransferLargeProvenanceTests(ConfigurationTransferFix
         if refuses:
             self.assertEqual(generated, [], "first-gate refusal must precede clock and IDs")
             self.assertLessEqual(state["snapshot"].accounted_bytes, 3 * 1024 * 1024)
-            self.assertLessEqual(decisions[-1][0].records, 8192)
+            self.assertGreater(decisions[-1][0].accounted_bytes, 40 * 1024 * 1024)
             self.assertEqual(durable_snapshot(), before)
             return state
         self.assertFalse(accepted.replayed)

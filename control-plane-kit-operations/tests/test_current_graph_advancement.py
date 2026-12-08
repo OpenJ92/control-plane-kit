@@ -257,7 +257,7 @@ class CurrentGraphAdvancementContractTests(unittest.TestCase):
         from control_plane_kit_operations.advancement import CurrentGraphAdvancementFailure
         from control_plane_kit_operations.configuration_preparation import PublicationCapacityLimit
 
-        limit = PublicationCapacityLimit("publication", "records", 8193, 8192)
+        limit = PublicationCapacityLimit("publication", "accounted-bytes", 40 * 1024**2 + 1, 40 * 1024**2)
         failure = CurrentGraphAdvancementFailure("configuration-acceptance", "capacity",
             "workspace", "run", "plan", "key", capacity=limit)
         for fields in ({"stage": "transaction-exit"}, {"reason": "conflict"}, {"capacity": None}):
@@ -639,22 +639,20 @@ class CurrentGraphAdvancementTests(LifecycleLockFixture, unittest.TestCase):
         zero = Footprint(0, 0, 0, 0)
         normal = ConfigurationAcceptanceStore._publication_budgets
 
-        for dimension, limit in (("records", 8192), ("accounted-bytes", 40 * 1024 * 1024)):
-            with self.subTest(dimension=dimension):
-                def over_by_one(store, prepared):
-                    snapshot, future, _ = normal(store, prepared)
-                    used = prepared.evidence_read.used
-                    remainder = (Footprint(limit + 1 - used.records, 0, 0, 0)
-                        if dimension == "records" else Footprint(0, limit + 1 - used.accounted_bytes, 0, 0))
-                    return snapshot, future, Budget(zero, remainder)
+        limit = 40 * 1024**2
+        def over_by_one(store, prepared):
+            snapshot, future, _ = normal(store, prepared)
+            used = prepared.evidence_read.used
+            remainder = Footprint(0, limit + 1 - used.accounted_bytes, 0, 0)
+            return snapshot, future, Budget(zero, remainder)
 
-                with patch.object(ConfigurationAcceptanceStore, "_publication_budgets", over_by_one):
-                    diagnostic = self.advancement_route_failure(self.command()).descriptor()["error"]["diagnostic"]
-                self.assertEqual((diagnostic["stage"], diagnostic["reason"], diagnostic["acceptance"]),
-                    ("configuration-acceptance", "capacity", "unverified"))
-                self.assertEqual(diagnostic["capacity"], {"gate": "publication", "dimension": dimension,
-                    "estimated": limit + 1, "limit": limit})
-                self.assertEqual(self.advancement_truth(), before)
+        with patch.object(ConfigurationAcceptanceStore, "_publication_budgets", over_by_one):
+            diagnostic = self.advancement_route_failure(self.command()).descriptor()["error"]["diagnostic"]
+        self.assertEqual((diagnostic["stage"], diagnostic["reason"], diagnostic["acceptance"]),
+            ("configuration-acceptance", "capacity", "unverified"))
+        self.assertEqual(diagnostic["capacity"], {"gate": "publication", "dimension": "accounted-bytes",
+            "estimated": limit + 1, "limit": limit})
+        self.assertEqual(self.advancement_truth(), before)
 
     def test_advancement_diagnostic_does_not_infer_rollback_from_exit_failure(self):
         for after_commit in (False, True):

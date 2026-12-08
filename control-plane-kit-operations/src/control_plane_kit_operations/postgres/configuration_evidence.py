@@ -7,7 +7,6 @@ from contextvars import ContextVar
 import json
 
 from control_plane_kit_operations.configuration_preparation import (
-    MAX_CONFIGURATION_EVIDENCE_RECORDS,
     ConfigurationCapacityDecision, ConfigurationEvidenceFootprint,
     ConfigurationEvidenceCapacityError,
     configuration_evidence_capacity,
@@ -139,8 +138,14 @@ class _EvidenceRead:
         # or malformed results retain it: transported invalid evidence is not
         # free, and a nested read cannot spend the reserved allowance.
         self.used = self.used.plus(reserve)
-        cursor = self.connection.execute(sql, params)
-        rows = cursor.fetchall() if records else []
+        from control_plane_kit_operations.execution_read_measurement import fetched_evidence_rows, incomplete_evidence_fetch
+        try:
+            cursor = self.connection.execute(sql, params)
+            rows = cursor.fetchall() if records else []
+        except BaseException:
+            incomplete_evidence_fetch()
+            raise
+        fetched_evidence_rows(len(rows))
         if len(rows) > records or any(len(row) != cells for row in rows):
             raise _Unavailable
         # All projected cells are bytea, text, scalar or NULL. JSON is projected
@@ -201,17 +206,16 @@ class _EvidenceRead:
         if order:
             suffix += " ORDER BY " + order
         nominal = maximum if point else maximum + 1
-        record_room = (MAX_CONFIGURATION_EVIDENCE_RECORDS - self.used.records) // identities
         byte_room = max(0, (self.used.remaining_bytes - 256) // (128 * identities + 28 * len(columns)))
-        limit = min(nominal, record_room, byte_room)
+        limit = min(nominal, byte_room)
         if limit <= 0:
-            self.accounting.refused_limit = "record-limit" if record_room <= byte_room else "byte-limit"
+            self.accounting.refused_limit = "byte-limit"
             raise _Capacity
         suffix += " LIMIT %s"
         lengths = self.query("SELECT " + ",".join("octet_length(" + value + ")" for value in expressions)
             + suffix, (*params, limit), records=limit, octets=limit * len(columns) * 12, cells=len(columns), identities=identities)
         if limit < nominal and len(lengths) == limit:
-            self.accounting.refused_limit = "record-limit" if record_room <= byte_room else "byte-limit"
+            self.accounting.refused_limit = "byte-limit"
             raise _Capacity
         if not point and len(lengths) > maximum:
             raise _Capacity

@@ -9,7 +9,7 @@ from control_plane_kit_operations.postgres import PostgresUnitOfWork
 from control_plane_kit_operations.workflows import IdempotencyKey
 from control_plane_kit_operations.workspaces import CreateWorkspace, WorkspaceCommandService
 from tests import test_postgres_configuration_acceptance_membership as membership_fixture
-from tests.test_postgres_configuration_evidence import _ObservedConnection as TransportObservedConnection
+from tests.test_postgres_configuration_evidence import _ObservedConnection as TransportObservedConnection, consume_remaining_evidence_bytes
 
 
 class PostgresConfigurationCurrentReadTests(unittest.TestCase):
@@ -221,24 +221,19 @@ class PostgresConfigurationCurrentReadTests(unittest.TestCase):
         self.fixture.advance()
         before = self.base.retained_snapshot()
         observed = dict(rows=0, bytes=0, largest_cell=0, statements=0)
-        states = []
-        # Real successive reads under one caller's logical-operation ledger.
-        # No seeded counters, fabricated rows or altered query results.
         with _configuration_accounting(("test-current-observations", "workspace-a")) as accounting:
-            for _ in range(256):
+            for _ in range(2):
+                previous = accounting.used.accounted_bytes
                 result = self.read("read_current_configuration", "workspace-a", observations=observed)
-                states.append(result.state)
-                if result.state != "complete":
-                    self.assert_closed(result, "capacity")
-                    break
-            self.assertEqual(states[0], "complete")
-            self.assertEqual(states[-1], "capacity")
-            self.assertGreater(len(states), 1)
+                self.assert_complete_bindings(result)
+                self.assertGreater(accounting.used.accounted_bytes, previous)
             self.assertEqual(accounting.used.statements, observed["statements"])
             self.assertGreaterEqual(accounting.used.records, observed["rows"])
             self.assertGreaterEqual(accounting.used.accounted_bytes, observed["bytes"])
-            self.assertLessEqual(accounting.used.records, 8192)
-            self.assertLessEqual(accounting.used.accounted_bytes, 16 * 1024 * 1024)
+            with psycopg.connect(self.base.database_url) as connection:
+                consume_remaining_evidence_bytes(connection, accounting)
+            self.assertEqual(accounting.used.remaining_bytes, 0)
+            self.assert_closed(self.read_current(), "capacity")
         self.assert_complete_bindings(self.read_current())
         self.assertEqual(self.base.retained_snapshot(), before)
         self.assertEqual(self.fixture.protective_claims(), self.fixture.claims)

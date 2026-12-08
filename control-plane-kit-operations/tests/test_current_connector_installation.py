@@ -20,6 +20,7 @@ from control_plane_kit_operations._configuration_preparation import _configurati
 from control_plane_kit_operations.configuration_preparation import ConfigurationEvidenceFootprint
 from control_plane_kit_operations.postgres import PostgresUnitOfWork
 from control_plane_kit_operations.runtime_adapter_registration import RuntimeAdapterRegistration
+from tests.test_postgres_configuration_evidence import consume_remaining_evidence_bytes
 from tests import test_managed_application_chain as chain
 from tests import test_managed_configuration_update_execution as content
 from tests import test_postgres_configuration_transfer_producer_receiver as recipient
@@ -204,26 +205,22 @@ class CurrentConnectorInstallationTests(CurrentConnectorInstallationFixture):
         before = self.durable_snapshot(), self.effects()
         pins = self.current()
         with _configuration_accounting(("2007-current-connector", "workspace-a")) as accounting:
-            states = []
-            for _ in range(256):
-                result = self.read_installation(pins=pins)
-                states.append(result.state)
-                if result.state != "complete":
-                    self.assert_closed(result, "capacity")
-                    break
-            self.assertEqual(states[0], "complete")
-            self.assertEqual(states[-1], "capacity")
-            self.assertGreater(len(states), 1)
-            self.assertLessEqual(accounting.used.records, 8192)
-            self.assertLessEqual(accounting.used.accounted_bytes, 16 * 1024 * 1024)
+            for _ in range(2):
+                previous = accounting.used.accounted_bytes
+                self.assert_original(self.read_installation(pins=pins))
+                self.assertGreater(accounting.used.accounted_bytes, previous)
+            with psycopg.connect(os.environ["CPK_OPERATIONS_TEST_DATABASE_URL"]) as connection:
+                consume_remaining_evidence_bytes(connection, accounting)
+            self.assertEqual(accounting.used.remaining_bytes, 0)
+            self.assert_closed(self.read_installation(pins=pins), "capacity")
         # Exact boundary probe in addition to the real cumulative reads above:
-        # a caller with no remaining record allowance must dispatch no SQL.
+        # a caller with no remaining byte allowance must dispatch no SQL.
         with _configuration_accounting(("2007-exhausted", "workspace-a")) as accounting:
-            accounting.used = ConfigurationEvidenceFootprint(8192, 0, 0, 0)
+            accounting.used = ConfigurationEvidenceFootprint(0, 40 * 1024 * 1024, 0, 0)
             statements = []
             self.assert_closed(self.read_installation(pins=pins, statements=statements), "capacity")
             self.assertEqual(statements, [])
-            self.assertEqual(accounting.used, ConfigurationEvidenceFootprint(8192, 0, 0, 0))
+            self.assertEqual(accounting.used, ConfigurationEvidenceFootprint(0, 40 * 1024 * 1024, 0, 0))
         self.assert_original(self.read_installation())
         self.assertEqual((self.durable_snapshot(), self.effects()), before)
 

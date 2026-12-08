@@ -447,9 +447,15 @@ class PostgresNativeReobservationPermissionTests(_CoordinatorManagementPermissio
         denied = await owner.reobserve(command)
         self.assert_denial(denied, command.execution, command.predecessor.activity_id)
         self.assert_no_successor(command, before, prior)
+        measure = self.receipt(command.execution).result.evidence_reads
+        self.assertIsNotNone(measure)
+        self.assertEqual(measure.state, "complete")
+        self.assertIn(command.predecessor.activity_id, dict(measure.activities))
+        self.assertGreater(dict(measure.activities)[command.predecessor.activity_id], 0)
         self.permissions.grant(operations.GrantWorkspacePermissions(self.admin_context,
             "workspace-a", self.member, (PolicyScope.EXECUTION_OPERATE,), 2, IdempotencyKey("restore")))
         self.assertEqual(await owner.reobserve(command), denied)
+        self.assertEqual(self.receipt(command.execution).result.evidence_reads, measure)
         self.assert_no_successor(command, before, prior)
         with self.assertRaises(ExecutionCoordinatorConflict):
             await owner.reobserve(replace(command, predecessor=replace(command.predecessor, attempt=2)))

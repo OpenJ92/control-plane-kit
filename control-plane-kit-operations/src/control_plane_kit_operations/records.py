@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from .execution_read_measurement import ExecutionEvidenceReads, with_evidence_reads
+
 import json
 import math
 import re
@@ -1020,6 +1022,7 @@ class ExecutionCommandResultRecord:
     status: CoordinatorStatus
     effects_attempted: int
     activity_id: str | None = None
+    evidence_reads: ExecutionEvidenceReads | None = field(default=None, compare=False)
 
     def __post_init__(self) -> None:
         if not isinstance(self.run, ActivityRunRecord):
@@ -1034,6 +1037,10 @@ class ExecutionCommandResultRecord:
                 "execution command result effect count is invalid"
             )
         _validate_optional_activity_id(self.activity_id)
+        if self.evidence_reads is not None:
+            if type(self.evidence_reads) is not ExecutionEvidenceReads:
+                raise OperationsRecordError("execution evidence measurement must be typed")
+            self.evidence_reads.__post_init__()
 
 
 @dataclass(frozen=True)
@@ -1232,6 +1239,7 @@ class ExecutionCommandDiagnostic:
     category: str
     occurred_at: str
     last_committed_event_ordinal: int
+    evidence_reads: ExecutionEvidenceReads | None = field(default=None, compare=False)
 
     def __post_init__(self) -> None:
         if (type(self.phase) is not str
@@ -1241,18 +1249,28 @@ class ExecutionCommandDiagnostic:
                 or not 1 <= self.last_committed_event_ordinal <= 2**63 - 1):
             raise OperationsRecordError("execution command diagnostic is invalid")
         _canonical_timestamp_instant(self.occurred_at, "diagnostic timestamp")
+        if self.evidence_reads is not None:
+            if type(self.evidence_reads) is not ExecutionEvidenceReads:
+                raise OperationsRecordError("execution evidence measurement must be typed")
+            self.evidence_reads.__post_init__()
 
     def descriptor(self) -> dict[str, object]:
         return {"phase": self.phase, "category": self.category,
             "occurred_at": self.occurred_at,
             "last_committed_event_ordinal": self.last_committed_event_ordinal}
 
+    def storage_descriptor(self) -> dict[str, object]:
+        return with_evidence_reads(self.descriptor(), self.evidence_reads, maximum_bytes=1024)
+
     @classmethod
     def from_descriptor(cls, value: object) -> ExecutionCommandDiagnostic:
-        if type(value) is not dict or set(value) != {
+        if type(value) is not dict or set(value) - {"evidence_reads"} != {
                 "phase", "category", "occurred_at", "last_committed_event_ordinal"}:
             raise OperationsRecordError("execution command diagnostic is malformed")
-        return cls(**value)
+        fields = dict(value)
+        if "evidence_reads" in fields:
+            fields["evidence_reads"] = ExecutionEvidenceReads.from_descriptor(fields["evidence_reads"])
+        return cls(**fields)
 
 
 @dataclass(frozen=True)

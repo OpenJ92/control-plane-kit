@@ -318,7 +318,7 @@ class ManagedObservedInstallationTests(unittest.IsolatedAsyncioTestCase):
                 probe_prefix = []
                 def record_prefix(_observer, query, row):
                     if "FROM cpk_activity_plans" in str(query) and str(query).startswith("SELECT octet_length("):
-                        probe_prefix.append(read.used.records)
+                        probe_prefix.append(read.used.accounted_bytes)
                 observer.after_row, observer.enabled = record_prefix, True
                 self.assertEqual(uow.stores.effect_outcomes.get(identity, event), folded.outcome_record)
                 plans = [sql for sql in observer.queries if "FROM cpk_activity_plans" in sql]
@@ -333,14 +333,14 @@ class ManagedObservedInstallationTests(unittest.IsolatedAsyncioTestCase):
             observer = ProofReadObserver(psycopg.connect(os.environ["CPK_OPERATIONS_TEST_DATABASE_URL"]))
             with PostgresUnitOfWork(lambda: observer) as uow, _composed_read(uow.stores.connection) as read:
                 self.assertEqual(read.used, F(0, 0, 0, 0))
-                read.used = read.used.plus(F(8192 - probe_prefix[0], 0, 0, 0))
+                read.used = read.used.plus(F(0, 40 * 1024 * 1024 - probe_prefix[0], 0, 0))
                 observer.enabled = True
                 with self.assertRaises(OperationsRecordError):
                     uow.stores.effect_outcomes.get(identity, event)
                 plans = [sql for sql in observer.queries if "FROM cpk_activity_plans" in sql]
                 self.assertEqual(len(plans), 1)
                 self.assertTrue(plans[0].startswith("SELECT octet_length("))
-                self.assertGreaterEqual(read.used.records, 8192)
+                self.assertGreater(read.used.records, 0)
 
             # The receiver history already owns its original plan. Its outcome
             # checks must not fetch a second copy or reset the shared ledger.

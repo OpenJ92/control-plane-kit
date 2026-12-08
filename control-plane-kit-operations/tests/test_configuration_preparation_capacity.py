@@ -66,17 +66,17 @@ class ConfigurationPreparationCapacityTests(unittest.TestCase):
             with self.assertRaises(OperationsRecordError):
                 module.ConfigurationAllocationEvidence(state, claims=(object(),))
 
-    def test_exact_record_and_accounted_byte_edges_and_precedence(self):
+    def test_reads_cross_the_former_record_cap_until_the_accounted_byte_boundary(self):
         module = self.language()
         value, decision = module.ConfigurationEvidenceFootprint, module.ConfigurationCapacityDecision
         cases = (
             (value(8192, 0, 0, 0), decision.WITHIN_LIMITS),
-            (value(8193, 0, 0, 0), decision.RECORD_LIMIT),
+            (value(8193, 0, 0, 0), decision.WITHIN_LIMITS),
             # Nonzero overhead is 560; literal octet values straddle 40 MiB.
             (value(2, 41_942_479, 3, 1), decision.WITHIN_LIMITS),
             (value(2, 41_942_480, 3, 1), decision.WITHIN_LIMITS),
             (value(2, 41_942_481, 3, 1), decision.BYTE_LIMIT),
-            (value(8193, 41_943_041, 0, 0), decision.RECORD_LIMIT),
+            (value(8193, 41_943_041, 0, 0), decision.BYTE_LIMIT),
         )
         self.assertEqual(value(2, 41_942_480, 3, 1).accounted_bytes, 41_943_040)
         for footprint, expected in cases:

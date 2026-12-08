@@ -18,6 +18,20 @@ from control_plane_kit_operations.effect_attempt_start import ExistingAttempt
 from tests.configuration_evidence_history_fixture import ConfigurationEvidenceHistoryFixture
 
 
+def consume_remaining_evidence_bytes(connection, accounting):
+    """Reach the real byte boundary in one SQL read on the caller's ledger."""
+    from control_plane_kit_operations.configuration_preparation import ConfigurationEvidenceFootprint
+    from control_plane_kit_operations.postgres.configuration_evidence import _EvidenceRead
+
+    statement = ConfigurationEvidenceFootprint(records=1, value_octets=0, scalar_markers=1, statements=1)
+    value_bytes = accounting.used.remaining_bytes - statement.accounted_bytes
+    if value_bytes < 0:
+        raise AssertionError("the test needs room for a one-row statement")
+    _EvidenceRead(connection).query("SELECT repeat('x', %s)", (value_bytes,),
+        records=1, octets=value_bytes, cells=1)
+
+
+
 class _ObservedRows:
     """Measure real returned PostgreSQL rows; never replace reader results."""
     def __init__(self, cursor, observations, query=""):

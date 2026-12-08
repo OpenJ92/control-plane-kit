@@ -121,6 +121,27 @@ class PostgresConfigurationTransferProducerTransactionTests(unittest.TestCase):
         self.assertEqual((replay.action.action_id, replay.event.event_id), ("action-advance-config", "event-advance-config"))
         self.assertEqual(self.snapshot(member), committed)
 
+    def test_publication_can_follow_more_than_8192_actual_evidence_rows(self):
+        member = self.member()
+        counts = []
+        preflight = ConfigurationAcceptanceStore._preflight
+
+        def read_then_publish(store, prepared):
+            if not counts:
+                reader = prepared.evidence_read
+                before = reader.used.records
+                reader.query("SELECT 1 FROM generate_series(1, 8193)", (),
+                    records=8193, octets=8193, cells=1)
+                counts.append(reader.used.records - before)
+            return preflight(store, prepared)
+
+        with mock.patch.object(ConfigurationAcceptanceStore, "_preflight", read_then_publish):
+            published = self.service(member).execute(member.command())
+        self.assertEqual(counts, [8193])
+        replay = self.service(member, replay=True).execute(member.command())
+        self.assertTrue(replay.replayed)
+        self.assertEqual(replay.event.event_id, published.event.event_id)
+
     def test_actual_prefix_evidence_exhaustion_refuses_before_clock_and_ids(self):
         member = self.member()
         before, reached, rejections = self.snapshot(member), [], []
@@ -128,12 +149,12 @@ class PostgresConfigurationTransferProducerTransactionTests(unittest.TestCase):
         def admit(store, prepared):
             self.assertIsNone(prepared.event)
             _, _, remaining = store._publication_budgets(prepared)
-            extra = 8192 - prepared.evidence_read.used.records - remaining.peak.records + 1
+            extra = 40 * 1024 * 1024 - prepared.evidence_read.used.accounted_bytes - remaining.peak.accounted_bytes + 1
             self.assertGreater(extra, 0)
             # Transport actual harmless scalar evidence into the same ledger;
             # do not edit accounting counters or fabricate a prior footprint.
-            prepared.evidence_read.query("SELECT 1 FROM generate_series(1,%s)", (extra,),
-                records=extra, octets=extra, cells=1)
+            prepared.evidence_read.query("SELECT repeat('x', %s)", (extra,),
+                records=1, octets=extra, cells=1)
             reached.append(prepared.evidence_read.used.records)
             try:
                 return preflight(store, prepared)

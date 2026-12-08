@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from .execution_read_measurement import measured_execution, current_evidence_reads, select_evidence_activity, incomplete_evidence_fetch
+
 from dataclasses import dataclass, field, replace
 import asyncio
 from datetime import datetime, timezone
@@ -1119,6 +1121,7 @@ class ExecutionCoordinator:
         self._managed_health = managed_health
         self._health_signing_authority = health_signing_authority
 
+    @measured_execution
     def execute(self, command: ExecuteActivityRun) -> ExecutionCoordinatorResult:
         _require_operate_scope(command.authority)
         from control_plane_kit_operations._configuration_preparation import _configuration_accounting
@@ -1156,6 +1159,7 @@ class ExecutionCoordinator:
         self._complete_command(command, result)
         return result
 
+    @measured_execution
     async def execute_managed(self, command: ExecuteManagedActivityRun) -> ExecutionCoordinatorResult:
         if type(command) is not ExecuteManagedActivityRun:
             raise InvalidOperationCommand("managed execution command is invalid")
@@ -1173,6 +1177,7 @@ class ExecutionCoordinator:
             status = self._record_preparation_failure(command.execution, self._managed_provenance(command), failure)
         raise ExecutionCommandPreparationFailure(failure.category, diagnostic_status=status, phase=failure.phase)
 
+    @measured_execution
     async def reobserve_health(self, command: ExecuteManagedActivityRun, *, authorization_id: str):
         """Execute exactly the new observation named by the operator's authorization."""
         from ._configuration_preparation import _configuration_accounting
@@ -1312,6 +1317,7 @@ class ExecutionCoordinator:
             uow.commit()
         return context, start, attempt, realization
 
+    @measured_execution
     async def execute_handoff(self, command: ExecuteManagedActivityRun, *,
                               original_dispatch_id: str, handoff_id: str) -> ExecutionCoordinatorResult:
         """Execute the one operation named by the approved handoff on its original attempt."""
@@ -1364,6 +1370,9 @@ class ExecutionCoordinator:
             if recording_only and (not ordinary or replay.status is not CoordinatorStatus.UNCERTAIN
                     or marker.outcome is not ExecutionInvocationOutcome.RETURNED):
                 return replay
+            if recording_only:
+                incomplete_evidence_fetch()  # Earlier process reads were not durably sealed.
+            select_evidence_activity(identity.activity_id)
             reference = ExecutionCommandReference(execution.run_id, execution.idempotency_key.value,
                 _execution_command_fingerprint(execution, provenance))
             transition = EffectAttemptTransition(EffectAttemptTransitionKind.STARTED, identity,
@@ -1473,7 +1482,7 @@ class ExecutionCoordinator:
                 raise ExecutionCoordinatorDenied("current worker lease is required")
             saved = stores.execution.complete_command_receipt(reference.run_id, reference.idempotency_key,
                 intent_fingerprint=reference.intent_fingerprint, completed_at=self._clock(),
-                result=_command_result_record(result))
+                result=replace(_command_result_record(result), evidence_reads=current_evidence_reads(partial=True)))
             if saved is None:
                 raise ExecutionCoordinatorConflict("handoff completion receipt is invalid")
             uow.commit()
@@ -1499,7 +1508,7 @@ class ExecutionCoordinator:
                     else:
                         ordinal, _ = store.command_diagnostic_frontier(command.run_id)
                         diagnostic = ExecutionCommandDiagnostic(failure.phase, failure.category,
-                            self._clock(), ordinal)
+                            self._clock(), ordinal, current_evidence_reads(partial=True))
                     store.record_command_diagnostic(command.run_id, command.idempotency_key.value,
                         intent_fingerprint=_execution_command_fingerprint(command, provenance),
                         fence=command.fence, diagnostic=diagnostic)
@@ -1606,6 +1615,7 @@ class ExecutionCoordinator:
     async def _execute_health(self, command, work, *, admitted_attempt=None, command_context=None,
             managed_target=None):
         execution, context, activity = command.execution, work.context, work.activity
+        select_evidence_activity(activity.activity_id.value)
         native = is_native_connection_operation(activity.operation)
         required = (PolicyScope.NODE_CONTROL_READ, PolicyScope.NODE_CONTROL_EXECUTE)
         if not native or self._permission_policy is None:
@@ -1910,6 +1920,7 @@ class ExecutionCoordinator:
             and request.authority_ref == reservation.authority_ref
             and request.runtime_kind is reservation.runtime_kind)
 
+    @measured_execution
     async def reobserve(self, command: ReobserveConnectorConnection) -> ExecutionCoordinatorResult:
         if type(command) is not ReobserveConnectorConnection:
             raise InvalidOperationCommand("connector reobservation command is invalid")
@@ -1940,6 +1951,7 @@ class ExecutionCoordinator:
         if self._permission_policy is not None:
             try:
                 activity = context.plan.activity(ActivityId(command.predecessor.activity_id))
+                select_evidence_activity(activity.activity_id.value)
                 intent = _runtime_effect_intent_for_context(context, activity)
                 options["managed_target"] = self._current_management_selection(context, intent)
             except (KeyError, ValueError):
@@ -2043,7 +2055,8 @@ class ExecutionCoordinator:
                 result = ExecutionCoordinatorResult(run, CoordinatorStatus.AUTHORIZATION_DENIED,
                     0, command.predecessor.activity_id)
                 receipt = replace(receipt, status=ExecutionCommandReceiptStatus.COMPLETED,
-                    completed_at=clock.observed_at, result=_command_result_record(result))
+                    completed_at=clock.observed_at, result=replace(_command_result_record(result),
+                        evidence_reads=current_evidence_reads()))
                 if stores.execution.add_command_receipt(receipt) != receipt:
                     raise ExecutionCoordinatorConflict("native denial acknowledgement is incongruent")
                 uow.commit()
@@ -2144,6 +2157,7 @@ class ExecutionCoordinator:
         result: ExecutionCoordinatorResult,
         managed_intent: ManagedExecutionCommandIntent | None = None,
     ) -> None:
+        select_evidence_activity(None)
         fingerprint = _execution_command_fingerprint(command, managed_intent)
         with self._unit_of_work_factory() as unit_of_work:
             stores = unit_of_work.stores
@@ -2156,7 +2170,7 @@ class ExecutionCoordinator:
                 command.idempotency_key.value,
                 intent_fingerprint=fingerprint,
                 completed_at=self._clock(),
-                result=_command_result_record(result),
+                result=replace(_command_result_record(result), evidence_reads=current_evidence_reads()),
             )
             if completed is None:
                 raise ExecutionCoordinatorConflict(
@@ -2222,6 +2236,7 @@ class ExecutionCoordinator:
         attempted = 0
         current: ExecutionCoordinatorResult | None = None
         for _ in range(command.max_effects):
+            select_evidence_activity(None)
             context = self._load_context(command)
             guarded = self._guard_runtime_management(context, attempted, managed_execution=managed)
             if guarded is not None:
@@ -2236,6 +2251,7 @@ class ExecutionCoordinator:
             if activity is None:
                 raise ExecutionCoordinatorConflict("ready activity identity is missing")
             planned = context.plan.activity(ActivityId(activity))
+            select_evidence_activity(activity)
             if type(planned.operation) in (ObserveManagementBootstrap, ObserveNodeHealth):
                 if current.status is CoordinatorStatus.IN_FLIGHT:
                     return current
@@ -2731,6 +2747,7 @@ class ExecutionCoordinator:
                 selected_conflict = service_message
             if selected_conflict is not None:
                 raise ExecutionCoordinatorConflict(selected_conflict)
+        select_evidence_activity(None)
         context = self._load_context(command)
         guarded = self._guard_runtime_management(context, attempted, managed_execution=managed)
         if guarded is not None:
