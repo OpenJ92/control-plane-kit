@@ -18,10 +18,10 @@ from control_plane_kit_core.planning import (
     SagaJournalError,
     SagaStateError,
     SagaStatus,
+    SagaStepStatus,
     derive_schedule,
     project_activity_journal,
 )
-from control_plane_kit_core.planning.saga import SagaStepStatus
 from control_plane_kit_operations.activity_journal import (
     EVENT_KIND_TO_JOURNAL_KIND,
     activity_journal_events,
