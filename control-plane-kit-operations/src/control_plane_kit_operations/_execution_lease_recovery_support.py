@@ -10,6 +10,7 @@ from control_plane_kit_core.approval_subjects import (
 )
 from control_plane_kit_core.operations.lifecycle import (
     ActivityEventKind,
+    ActivityRunStatus,
     LifecycleOperationKind,
     RecoveryDecisionKind,
 )
@@ -17,8 +18,10 @@ from control_plane_kit_core.planning import (
     SagaJournalError,
     SagaStateError,
     SagaStatus,
+    derive_schedule,
     project_activity_journal,
 )
+from control_plane_kit_core.planning.saga import SagaStepStatus
 from control_plane_kit_operations.activity_journal import (
     EVENT_KIND_TO_JOURNAL_KIND,
     activity_journal_events,
@@ -140,7 +143,7 @@ def require_recovery_eligible_journal(
         != tuple(range(1, len(events) + 1))
     ):
         raise RunLifecycleConflict("retained run journal is invalid")
-    base_events = _journal_without_recovery_pairs(events, expected_fence)
+    base_events = _journal_without_recovery_pairs(events, expected_fence, plan)
     if base_events is None:
         raise RunLifecycleConflict("retained run journal is invalid")
     try:
@@ -157,6 +160,11 @@ def require_recovery_eligible_journal(
         for event in base_events
         if event.kind not in EVENT_KIND_TO_JOURNAL_KIND
     )
+    if (decision_kind is RecoveryDecisionKind.RENEW_EXPIRED_CLAIM
+            and run.status is ActivityRunStatus.RUNNING):
+        if not _settled_activity_boundary(plan, base_events, projection):
+            raise RunLifecycleConflict("renewal requires a settled activity boundary")
+        return
     if decision_kind is RecoveryDecisionKind.RENEW_ACTIVE_CLAIM:
         if activity_journal_events(base_events) or lifecycle_kinds != (
             ActivityEventKind.RUN_OPENED,
@@ -340,11 +348,25 @@ def _replay_event(stores: Any, event_id: str) -> ActivityEventRecord:
     raise RunLifecycleConflict("recovery event history is invalid")
 
 
+def _settled_activity_boundary(plan, events, projection):
+    lifecycle = tuple(event.kind for event in events if event.kind not in EVENT_KIND_TO_JOURNAL_KIND)
+    if lifecycle != (ActivityEventKind.RUN_OPENED, ActivityEventKind.RUN_STARTED):
+        return False
+    if projection.state.status is not SagaStatus.ACTIVE or projection.state.compensation_requested:
+        return False
+    if any(step.status not in (SagaStepStatus.PENDING, SagaStepStatus.SUCCEEDED)
+           for step in projection.state.steps):
+        return False
+    schedule = derive_schedule(plan.plan, projection.state)
+    return bool(schedule.ready and schedule.succeeded)
+
+
 def _journal_without_recovery_pairs(
     events: tuple[ActivityEventRecord, ...],
     expected_fence: ExecutionLeaseFence,
+    plan: ActivityPlanRecord,
 ) -> tuple[ActivityEventRecord, ...] | None:
-    historical = _historical_recovery_journal(events)
+    historical = _historical_recovery_journal(events, plan)
     if historical is None:
         return None
     base_events, has_prior_recovery, prior_replacement = historical
@@ -353,7 +375,7 @@ def _journal_without_recovery_pairs(
     return base_events
 
 
-def _historical_recovery_journal(events):
+def _historical_recovery_journal(events, plan):
     """Retained pair association only, without requiring today's lease fence."""
     base_events: list[ActivityEventRecord] = []
     has_prior_recovery = False
@@ -395,7 +417,8 @@ def _historical_recovery_journal(events):
             or (
                 recovery.decision_kind
                 is not RecoveryDecisionKind.RENEW_ACTIVE_CLAIM
-                and (not run_opened or not run_started or not run_failed)
+                and (not run_opened or not run_started or (
+                    not run_failed and recovery.decision_kind is not RecoveryDecisionKind.RENEW_EXPIRED_CLAIM))
             )
             or consequence.kind is not _CONSEQUENCE_KIND[recovery.decision_kind]
             or consequence.ordinal != decision.ordinal + 1
@@ -404,6 +427,13 @@ def _historical_recovery_journal(events):
             or consequence.failure is not None
         ):
             return None
+        if recovery.decision_kind is RecoveryDecisionKind.RENEW_EXPIRED_CLAIM and not run_failed:
+            try:
+                prefix = project_activity_journal(plan.plan, activity_journal_events(base_events))
+            except (SagaJournalError, SagaStateError):
+                return None
+            if not _settled_activity_boundary(plan, base_events, prefix):
+                return None
         has_prior_recovery = True
         prior_replacement = recovery.replacement_fence
         index += 2

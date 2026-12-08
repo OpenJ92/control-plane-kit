@@ -668,7 +668,7 @@ class _ExecutionScopeStorage:
                 programs, bindings = self.compensations(request, original, run, events, attempts, intents, outcomes)
                 if run.status is ActivityRunStatus.CANCELLED:
                     _require(bool(events) and events[-1].kind is ActivityEventKind.RUN_CANCELLED)
-                    historical = _historical_recovery_journal(events)
+                    historical = _historical_recovery_journal(events, plan)
                     _require(historical is not None)
                     _require(all(encode_postgres_timestamp(left.occurred_at) <= encode_postgres_timestamp(right.occurred_at)
                                  for left, right in zip(events, events[1:])))

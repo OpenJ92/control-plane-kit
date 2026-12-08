@@ -332,7 +332,13 @@ def _validate_result_decision(result: ExecutionLeaseRecoveryResult) -> None:
         raise OperationsRecordError("recovery consequence event is incongruent")
 
     active = recovery.decision_kind is RecoveryDecisionKind.RENEW_ACTIVE_CLAIM
-    if active and result.replayed:
+    if (recovery.decision_kind is RecoveryDecisionKind.RENEW_EXPIRED_CLAIM
+            and result.retained_run.status is ActivityRunStatus.RUNNING):
+        accepted_run_statuses = (ActivityRunStatus.RUNNING,)
+    elif (result.replayed and recovery.decision_kind is RecoveryDecisionKind.RENEW_EXPIRED_CLAIM
+          and result.retained_run.status is not ActivityRunStatus.CLAIMED):
+        accepted_run_statuses = _ACTIVE_RENEW_REPLAY_STATUSES
+    elif active and result.replayed:
         accepted_run_statuses = _ACTIVE_RENEW_REPLAY_STATUSES
     else:
         expected_run_status = (

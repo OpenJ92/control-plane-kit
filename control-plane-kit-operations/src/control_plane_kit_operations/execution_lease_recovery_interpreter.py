@@ -109,6 +109,15 @@ class ExecutionLeaseRecoveryCommandService:
                 _events_for_run(stores, run.run_id),
             )
 
+            if isinstance(command, RenewExpiredExecutionClaim) and run.status is ActivityRunStatus.RUNNING:
+                workspace = stores.workspaces.get(request.identity.workspace_id)
+                if (plan.base_lineage is None or plan.desired_lineage is None
+                        or workspace.current_lineage != plan.base_lineage
+                        or workspace.desired_lineage != plan.desired_lineage
+                        or workspace.desired_graph_revision != plan.desired_graph_revision):
+                    raise RunLifecycleConflict("the approved graph selection changed")
+                if not stores.execution.effects_settled_for_lease_renewal(run.run_id):
+                    raise RunLifecycleConflict("run still has unresolved execution work")
             observation = stores.execution.observe_request_lease_for_update(
                 request.identity.request_id
             )
@@ -233,7 +242,7 @@ def _replay(
         request,
         run,
     )
-    locked_recovery_approval(stores, request)
+    _, _, plan = locked_recovery_approval(stores, request)
     payload = action.payload
     if not isinstance(payload, Mapping):
         raise RunLifecycleConflict("persisted recovery action is malformed")
@@ -243,6 +252,18 @@ def _replay(
         raise RunLifecycleConflict("persisted recovery action is malformed")
     decision_event = _event(stores, decision_id)
     consequence_event = _event(stores, consequence_id)
+    if isinstance(command, RenewExpiredExecutionClaim):
+        events = _events_for_run(stores, run.run_id)
+        before = tuple(event for event in events if event.ordinal < decision_event.ordinal)
+        failed_before_renewal = any(event.kind is ActivityEventKind.RUN_FAILED for event in before)
+        if failed_before_renewal and run.status is not ActivityRunStatus.FAILED:
+            raise RunLifecycleConflict("failed renewal run history changed")
+        if not failed_before_renewal:
+            # Today's run may have completed. Validate the exact running prefix
+            # that authorized the renewal, without consulting later successes.
+            checkpoint = dataclasses.replace(run, status=ActivityRunStatus.RUNNING, settled_at=None)
+            require_recovery_eligible_journal(_decision_kind(command), command.expected_fence,
+                                              checkpoint, plan, before)
     result = _result(
         request,
         run,
@@ -320,6 +341,10 @@ def _require_first_state(
         raise RunLifecycleConflict("execution claim fence changed")
     if request.claim.fence.generation >= 2**63 - 1:
         raise RunLifecycleConflict("execution claim generation is exhausted")
+    if isinstance(command, RenewExpiredExecutionClaim) and run.status is ActivityRunStatus.RUNNING:
+        if run.started_at is None or run.settled_at is not None:
+            raise RunLifecycleConflict("running lease renewal requires an open run")
+        return
     expected_run_status = (
         ActivityRunStatus.CLAIMED
         if isinstance(command, RenewActiveExecutionClaim)
