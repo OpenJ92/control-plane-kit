@@ -121,8 +121,17 @@ def _require(plan, principal, policy, recipe):
 
 
 def _target(connection, plan, recipe):
-    if connection.execute("SELECT current_database(),current_schema()").fetchone() != (
-            plan.database_name, plan.schema_name):
+    # PostgreSQL searches a session's temporary namespace for relations even
+    # when current_schema() still identifies the approved persistent schema.
+    # Reject shadows before the unqualified catalog, lock and validator reads.
+    database, schema, shadowed = connection.execute(
+        "SELECT pg_catalog.current_database(), pg_catalog.current_schema(), EXISTS ("
+        "SELECT 1 FROM pg_catalog.pg_class t WHERE t.relnamespace=pg_catalog.pg_my_temp_schema() "
+        "AND (t.relname=ANY(%s) OR EXISTS (SELECT 1 FROM pg_catalog.pg_class c "
+        "WHERE c.relnamespace='pg_catalog'::pg_catalog.regnamespace AND c.relname=t.relname)))",
+        ([r.name for r in recipe.source.relations],),
+    ).fetchone()
+    if shadowed or (database, schema) != (plan.database_name, plan.schema_name):
         raise recipe.error_type("target-mismatch")
 
 
@@ -183,10 +192,10 @@ def apply_transition(connection, plan, principal, administration_policy, recipe)
     try:
         with connection.transaction():
             try:
+                _target(connection, plan, recipe)
                 previous = _timeouts(connection)
                 if connection.execute("SHOW transaction_isolation").fetchone()[0] != "read committed":
                     raise recipe.error_type("transaction-unavailable")
-                _target(connection, plan, recipe)
                 connection.execute(_ADVISORY_LOCK_SQL)
                 state = _recognized(connection, recipe)
                 for relation in recipe.source.relations:
@@ -226,8 +235,8 @@ def inspect_transition(connection, plan, principal, administration_policy, recip
     try:
         with connection.transaction():
             connection.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
-            _timeouts(connection)
             _target(connection, plan, recipe)
+            _timeouts(connection)
             connection.execute(_ADVISORY_LOCK_SQL)
             state = _recognized(connection, recipe)
             recipe.validate(connection, state, plan)

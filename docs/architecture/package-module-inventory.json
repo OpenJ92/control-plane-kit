@@ -292,7 +292,8 @@
       ],
       "internal_dependencies": [
         "control_plane_kit_operations.postgres._receipt_schema_transition",
-        "control_plane_kit_operations.postgres.current_schema_contract"
+        "control_plane_kit_operations.postgres.current_schema_contract",
+        "control_plane_kit_operations.postgres.execution"
       ],
       "known_package_consumers": [
         "control_plane_kit_operations.postgres"

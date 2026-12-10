@@ -5,6 +5,7 @@ from ._receipt_schema_transition import (
     ReceiptSchemaTransition, ReceiptUpgradeError, ReceiptUpgradeInspection, ReceiptUpgradePlan,
     ReceiptUpgradePolicy, ReceiptUpgradeResult, apply_transition, inspect_transition, validate_receipt_rows,
 )
+from .execution import _command_receipt, _RECEIPT_COLUMNS
 from .current_schema_contract import (
     PRE_RECEIPT_SCOPE_CAPACITY_CONTRACT as SOURCE,
     RECEIPT_SCOPE_CAPACITY_TARGET_CONTRACT as TARGET,
@@ -53,6 +54,21 @@ def _validate(connection, state, plan):
     if row is not None and row[0] != plan.installation_id:
         raise ReceiptScopeCapacityUpgradeError("target-mismatch")
     validate_receipt_rows(connection)
+    # The predecessor permits commands with neither invocations nor diagnostics.
+    # Decode every receipt itself to check the scope vocabulary and recorded intent fingerprint.
+    after = ("", "")
+    columns = ", ".join(_RECEIPT_COLUMNS)
+    while True:
+        rows = connection.execute(
+            f"SELECT {columns} FROM cpk_execution_command_receipts "
+            "WHERE (run_id,idempotency_key)>(%s,%s) ORDER BY run_id,idempotency_key LIMIT 32",
+            after,
+        ).fetchall()
+        for row in rows:
+            _command_receipt(row)
+        if len(rows) < 32:
+            break
+        after = rows[-1][:2]
 
 
 _TRANSITION = ReceiptSchemaTransition(
