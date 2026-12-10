@@ -5,6 +5,8 @@ from __future__ import annotations
 from copy import deepcopy
 from dataclasses import dataclass, field, replace
 import json
+import re
+from uuid import uuid4
 from typing import Any, Callable, Mapping, Protocol
 
 from control_plane_kit_core.identity import (
@@ -480,6 +482,11 @@ _ROUTE_AUTHORIZATION_POLICIES: dict[str, RouteAuthorizationPolicy] = {
     "read.ingress-authority-detail": RouteAuthorizationPolicy(
         required_scopes=(PolicyScope.INGRESS_AUTHORITY_READ,)
     ),
+    "read.execution-lease-renewal": _WORKSPACE_READ,
+    "read.execution-lease-renewal-receipt": _WORKSPACE_READ,
+    "command.execution-lease-renewal.confirm": RouteAuthorizationPolicy(
+        required_scopes=(PolicyScope.RECOVERY_RENEW_CLAIM,),
+    ),
     "read.health-reobservation": _WORKSPACE_READ,
     "read.prepared-replacement-handoff": _WORKSPACE_READ,
     "read.products": _WORKSPACE_READ,
@@ -760,12 +767,16 @@ class CpkServerReadService:
         self,
         unit_of_work_factory: Callable[[], Any],
         *,
+        lease_renewal=None,
         clock: Callable[[], object] | None = None,
     ) -> None:
         self._unit_of_work_factory = unit_of_work_factory
         self._clock = clock
+        self._renewal = lease_renewal
 
     def handle(self, request: CpkServerRouteRequest) -> Mapping[str, object]:
+        if request.route_id in {"read.execution-lease-renewal", "read.execution-lease-renewal-receipt"}:
+            return _handle_lease_renewal(request, self._renewal)
         if request.route_id in ("read.prepared-replacement-handoff", "read.health-reobservation"):
             from control_plane_kit_operations.prepared_replacement_handoff import HandoffIneligible, read_handoff
             from control_plane_kit_operations.execution_invocations import ExecutionInvocationControlError
@@ -2738,6 +2749,68 @@ class CpkServerUnsupportedService:
         )
 
 
+def _handle_lease_renewal(request, service):
+    from control_plane_kit_operations.lifecycle import (
+        RunLifecycleConflict, RunLifecycleDenied, RunLifecycleIdempotencyConflict, RunLifecycleNotFound,
+    )
+
+    context = _trusted_context(request)
+    confirm = request.route_id == "command.execution-lease-renewal.confirm"
+    if confirm:
+        path = {"workspace_id", "run_id"}
+        body = {"idempotency_key", "proposal_fingerprint"}
+        if request.surface == "http":
+            valid = set(request.path_parameters) == path and set(request.payload) == body
+        else:
+            valid = request.surface == "mcp" and not request.path_parameters and set(request.payload) == path | body
+        if not valid:
+            raise CpkServerApplicationError(400, "invalid lease confirmation arguments")
+        values = _arguments(request)
+        fingerprint = values["proposal_fingerprint"]
+        if type(fingerprint) is not str or re.fullmatch(r"[a-f0-9]{64}", fingerprint) is None:
+            raise CpkServerApplicationError(400, "invalid lease proposal fingerprint")
+    else:
+        values = _closed_read_arguments(request)
+    try:
+        run_id = RunId(values["run_id"]).value
+        for key in ("action_id", "idempotency_key"):
+            if key in values:
+                value = values[key]
+                if type(value) is not str or not value.strip() or len(value.encode()) > 200 or not value.isprintable():
+                    raise ValueError
+    except ValueError:
+        raise CpkServerApplicationError(400, "invalid lease renewal identifier") from None
+
+    if service is None:
+        raise CpkServerApplicationError(503, "workspace lease renewal is unavailable")
+    try:
+        if confirm:
+            return service.confirm(context, run_id=run_id, proposal_fingerprint=fingerprint,
+                                   idempotency_key=values["idempotency_key"])
+        if request.route_id == "read.execution-lease-renewal-receipt":
+            return service.receipt(context, run_id=run_id, action_id=values["action_id"])
+        return service.preview(context, run_id=run_id)
+    except (WorkspacePermissionDenied, RunLifecycleDenied):
+        raise CpkServerApplicationError(403, "workspace lease permission denied") from None
+    except RunLifecycleNotFound:
+        raise CpkServerApplicationError(404, "lease renewal record not found") from None
+    except RunLifecycleIdempotencyConflict:
+        raise CpkServerApplicationError(409, "renewal key already identifies a different decision") from None
+    except RunLifecycleConflict:
+        raise CpkServerApplicationError(409, "renewal checkpoint changed or is ineligible") from None
+
+
+class CpkServerRecoveryService(CpkServerUnsupportedService):
+    def __init__(self, lease_renewal):
+        super().__init__(ControlPlaneServiceRole.RECOVERY)
+        self._renewal = lease_renewal
+
+    def handle(self, request: CpkServerRouteRequest) -> Mapping[str, object]:
+        if request.route_id == "command.execution-lease-renewal.confirm":
+            return _handle_lease_renewal(request, self._renewal)
+        return super().handle(request)
+
+
 def cpk_server_services(
     *,
     unit_of_work_factory: Callable[[], Any],
@@ -2765,18 +2838,19 @@ def cpk_server_services(
     provider_policy_administration: CpkServerProviderPolicyAdministrationService
     | None = None,
     clock: Callable[[], object] | None = None,
+    lease_renewal_installation_id: str | None = None,
 ) -> Mapping[ControlPlaneServiceRole, CpkServerApplicationService]:
     """Return the complete service map required by cpk-server composition."""
+    from control_plane_kit_operations.execution_lease_recovery_interpreter import ExecutionLeaseRecoveryCommandService
     from control_plane_kit_operations.competing_execution_retirement import CompetingExecutionRetirementService
     from control_plane_kit_operations.prepared_replacement_handoff_approval import PreparedReplacementHandoffApprovalService
     from control_plane_kit_operations.health_reobservation import HealthReobservationApprovalService
 
-    unsupported = {
-        role: CpkServerUnsupportedService(role)
-        for role in (
-            ControlPlaneServiceRole.RECOVERY,
+    renewal = None
+    if lease_renewal_installation_id is not None:
+        renewal = ExecutionLeaseRecoveryCommandService(
+            unit_of_work_factory, id_factory=lambda: str(uuid4()), installation_id=lease_renewal_installation_id,
         )
-    }
     if (
         deployment_program is None
         and operations is not None
@@ -2823,13 +2897,14 @@ def cpk_server_services(
         ControlPlaneServiceRole.READS: CpkServerReadService(
             unit_of_work_factory,
             clock=clock,
+            lease_renewal=renewal,
         ),
         ControlPlaneServiceRole.OBSERVATION: (
             CpkServerUnsupportedService(ControlPlaneServiceRole.OBSERVATION)
             if gateway_probes is None
             else CpkServerGatewayProbeService(gateway_probes)
         ),
-        **unsupported,
+        ControlPlaneServiceRole.RECOVERY: CpkServerRecoveryService(renewal),
         ControlPlaneServiceRole.AUTHORIZATION: CpkServerAuthorizationService(
             workspace_administration=workspace_administration,
             provider_policy_administration=provider_policy_administration,
@@ -3090,6 +3165,8 @@ _CLOSED_READ_ARGUMENTS = {
     "read.plan-runs": ("plan_id", True),
     "read.run-events": ("run_id", True),
     "read.run-graph": ("run_id", False),
+    "read.execution-lease-renewal": ("run_id", False),
+    "read.execution-lease-renewal-receipt": (("run_id", "action_id"), False),
     "read.session-detail": ("session_id", False),
     "read.plan-detail": ("plan_id", False),
     "read.approval-detail": ("approval_id", False),
