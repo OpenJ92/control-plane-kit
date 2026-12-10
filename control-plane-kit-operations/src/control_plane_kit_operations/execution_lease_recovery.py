@@ -403,6 +403,30 @@ def _validate_result_action(result: ExecutionLeaseRecoveryResult) -> None:
         if type(duration) is not int or not 1 <= duration <= 3600:
             raise OperationsRecordError("recovery action duration is invalid")
         expected["lease_duration_seconds"] = duration
+    if "workspace_confirmation" in payload:
+        from control_plane_kit_core.identity import PrincipalKind
+        from control_plane_kit_operations.workspace_permissions import permission_fingerprint
+        binding = payload["workspace_confirmation"]
+        if (recovery.decision_kind is not RecoveryDecisionKind.RENEW_EXPIRED_CLAIM
+                or type(binding) is not dict or set(binding) != {
+                    "installation_id", "workspace_id", "actor", "proposal_fingerprint"}
+                or type(binding["installation_id"]) is not str or not binding["installation_id"]
+                or binding["workspace_id"] != result.request.identity.workspace_id
+                or not _valid_fingerprint(binding["proposal_fingerprint"])):
+            raise OperationsRecordError("workspace lease decision binding is invalid")
+        actor = binding["actor"]
+        if (type(actor) is not dict or set(actor) != {"issuer", "subject_id", "kind"}
+                or actor["subject_id"] != action.actor_id or actor["kind"] != PrincipalKind.OPERATOR.value
+                or type(actor["issuer"]) is not str or not actor["issuer"]):
+            raise OperationsRecordError("workspace lease operator binding is invalid")
+        original = RenewExpiredExecutionClaim(
+            result.request.identity.request_id, recovery.retained_run_id,
+            recovery.prior_fence, RecoveryAuthority(action.actor_id, permission_fingerprint(binding),
+                                                    (RecoveryScope.RENEW_CLAIM,)),
+            ExecutionLeaseDuration(payload["lease_duration_seconds"]), IdempotencyKey(action.idempotency_key))
+        if original.intent_fingerprint() != action.intent_fingerprint:
+            raise OperationsRecordError("workspace lease decision fingerprint is invalid")
+        expected["workspace_confirmation"] = binding
     if dict(payload) != expected:
         raise OperationsRecordError("recovery action payload is incongruent")
 

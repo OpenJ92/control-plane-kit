@@ -15,6 +15,7 @@ from control_plane_kit_core.operations.lifecycle import (
     RecoveryDecisionKind,
 )
 from control_plane_kit_core.planning import (
+    ExecutionSchedule,
     SagaJournalError,
     SagaStateError,
     SagaStatus,
@@ -133,7 +134,7 @@ def require_recovery_eligible_journal(
     run: ActivityRunRecord,
     plan: ActivityPlanRecord,
     events: tuple[ActivityEventRecord, ...],
-) -> None:
+) -> ExecutionSchedule | None:
     if (
         type(decision_kind) is not RecoveryDecisionKind
         or type(expected_fence) is not ExecutionLeaseFence
@@ -162,9 +163,10 @@ def require_recovery_eligible_journal(
     )
     if (decision_kind is RecoveryDecisionKind.RENEW_EXPIRED_CLAIM
             and run.status is ActivityRunStatus.RUNNING):
-        if not _settled_activity_boundary(plan, base_events, projection):
+        schedule = _settled_activity_schedule(plan, base_events, projection)
+        if schedule is None:
             raise RunLifecycleConflict("renewal requires a settled activity boundary")
-        return
+        return schedule
     if decision_kind is RecoveryDecisionKind.RENEW_ACTIVE_CLAIM:
         if activity_journal_events(base_events) or lifecycle_kinds != (
             ActivityEventKind.RUN_OPENED,
@@ -348,21 +350,21 @@ def _replay_event(stores: Any, event_id: str) -> ActivityEventRecord:
     raise RunLifecycleConflict("recovery event history is invalid")
 
 
-def _settled_activity_boundary(plan, events, projection):
+def _settled_activity_schedule(plan, events, projection):
     lifecycle = tuple(event.kind for event in events if event.kind not in EVENT_KIND_TO_JOURNAL_KIND)
     if lifecycle != (ActivityEventKind.RUN_OPENED, ActivityEventKind.RUN_STARTED):
-        return False
+        return None
     # This renewal is supported by direct returns. A recovery decision after an
     # uncertain effect has its own evidence and cannot stand in for a return.
     if any(event.kind is ActivityEventKind.STEP_UNCERTAINTY_RESOLVED_SUCCEEDED for event in events):
-        return False
+        return None
     if projection.state.status is not SagaStatus.ACTIVE or projection.state.compensation_requested:
-        return False
+        return None
     if any(step.status not in (SagaStepStatus.PENDING, SagaStepStatus.SUCCEEDED)
            for step in projection.state.steps):
-        return False
+        return None
     schedule = derive_schedule(plan.plan, projection.state)
-    return bool(schedule.ready and schedule.succeeded)
+    return schedule if schedule.ready and schedule.succeeded else None
 
 
 def _journal_without_recovery_pairs(
@@ -436,7 +438,7 @@ def _historical_recovery_journal(events, plan):
                 prefix = project_activity_journal(plan.plan, activity_journal_events(base_events))
             except (SagaJournalError, SagaStateError):
                 return None
-            if not _settled_activity_boundary(plan, base_events, prefix):
+            if _settled_activity_schedule(plan, base_events, prefix) is None:
                 return None
         has_prior_recovery = True
         prior_replacement = recovery.replacement_fence
