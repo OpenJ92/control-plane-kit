@@ -125,8 +125,10 @@ class PostgresWorkspaceLeaseRenewalDecisionTests(ManagedApplicationFixture):
                                 "lease_expires_at='2000-01-02' WHERE request_id=%s", (self.request_id,))
         before_change = fresh.preview(actor, run_id=self.run_id)
         self.assertTrue(before_change["eligible"])
-        self.connection.execute("UPDATE cpk_workspaces SET desired_graph_revision = desired_graph_revision + 1 "
-                                "WHERE workspace_id=%s", (workspace,))
+        changed_revision, = self.connection.execute("UPDATE cpk_workspaces SET desired_graph_revision = "
+            "desired_graph_revision + 1 WHERE workspace_id=%s RETURNING desired_graph_revision", (workspace,)).fetchone()
+        self.addCleanup(self.connection.execute, "UPDATE cpk_workspaces SET desired_graph_revision=%s "
+                        "WHERE workspace_id=%s", (changed_revision - 1, workspace))
         with self.assertRaises(RunLifecycleConflict):
             fresh.confirm(actor, run_id=self.run_id, proposal_fingerprint=before_change["proposal_fingerprint"],
                           idempotency_key="stale-desired-selection")
@@ -136,6 +138,8 @@ class PostgresWorkspaceLeaseRenewalDecisionTests(ManagedApplicationFixture):
         # action even when issuer A and issuer B share the same subject ID.
         self.connection.execute("UPDATE cpk_operation_actions SET payload=payload || %s::jsonb WHERE action_id=%s",
                                 ('{"padding":"' + "x" * 17000 + '"}', receipt["action_id"]))
+        self.addCleanup(self.connection.execute, "UPDATE cpk_operation_actions SET payload=payload-'padding' "
+                        "WHERE action_id=%s", (receipt["action_id"],))
         with self.assertRaises(RunLifecycleNotFound) as foreign:
             fresh.receipt(other_actor, **locator)
         with self.assertRaises(RunLifecycleNotFound) as unknown:
