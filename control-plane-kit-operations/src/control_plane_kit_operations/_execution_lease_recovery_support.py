@@ -352,6 +352,10 @@ def _settled_activity_boundary(plan, events, projection):
     lifecycle = tuple(event.kind for event in events if event.kind not in EVENT_KIND_TO_JOURNAL_KIND)
     if lifecycle != (ActivityEventKind.RUN_OPENED, ActivityEventKind.RUN_STARTED):
         return False
+    # This renewal is supported by direct returns. A recovery decision after an
+    # uncertain effect has its own evidence and cannot stand in for a return.
+    if any(event.kind is ActivityEventKind.STEP_UNCERTAINTY_RESOLVED_SUCCEEDED for event in events):
+        return False
     if projection.state.status is not SagaStatus.ACTIVE or projection.state.compensation_requested:
         return False
     if any(step.status not in (SagaStepStatus.PENDING, SagaStepStatus.SUCCEEDED)

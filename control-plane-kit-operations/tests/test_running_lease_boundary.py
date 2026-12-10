@@ -14,7 +14,7 @@ from control_plane_kit_operations.records import (
 
 
 class RunningLeaseBoundaryTests(unittest.TestCase):
-    def check_history(self, renewal_after_success):
+    def check_history(self, renewal_after_success, *, resolved=False):
         at = "2026-08-15T03:59:10Z"
         first = PlannedActivity(ActivityId("first"), StartRuntime(RuntimeTarget("one")))
         second = PlannedActivity(ActivityId("second"), StartRuntime(RuntimeTarget("two")),
@@ -35,7 +35,10 @@ class RunningLeaseBoundaryTests(unittest.TestCase):
         append(Event.RUN_OPENED)
         append(Event.RUN_STARTED)
         append(Event.STEP_STARTED, activity_id="first")
-        if renewal_after_success:
+        if resolved:
+            append(Event.STEP_UNCERTAIN, activity_id="first")
+            append(Event.STEP_UNCERTAINTY_RESOLVED_SUCCEEDED, activity_id="first")
+        elif renewal_after_success:
             append(Event.STEP_SUCCEEDED, activity_id="first")
         append(Event.RECOVERY_DECISION_RECORDED, recovery=recovery)
         append(Event.REQUEST_CLAIM_RENEWED)
@@ -49,3 +52,7 @@ class RunningLeaseBoundaryTests(unittest.TestCase):
     def test_later_success_cannot_legitimize_an_in_flight_renewal(self):
         with self.assertRaises(RunLifecycleConflict):
             self.check_history(renewal_after_success=False)
+
+    def test_recovery_decision_cannot_substitute_for_direct_success_at_prior_renewal(self):
+        with self.assertRaises(RunLifecycleConflict):
+            self.check_history(renewal_after_success=True, resolved=True)

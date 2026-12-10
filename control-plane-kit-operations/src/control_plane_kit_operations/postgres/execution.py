@@ -102,8 +102,14 @@ class PostgresExecutionStore:
                 SELECT 1 FROM cpk_effect_attempts a WHERE a.run_id = %s AND NOT EXISTS (
                     SELECT 1 FROM settled s WHERE (s.activity_id,s.attempt) = (a.activity_id,a.attempt))
             ) AND NOT EXISTS (
-                SELECT 1 FROM cpk_activity_events e WHERE e.run_id = %s AND e.event_type = 'step_succeeded'
-                  AND NOT EXISTS (SELECT 1 FROM settled s WHERE s.latest_event_id = e.event_id)
+                SELECT 1 FROM cpk_activity_events e WHERE e.run_id = %s AND (
+                    e.event_type = 'step_uncertainty_resolved_succeeded' OR (
+                        e.event_type = 'step_succeeded' AND NOT EXISTS (
+                            SELECT 1 FROM settled s WHERE s.latest_event_id = e.event_id
+                              AND s.activity_id = (e.payload ->> 'activity_id')
+                        )
+                    )
+                )
             ) AND NOT EXISTS (
                 SELECT 1 FROM cpk_execution_command_invocations i WHERE i.run_id = %s
                   AND (i.disposition = 'planned' OR i.outcome IN ('pending','unknown'))
