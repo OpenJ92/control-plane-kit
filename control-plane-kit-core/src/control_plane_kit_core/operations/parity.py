@@ -1074,6 +1074,12 @@ _OPERATOR_READ_PROJECTIONS = (
     ("read.products", "read.products", "list_registered_products", "RegisteredProductsReadResponse"),
     ("read.product-detail", "read.product-detail", "get_registered_product", "RegisteredProductDetailReadResponse"),
     ("read.execution-lease-renewal", "read.execution-lease-renewal", "preview_execution_lease_renewal", "ExecutionLeaseRenewalProposal"),
+    (
+        "read.execution-lease-renewal-receipt",
+        "read.execution-lease-renewal-receipt",
+        "get_execution_lease_renewal_receipt",
+        "ExecutionLeaseRenewalReceipt",
+    ),
     ("read.health-reobservation", "read.health-reobservation", "preview_health_reobservation", "HealthReobservationProposal"),
     ("read.prepared-replacement-handoff", "read.prepared-replacement-handoff", "preview_prepared_replacement_handoff", "PreparedReplacementHandoffProposal"),
     ("read.product-topology-preview", "read.product-topology-preview", "preview_product_topology", "ProductTopologyPreviewResponse"),

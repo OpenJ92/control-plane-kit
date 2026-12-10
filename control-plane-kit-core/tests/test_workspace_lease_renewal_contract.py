@@ -3,8 +3,9 @@ import unittest
 
 from control_plane_kit_core.identity import WorkspaceGrant
 from control_plane_kit_core.operations import (
-    ControlPlaneServiceRole, HttpApiContract, HttpMethod, HttpOperationSafety,
-    McpStreamableHttpContract, operator_command_http_routes, operator_command_parity,
+    ControlPlaneServiceRole, HttpApiContract, HttpAuthScope, HttpMethod, HttpOperationSafety,
+    McpStreamableHttpContract, canonical_operator_read_projection_set,
+    operator_command_http_routes, operator_command_parity,
     operator_read_http_routes, operator_read_projection_parity,
 )
 from control_plane_kit_core.operations.lifecycle import RecoveryScope
@@ -42,3 +43,24 @@ class WorkspaceLeaseRenewalContractTests(unittest.TestCase):
                 if safety is HttpOperationSafety.COMMAND:
                     self.assertEqual(route.auth_scope.value, RecoveryScope.RENEW_CLAIM.value)
                     self.assertIs(route.method, HttpMethod.POST)
+
+    def test_receipt_is_an_exact_workspace_run_action_read(self):
+        operation = "read.execution-lease-renewal-receipt"
+        http = HttpApiContract(operator_read_http_routes())
+        reads = operator_read_projection_parity(http, McpStreamableHttpContract())
+        bindings = [b for b in reads.projections if b.mcp_tool_name == "get_execution_lease_renewal_receipt"]
+        self.assertEqual([b.http_route_id for b in bindings], [operation])
+        route = http.route(operation)
+        self.assertEqual(
+            route.path_template,
+            "/workspaces/{workspace_id}/runs/{run_id}/lease-renewals/{action_id}",
+        )
+        self.assertIs(route.method, HttpMethod.GET)
+        self.assertIs(route.service_role, ControlPlaneServiceRole.READS)
+        self.assertIs(route.auth_scope, HttpAuthScope.READ)
+        self.assertIs(route.safety, HttpOperationSafety.READ_ONLY)
+        self.assertEqual(route.response_schema.name, "ExecutionLeaseRenewalReceipt")
+        projection = canonical_operator_read_projection_set().projection(operation)
+        self.assertTrue(projection.requires_workspace_scope)
+        self.assertFalse(projection.paged)
+        self.assertEqual(projection.policy.value, "authorized-lease-renewal-receipt")

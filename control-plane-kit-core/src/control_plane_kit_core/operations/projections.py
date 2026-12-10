@@ -62,6 +62,7 @@ class ReadProjectionKind(StrEnum):
     REGISTERED_PRODUCTS = "registered-products"
     REGISTERED_PRODUCT_DETAIL = "registered-product-detail"
     EXECUTION_LEASE_RENEWAL = "execution-lease-renewal"
+    EXECUTION_LEASE_RENEWAL_RECEIPT = "execution-lease-renewal-receipt"
     HEALTH_REOBSERVATION = "health-reobservation"
     PREPARED_REPLACEMENT_HANDOFF = "prepared-replacement-handoff"
     PRODUCT_TOPOLOGY_PREVIEW = "product-topology-preview"
@@ -104,6 +105,7 @@ class ReadProjectionPolicy(StrEnum):
     REDACTED_SECRET_PROVIDER = "redacted-secret-provider"
     REDACTED_SECRET_REFERENCE = "redacted-secret-reference"
     REDACTED_DELEGATION_KEY = "redacted-delegation-key"
+    AUTHORIZED_LEASE_RENEWAL_RECEIPT = "authorized-lease-renewal-receipt"
     AUTHORIZED_GENERATION_RECEIPT = "authorized-generation-receipt"
     AUTHORIZED_PROVISION_RECEIPT = "authorized-provision-receipt"
     PUBLIC_GATEWAY_VERIFIER_CONFIGURATION = "public-gateway-verifier-configuration"
@@ -401,6 +403,10 @@ _CANONICAL_PROJECTIONS = (
     _ProjectionDefinition(
         "read.execution-lease-renewal", ReadProjectionKind.EXECUTION_LEASE_RENEWAL,
         "ExecutionLeaseRenewalProposal", ReadProjectionPolicy.REDACTED_HANDOFF_PROPOSAL,
+    ),
+    _ProjectionDefinition(
+        "read.execution-lease-renewal-receipt", ReadProjectionKind.EXECUTION_LEASE_RENEWAL_RECEIPT,
+        "ExecutionLeaseRenewalReceipt", ReadProjectionPolicy.AUTHORIZED_LEASE_RENEWAL_RECEIPT,
     ),
     _ProjectionDefinition("read.health-reobservation", ReadProjectionKind.HEALTH_REOBSERVATION,
         "HealthReobservationProposal", ReadProjectionPolicy.REDACTED_HANDOFF_PROPOSAL),

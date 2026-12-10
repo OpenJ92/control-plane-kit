@@ -507,6 +507,11 @@ def operator_read_http_routes() -> tuple[HttpApiRouteContract, ...]:
                 "RuntimeAuthorityDeliveryDetailReadResponse",
             ),
             ("read.execution-lease-renewal", "/workspaces/{workspace_id}/runs/{run_id}/lease-renewal", "ExecutionLeaseRenewalProposal"),
+            (
+                "read.execution-lease-renewal-receipt",
+                "/workspaces/{workspace_id}/runs/{run_id}/lease-renewals/{action_id}",
+                "ExecutionLeaseRenewalReceipt",
+            ),
             ("read.health-reobservation", "/workspaces/{workspace_id}/health-reobservations/preview", "HealthReobservationProposal"),
             ("read.prepared-replacement-handoff", "/workspaces/{workspace_id}/prepared-replacement-handoffs/preview", "PreparedReplacementHandoffProposal"),
             ("read.products", "/workspaces/{workspace_id}/products", "RegisteredProductsReadResponse"),

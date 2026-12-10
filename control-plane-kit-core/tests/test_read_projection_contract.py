@@ -255,6 +255,14 @@ class ReadProjectionContractTests(unittest.TestCase):
                     False,
                 ),
                 (
+                    "read.execution-lease-renewal-receipt",
+                    ReadProjectionKind.EXECUTION_LEASE_RENEWAL_RECEIPT,
+                    "ExecutionLeaseRenewalReceipt",
+                    ReadProjectionPolicy.AUTHORIZED_LEASE_RENEWAL_RECEIPT,
+                    True,
+                    False,
+                ),
+                (
                     "read.gateway-probe-detail",
                     ReadProjectionKind.GATEWAY_PROBE_DETAIL,
                     "GatewayProbeDetailReadResponse",
