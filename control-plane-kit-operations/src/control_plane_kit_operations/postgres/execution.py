@@ -81,6 +81,48 @@ class PostgresExecutionStore:
     def __init__(self, connection: PostgresConnection) -> None:
         self._connection = connection
 
+    def effects_settled_for_lease_renewal(self, run_id: str) -> bool:
+        """Called under the request and run locks, after validating the journal."""
+        # A late reply to a credential read cannot itself authorize dispatch. It
+        # must belong to the very attempt whose effect and return were recorded.
+        row = self._connection.execute(
+            """
+            WITH settled AS (
+                SELECT a.activity_id, a.attempt, a.original_event_id, a.request_fingerprint,
+                       a.latest_event_id
+                FROM cpk_effect_attempts a
+                JOIN cpk_effect_attempt_outcomes o USING (run_id, activity_id, attempt)
+                WHERE a.run_id = %s AND a.status = 'succeeded' AND o.status = a.status
+                  AND o.request_fingerprint = a.request_fingerprint
+                  AND o.outcome_fingerprint = a.outcome_fingerprint
+                  AND o.original_event_id = a.original_event_id
+                  AND o.direct_event_id = a.latest_event_id
+            )
+            SELECT NOT EXISTS (
+                SELECT 1 FROM cpk_effect_attempts a WHERE a.run_id = %s AND NOT EXISTS (
+                    SELECT 1 FROM settled s WHERE (s.activity_id,s.attempt) = (a.activity_id,a.attempt))
+            ) AND NOT EXISTS (
+                SELECT 1 FROM cpk_activity_events e WHERE e.run_id = %s AND (
+                    e.event_type = 'step_uncertainty_resolved_succeeded' OR (
+                        e.event_type = 'step_succeeded' AND NOT EXISTS (
+                            SELECT 1 FROM settled s WHERE s.latest_event_id = e.event_id
+                              AND s.activity_id = (e.payload ->> 'activity_id')
+                        )
+                    )
+                )
+            ) AND NOT EXISTS (
+                SELECT 1 FROM cpk_execution_command_invocations i WHERE i.run_id = %s
+                  AND (i.disposition = 'planned' OR i.outcome IN ('pending','unknown'))
+                  AND NOT (i.kind = 'secret-resolution' AND i.disposition = 'admitted'
+                           AND EXISTS (SELECT 1 FROM settled s WHERE s.activity_id = i.activity_id
+                               AND s.attempt = i.attempt AND s.original_event_id = i.original_event_id
+                               AND s.request_fingerprint = i.request_fingerprint))
+            )
+            """,
+            (run_id, run_id, run_id, run_id),
+        ).fetchone()
+        return row[0]
+
     def _configuration_request(self, read, request_id, *, for_update=False):
         from .receiver_execution_scopes import _Transport, _REQUEST, _columns, _decode
         if for_update:

@@ -461,8 +461,16 @@ class ExecutionLeaseRecoveryResultTests(unittest.TestCase):
                         replayed=False,
                     )
 
+        # A running checkpoint renewal can outlive the original run. A takeover
+        # or abandonment still requires a failed original.
+        expired = self.result(RecoveryDecisionKind.RENEW_EXPIRED_CLAIM)
+        running = dataclasses.replace(expired.retained_run, status=ActivityRunStatus.RUNNING)
+        done = dataclasses.replace(running, status=ActivityRunStatus.SUCCEEDED, settled_at="settled")
+        self.assertIs(dataclasses.replace(expired, retained_run=running).retained_run, running)
+        self.assertIs(dataclasses.replace(expired, retained_run=done, replayed=True).retained_run, done)
+        self.assert_result_rejected(expired, retained_run=done, replayed=False)
+
         for decision in (
-            RecoveryDecisionKind.RENEW_EXPIRED_CLAIM,
             RecoveryDecisionKind.TAKE_OVER_EXPIRED_CLAIM,
             RecoveryDecisionKind.ABANDON_EXPIRED_CLAIM,
         ):
