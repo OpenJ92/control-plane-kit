@@ -4026,6 +4026,19 @@ class WorkspaceLeaseRenewalRouteTests(unittest.TestCase):
                 self.assert_status(replace(request, principal=operator_principal(
                     scopes=(PolicyScope.INSTANCE_WORKSPACE_READ,))), 503)
 
+    def test_receipt_and_idempotency_key_use_their_own_byte_bounds(self):
+        receipt = replace(self.confirm, route_id="read.execution-lease-renewal-receipt",
+            service_role=ControlPlaneServiceRole.READS,
+            principal=operator_principal(scopes=(PolicyScope.INSTANCE_WORKSPACE_READ,)))
+        for size, expected in ((512, 503), (513, 400)):
+            with self.subTest(action_id_bytes=size):
+                self.assert_status(replace(receipt, payload={"workspace_id": "workspace-a",
+                    "run_id": "run-a", "action_id": "r" * size}), expected)
+        for size, expected in ((200, 503), (201, 400)):
+            with self.subTest(idempotency_key_bytes=size):
+                self.assert_status(replace(self.confirm, payload={**self.confirm.payload,
+                    "idempotency_key": "k" * size}), expected)
+
     def test_closed_envelope_rejects_forged_fields_and_ambiguous_ids(self):
         for request in (
             replace(self.confirm, payload={**self.confirm.payload, "authority": "admin"}),

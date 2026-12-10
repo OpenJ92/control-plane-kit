@@ -2773,10 +2773,10 @@ def _handle_lease_renewal(request, service):
         values = _closed_read_arguments(request)
     try:
         run_id = RunId(values["run_id"]).value
-        for key in ("action_id", "idempotency_key"):
+        for key, max_bytes in (("action_id", 512), ("idempotency_key", 200)):
             if key in values:
                 value = values[key]
-                if type(value) is not str or not value.strip() or len(value.encode()) > 200 or not value.isprintable():
+                if type(value) is not str or not value.strip() or len(value.encode()) > max_bytes or not value.isprintable():
                     raise ValueError
     except ValueError:
         raise CpkServerApplicationError(400, "invalid lease renewal identifier") from None
