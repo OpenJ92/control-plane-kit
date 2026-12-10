@@ -81,6 +81,30 @@ class PostgresReceiptScopeCapacityUpgradeTests(_PreparedRuntimeInvocationFixture
             self.apply()
         self.assertEqual(namespace_state(self.connection), drift)
 
+    def test_session_local_table_cannot_shadow_authorized_schema(self):
+        before = namespace_state(self.connection)
+        table = "cpk_workspace_permission_installation"
+        self.connection.execute(f"CREATE TEMPORARY TABLE {table} AS TABLE {table}")
+        try:
+            for operation in (self.inspect, self.apply):
+                with self.subTest(operation=operation.__name__):
+                    with self.assertRaises(postgres.ReceiptScopeCapacityUpgradeError) as caught:
+                        operation()
+                    self.assertEqual(caught.exception.category, "target-mismatch")
+        finally:
+            self.connection.execute(f"DROP TABLE pg_temp.{table}")
+        self.assertEqual(namespace_state(self.connection), before)
+
+    def test_receipt_without_invocations_or_diagnostic_must_have_valid_authority(self):
+        self.connection.execute(
+            f"INSERT INTO {TABLE} SELECT (jsonb_populate_record(r,%s)).* FROM {TABLE} r LIMIT 1",
+            (Jsonb({"idempotency_key": "standalone", "authority_scopes": ["unknown:scope"], "diagnostic": None}),),
+        )
+        before = namespace_state(self.connection)
+        with self.assertRaises(postgres.ReceiptScopeCapacityUpgradeError):
+            self.apply()
+        self.assertEqual(namespace_state(self.connection), before)
+
     def test_outer_rollback_restores_old_limit_and_history(self):
         before = namespace_state(self.connection)
         with self.connection.transaction(force_rollback=True):
