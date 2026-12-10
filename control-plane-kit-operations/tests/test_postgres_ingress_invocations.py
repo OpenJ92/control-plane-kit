@@ -379,6 +379,8 @@ class PostgresNativeIngressAcceptanceTests(_CurrentCoordinatorPermission, manage
         self.assertEqual(result["coordinator_status"], "progressed")
         self.assertGreater(len(self.rows("cpk_execution_command_invocations")), 0)
         self.assertGreater(len(self.rows("cpk_ingress_invocation_contexts")), 0)
+        from tests.historical_schema_fixture import restore_scope_capacity_predecessor
+        restore_scope_capacity_predecessor(self.connection)
         self.connection.execute("ALTER TABLE cpk_execution_command_receipts DROP COLUMN diagnostic")
         self.assertEqual(catalog_sha256(self.connection), PRE_COMMAND_DIAGNOSTIC_SHA256)
         before_objects, before_rows, _ = namespace_state(self.connection)
@@ -416,6 +418,8 @@ class PostgresNativeIngressAcceptanceTests(_CurrentCoordinatorPermission, manage
         for table in ("cpk_provider_policy_outcome_observations", "cpk_provider_policy_commands"):
             self.assertEqual(self.rows(table), ())
             self.connection.execute(f'DROP TABLE "{table}"')
+        from tests.historical_schema_fixture import restore_scope_capacity_predecessor
+        restore_scope_capacity_predecessor(self.connection)
         self.connection.execute("ALTER TABLE cpk_execution_command_receipts DROP COLUMN diagnostic")
         for constraint in contracts.PRE_PROVIDER_POLICY_COMMAND_SCHEMA_CONTRACT.constraints:
             if constraint.name in ("cpk_delegation_signing_keys_purpose_check", "cpk_secret_use_authorizations_intent_check"):

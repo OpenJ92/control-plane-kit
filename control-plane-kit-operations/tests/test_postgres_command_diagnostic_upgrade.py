@@ -67,7 +67,8 @@ class PostgresCommandDiagnosticUpgradeTests(unittest.TestCase):
         self.assertEqual(before_rows, after_rows)
         self.assertEqual(digest, "47db4dbe188b09d0a60a0bdee0fc678a49d463335e631fd359ca35d7c6091415")
         self.assertEqual(contracts.COMMAND_DIAGNOSTIC_UPGRADE_TARGET_SCHEMA_CONTRACT_SHA256, digest)
-        postgres.install_schema(self.connection)
+        with self.assertRaises(postgres.SchemaInstallationError):
+            postgres.install_schema(self.connection)
 
     def test_command_upgrade_wrong_identity_target_or_source_refuses_without_mutation(self):
         policy, plan = self.policy_and_plan()

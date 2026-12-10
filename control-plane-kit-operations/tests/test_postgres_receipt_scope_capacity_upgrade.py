@@ -7,19 +7,11 @@ from psycopg.types.json import Jsonb
 from control_plane_kit_core.identity import AuthenticatedPrincipal
 from control_plane_kit_core.policies import PolicyScope
 from control_plane_kit_operations import postgres
-from tests.historical_schema_fixture import catalog_sha256, namespace_state
+from tests.historical_schema_fixture import catalog_sha256, namespace_state, restore_scope_capacity_predecessor
 from tests.test_postgres_prepared_runtime_invocations import _PreparedRuntimeInvocationFixture
 
 PREDECESSOR = "47db4dbe188b09d0a60a0bdee0fc678a49d463335e631fd359ca35d7c6091415"
 TABLE = "cpk_execution_command_receipts"
-CHECK = TABLE + "_authority_scopes_check"
-
-
-def restore_scope_capacity_predecessor(connection):
-    # The legacy limit is independently pinned by its complete catalog fingerprint.
-    connection.execute(f"ALTER TABLE {TABLE} DROP CONSTRAINT {CHECK}, ADD CONSTRAINT {CHECK} "
-        "CHECK (jsonb_typeof(authority_scopes) = 'array' AND jsonb_array_length(authority_scopes) >= 1 "
-        "AND jsonb_array_length(authority_scopes) <= 38 AND octet_length(authority_scopes::text) <= 2048)")
 
 
 class PostgresReceiptScopeCapacityUpgradeTests(_PreparedRuntimeInvocationFixture, unittest.TestCase):
