@@ -5,6 +5,7 @@ from hashlib import sha256
 import json
 from pathlib import Path
 
+from control_plane_kit_core.policies import PolicyScope
 from control_plane_kit_operations.postgres.current_schema_contract import CURRENT_POSTGRES_SCHEMA_CONTRACT
 from control_plane_kit_operations.postgres.current_schema_verification import _CURRENT_SCHEMA_CONTRACT_QUERY
 
@@ -71,3 +72,17 @@ def restore_scope_capacity_predecessor(connection):
         "ADD CONSTRAINT cpk_execution_command_receipts_authority_scopes_check "
         "CHECK (jsonb_typeof(authority_scopes) = 'array' AND jsonb_array_length(authority_scopes) >= 1 "
         "AND jsonb_array_length(authority_scopes) <= 38 AND octet_length(authority_scopes::text) <= 2048)")
+
+
+# The worker that produced the archived ingress histories had these 38 scopes.
+HISTORICAL_INGRESS_WORKER_SCOPES = tuple(PolicyScope(value) for value in """
+hub:instance:create hub:instance:read instance:workspace:read instance:workspace:edit plan:request
+plan:approve plan:approve-destructive plan:execute execution:operate runtime-authority:register
+runtime-authority:read runtime-authority:revoke runtime-authority:use runtime-authority-delivery:register
+runtime-authority-delivery:read runtime-authority-delivery:revoke ingress-authority:register
+ingress-authority:read ingress-authority:revoke ingress-authority:use secret-provider:register
+secret-provider:read secret-provider:use secret-provider:revoke secret-material:provision
+delegation-key:generate delegation-key:register delegation-key:read delegation-key:activate
+delegation-key:retire delegation-key:revoke delegation-key:use delegation-key:rotate
+delegation-key:rotate-approve gateway-probe:use node-control:read node-control:apply node-control:execute
+""".split())

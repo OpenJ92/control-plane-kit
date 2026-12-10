@@ -32,7 +32,7 @@ from tests.test_managed_application_chain import ForbiddenRecovery, now
 
 
 class _CurrentCoordinatorPermission:
-    def configure_permissions(self, identity, *, installation):
+    def configure_permissions(self, identity, *, installation, scopes=None):
         self.member = identity
         self.installation = installation
         admin = PrincipalIdentity("coordinator-test", "admin", PrincipalKind.OPERATOR)
@@ -42,7 +42,7 @@ class _CurrentCoordinatorPermission:
             administration_policy=self.admin_policy, clock=now, id_factory=lambda: uuid4().hex)
         self.permissions.initialize(self.admin_context, idempotency_key=IdempotencyKey("initialize"))
         self.permissions.grant(operations.GrantWorkspacePermissions(self.admin_context,
-            "workspace-a", identity, tuple(PolicyScope), 0, IdempotencyKey("grant")))
+            "workspace-a", identity, tuple(PolicyScope) if scopes is None else scopes, 0, IdempotencyKey("grant")))
         self.original = operations.WorkspaceContextResolver(self.unit_of_work,
             installation_id=installation).resolve(AuthenticatedPrincipal(identity), "workspace-a")
         self.capabilities = operations.ManagedRuntimeCapabilityPolicy(installation,

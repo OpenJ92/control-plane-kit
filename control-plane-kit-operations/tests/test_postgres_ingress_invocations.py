@@ -73,9 +73,11 @@ class PostgresNativeIngressAcceptanceTests(_CurrentCoordinatorPermission, manage
             request.claim.fence, IdempotencyKey(command_key), max_effects=max_effects)
         return (await owner.execute_managed(ExecuteManagedActivityRun(execution, self.original))).descriptor()
 
-    async def qualified_ingress_boundary(self, *, connector_configuration=False):
+    async def qualified_ingress_boundary(self, *, connector_configuration=False, worker_scopes=None):
         import control_plane_kit_operations as operations
         from tests.test_postgres_accepted_installation_sources import _TwoIngressRuntime
+        if worker_scopes is not None:
+            self.worker = managed.worker_principal(scopes=worker_scopes)
         if connector_configuration:
             self.connector_artifacts = (managed.ConfigurationArtifact("connector-settings",
                 "/etc/cpk/connector/settings.json", managed.ConfigurationMediaType.JSON, '{"configured":true}'),)
@@ -92,7 +94,7 @@ class PostgresNativeIngressAcceptanceTests(_CurrentCoordinatorPermission, manage
             self.assertEqual(result["coordinator_status"], "progressed", result)
         else:
             self.fail("allocation never became ready")
-        self.configure_permissions(self.worker.identity, installation="coordinator-permission")
+        self.configure_permissions(self.worker.identity, installation="coordinator-permission", scopes=worker_scopes)
         with self.unit_of_work() as uow:
             runtime = uow.stores.runtime_authorities.get_active_for_update(
                 "workspace-a", self.graph.runtimes["docker"].authority_ref)
@@ -374,12 +376,14 @@ class PostgresNativeIngressAcceptanceTests(_CurrentCoordinatorPermission, manage
         from control_plane_kit_operations import postgres
         from control_plane_kit_core.identity import AuthenticatedPrincipal, PrincipalIdentity, PrincipalKind
         from tests.historical_schema_fixture import catalog_sha256, namespace_state, PRE_COMMAND_DIAGNOSTIC_SHA256
-        await self.qualified_ingress_boundary()
+        from tests.historical_schema_fixture import HISTORICAL_INGRESS_WORKER_SCOPES, restore_scope_capacity_predecessor
+        await self.qualified_ingress_boundary(worker_scopes=HISTORICAL_INGRESS_WORKER_SCOPES)
         result = await self.allocate_native(qualified_runtime=True, command_key="retained-allocation")
         self.assertEqual(result["coordinator_status"], "progressed")
         self.assertGreater(len(self.rows("cpk_execution_command_invocations")), 0)
         self.assertGreater(len(self.rows("cpk_ingress_invocation_contexts")), 0)
-        from tests.historical_schema_fixture import restore_scope_capacity_predecessor
+        self.connection.execute("BEGIN")
+        self.addCleanup(self.connection.rollback)
         restore_scope_capacity_predecessor(self.connection)
         self.connection.execute("ALTER TABLE cpk_execution_command_receipts DROP COLUMN diagnostic")
         self.assertEqual(catalog_sha256(self.connection), PRE_COMMAND_DIAGNOSTIC_SHA256)
@@ -406,7 +410,8 @@ class PostgresNativeIngressAcceptanceTests(_CurrentCoordinatorPermission, manage
         from control_plane_kit_core.identity import AuthenticatedPrincipal, PrincipalIdentity, PrincipalKind
         from control_plane_kit_operations.postgres import current_schema_contract as contracts
         from tests.historical_schema_fixture import catalog_sha256, namespace_state, PROVIDER_SOURCE_SHA256, HISTORICAL_TARGET_SHA256
-        await self.qualified_ingress_boundary()
+        from tests.historical_schema_fixture import HISTORICAL_INGRESS_WORKER_SCOPES, restore_scope_capacity_predecessor
+        await self.qualified_ingress_boundary(worker_scopes=HISTORICAL_INGRESS_WORKER_SCOPES)
         result = await self.allocate_native(qualified_runtime=True, command_key="historical-allocation")
         self.assertEqual(result["coordinator_status"], "progressed")
         self.assertGreater(len(self.rows("cpk_execution_command_invocations")), 0)
@@ -418,7 +423,6 @@ class PostgresNativeIngressAcceptanceTests(_CurrentCoordinatorPermission, manage
         for table in ("cpk_provider_policy_outcome_observations", "cpk_provider_policy_commands"):
             self.assertEqual(self.rows(table), ())
             self.connection.execute(f'DROP TABLE "{table}"')
-        from tests.historical_schema_fixture import restore_scope_capacity_predecessor
         restore_scope_capacity_predecessor(self.connection)
         self.connection.execute("ALTER TABLE cpk_execution_command_receipts DROP COLUMN diagnostic")
         for constraint in contracts.PRE_PROVIDER_POLICY_COMMAND_SCHEMA_CONTRACT.constraints:
