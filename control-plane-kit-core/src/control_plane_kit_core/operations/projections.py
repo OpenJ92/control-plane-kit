@@ -61,6 +61,7 @@ class ReadProjectionKind(StrEnum):
     INGRESS_AUTHORITY_DETAIL = "ingress-authority-detail"
     REGISTERED_PRODUCTS = "registered-products"
     REGISTERED_PRODUCT_DETAIL = "registered-product-detail"
+    EXECUTION_LEASE_RENEWAL = "execution-lease-renewal"
     HEALTH_REOBSERVATION = "health-reobservation"
     PREPARED_REPLACEMENT_HANDOFF = "prepared-replacement-handoff"
     PRODUCT_TOPOLOGY_PREVIEW = "product-topology-preview"
@@ -397,6 +398,10 @@ _CANONICAL_PROJECTIONS = (
     ),
     _ProjectionDefinition("read.products", ReadProjectionKind.REGISTERED_PRODUCTS, "RegisteredProductsReadResponse", ReadProjectionPolicy.REDACTED_PRODUCT_DIRECTORY, paged=True, max_page_size=100),
     _ProjectionDefinition("read.product-detail", ReadProjectionKind.REGISTERED_PRODUCT_DETAIL, "RegisteredProductDetailReadResponse", ReadProjectionPolicy.REDACTED_PRODUCT_DIRECTORY),
+    _ProjectionDefinition(
+        "read.execution-lease-renewal", ReadProjectionKind.EXECUTION_LEASE_RENEWAL,
+        "ExecutionLeaseRenewalProposal", ReadProjectionPolicy.REDACTED_HANDOFF_PROPOSAL,
+    ),
     _ProjectionDefinition("read.health-reobservation", ReadProjectionKind.HEALTH_REOBSERVATION,
         "HealthReobservationProposal", ReadProjectionPolicy.REDACTED_HANDOFF_PROPOSAL),
     _ProjectionDefinition("read.prepared-replacement-handoff", ReadProjectionKind.PREPARED_REPLACEMENT_HANDOFF,

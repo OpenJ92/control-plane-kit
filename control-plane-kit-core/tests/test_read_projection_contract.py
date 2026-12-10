@@ -247,6 +247,14 @@ class ReadProjectionContractTests(unittest.TestCase):
                     True,
                 ),
                 (
+                    "read.execution-lease-renewal",
+                    ReadProjectionKind.EXECUTION_LEASE_RENEWAL,
+                    "ExecutionLeaseRenewalProposal",
+                    ReadProjectionPolicy.REDACTED_HANDOFF_PROPOSAL,
+                    True,
+                    False,
+                ),
+                (
                     "read.gateway-probe-detail",
                     ReadProjectionKind.GATEWAY_PROBE_DETAIL,
                     "GatewayProbeDetailReadResponse",
