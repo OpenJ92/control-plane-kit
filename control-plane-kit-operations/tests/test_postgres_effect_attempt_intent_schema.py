@@ -397,7 +397,7 @@ class PostgresEffectAttemptIntentSchemaTests(
         )
         self.assertIn("### `cpk_effect_attempt_intents`", atlas)
         self.assertIn(
-            "sha256=47db4dbe188b09d0a60a0bdee0fc678a49d463335e631fd359ca35d7c6091415",
+            "sha256=1167ec9aa458f205b3eec2397bab1a1fccfceb1173a5836c4dc61c8677bc9031",
             atlas,
         )
         self.assertIn("foreign-keys=197", atlas)

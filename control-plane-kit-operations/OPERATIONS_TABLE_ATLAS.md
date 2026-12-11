@@ -1,6 +1,6 @@
 # CPK Operations Table Atlas
 
-<!-- current-schema-contract: sha256=47db4dbe188b09d0a60a0bdee0fc678a49d463335e631fd359ca35d7c6091415 relations=70 columns=855 constraints=780 indexes=221 foreign-keys=197 -->
+<!-- current-schema-contract: sha256=1167ec9aa458f205b3eec2397bab1a1fccfceb1173a5836c4dc61c8677bc9031 relations=70 columns=855 constraints=780 indexes=221 foreign-keys=197 -->
 
 This atlas explains the durable operational truth owned by CPK. The frozen
 contract header, foreign-key ledger, and dependency graph below are checked

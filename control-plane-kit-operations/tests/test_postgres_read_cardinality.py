@@ -35,7 +35,7 @@ _CATEGORIES = frozenset(
 )
 _CONSUMER_KINDS = frozenset({"production", "test-only"})
 _GENERIC_CONSUMERS = frozenset({"internal", "module", "test", "tests"})
-_MODULE = re.compile(r"^control_plane_kit_operations\.postgres(?:\.[a-z][a-z0-9_]*)+$")
+_MODULE = re.compile(r"^control_plane_kit_operations\.postgres(?:\._?[a-z][a-z0-9_]*)+$")
 _SELECTOR = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*(?:\.[A-Za-z_][A-Za-z0-9_]*)*$")
 
 
@@ -281,8 +281,13 @@ class PostgresReadCardinalityPolicyTests(unittest.TestCase):
             + _row(selector="ExampleStore.second_query")
         )
         self.assertEqual(len(_parse_inventory(valid)), 3)
+        private = "control_plane_kit_operations.postgres._example"
+        self.assertEqual(_parse_inventory("version = 1\n" + _row(module=private))[0]["module"], private)
 
         invalid = (
+            "version = 1\n" + _row(module="control_plane_kit_operations.postgres._"),
+            "version = 1\n" + _row(module="control_plane_kit_operations.postgres.__example"),
+            "version = 1\n" + _row(module="control_plane_kit_operations.postgres._1example"),
             valid.replace("version = 1", "version = true", 1),
             valid.replace('category = "internal-complete"', 'category = "unknown"', 1),
             valid.replace('category = "internal-complete"', "category = []", 1),

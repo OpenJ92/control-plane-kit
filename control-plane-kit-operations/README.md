@@ -222,6 +222,32 @@ that schema only when CPK's owned namespace is object-free. An already-current
 namespace is verified without mutation. Any other owned state fails with a
 bounded reset-required error; CPK does not infer or execute a repair.
 
+A database with the preceding 38-scope execution-receipt constraint has an
+explicit upgrade path to 39. An installation administrator binds the database
+name, schema and installation ID in a `ReceiptScopeCapacityUpgradePolicy`.
+Inspect the plan on an idle connection and apply it under that same policy.
+
+```python
+from control_plane_kit_operations import postgres
+
+policy = postgres.ReceiptScopeCapacityUpgradePolicy(
+    installation_id, database_name, schema_name, (administrator.identity,)
+)
+plan = policy.plan(administrator)
+authority = dict(principal=administrator, administration_policy=policy)
+inspection = postgres.inspect_receipt_scope_capacity_upgrade(connection, plan, **authority)
+# Once the operator approves this exact plan
+result = postgres.upgrade_receipt_scope_capacity(connection, plan, **authority)
+```
+
+The migration checks the enrolled installation when present, verifies the saved
+receipts and changes one database constraint in a transaction. Existing scope
+sets and intent fingerprints retain their original values. On an already
+upgraded database, `result.replayed` is true. Within a caller-owned transaction,
+`result.provisional` remains true until the caller commits. If transaction exit
+is uncertain, inspect the same plan using a fresh connection. A backup made
+before the upgrade supports restoration of the earlier catalog.
+
 The current secret-use authorization constraint includes Core's existing
 `secrets.custody-root-key` and `secrets.provider-credentials-document` intents.
 Namespaces created with the earlier narrower constraint are noncurrent even

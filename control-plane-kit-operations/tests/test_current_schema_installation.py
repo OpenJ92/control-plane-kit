@@ -151,10 +151,10 @@ _FORBIDDEN_SCHEMA_NAMES = frozenset(
     }
 )
 _CURRENT_CONTRACT_SHA256 = (
-    "47db4dbe188b09d0a60a0bdee0fc678a49d463335e631fd359ca35d7c6091415"
+    "1167ec9aa458f205b3eec2397bab1a1fccfceb1173a5836c4dc61c8677bc9031"
 )
 _CURRENT_SCHEMA_SQL_SHA256 = (
-    "b7df1c402554fdb1991742a9a2f62812f30a292881c73701fdd5ced29048c4f5"
+    "ae0b7343ac0ef1db310e674ee8a4a7f15b91ef416d667cf7692aa78113a6f119"
 )
 _CONTRACT_DOMAIN = "control-plane-kit.operations.postgres.current-schema"
 _CONTRACT_FORMAT_VERSION = 1
@@ -564,11 +564,12 @@ class CurrentSchemaStaticLawTests(unittest.TestCase):
             constraints["cpk_execution_command_receipts_shape_check"].check_expression,
         )
         self.assertIn(
-            f"jsonb_array_length(authority_scopes) <= {len(PolicyScope)})",
+            "jsonb_array_length(authority_scopes) <= 39)",
             constraints[
                 "cpk_execution_command_receipts_authority_scopes_check"
             ].check_expression,
         )
+        self.assertLessEqual(len(PolicyScope), 39)
         self.assertNotIn(
             "jsonb_array_length(authority_scopes) <= 16",
             constraints[
