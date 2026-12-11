@@ -5,6 +5,7 @@ from hashlib import sha256
 import json
 from pathlib import Path
 
+from control_plane_kit_core.policies import PolicyScope
 from control_plane_kit_operations.postgres.current_schema_contract import CURRENT_POSTGRES_SCHEMA_CONTRACT
 from control_plane_kit_operations.postgres.current_schema_verification import _CURRENT_SCHEMA_CONTRACT_QUERY
 
@@ -13,7 +14,7 @@ WORKSPACE_SOURCE_SHA256 = "c8cc42059c06c898275ba19aa2a6bf8df3d0e93474bb23340bab7
 PROVIDER_SOURCE_SHA256 = "7505500ae7c663a3cc1265a16fc19abc103c45284e38a2ab297a13cdf276e061"
 HISTORICAL_TARGET_SHA256 = "7288fee837b51ffd6e470ed33395159aa143804665e7e9aac0f219cc57fb43de"
 PRE_COMMAND_DIAGNOSTIC_SHA256 = "75b6b900f70a170376c1133af7a066df11b27a147c29075230c26a94ab219d25"
-FRESH_CURRENT_SHA256 = "47db4dbe188b09d0a60a0bdee0fc678a49d463335e631fd359ca35d7c6091415"
+FRESH_CURRENT_SHA256 = "1167ec9aa458f205b3eec2397bab1a1fccfceb1173a5836c4dc61c8677bc9031"
 
 
 def historical_sql(name):
@@ -62,3 +63,26 @@ def namespace_state(connection):
         f'SELECT to_jsonb(retained) FROM "{name}" AS retained ORDER BY to_jsonb(retained)::text'
     ).fetchall() for name, kind, _ in objects if kind == "r"}
     return objects, rows, catalog_sha256(connection)
+
+
+def restore_scope_capacity_predecessor(connection):
+    # The legacy limit is independently pinned by its complete catalog fingerprint.
+    connection.execute("ALTER TABLE cpk_execution_command_receipts "
+        "DROP CONSTRAINT cpk_execution_command_receipts_authority_scopes_check, "
+        "ADD CONSTRAINT cpk_execution_command_receipts_authority_scopes_check "
+        "CHECK (jsonb_typeof(authority_scopes) = 'array' AND jsonb_array_length(authority_scopes) >= 1 "
+        "AND jsonb_array_length(authority_scopes) <= 38 AND octet_length(authority_scopes::text) <= 2048)")
+
+
+# The worker that produced the archived ingress histories had these 38 scopes.
+HISTORICAL_INGRESS_WORKER_SCOPES = tuple(PolicyScope(value) for value in """
+hub:instance:create hub:instance:read instance:workspace:read instance:workspace:edit plan:request
+plan:approve plan:approve-destructive plan:execute execution:operate runtime-authority:register
+runtime-authority:read runtime-authority:revoke runtime-authority:use runtime-authority-delivery:register
+runtime-authority-delivery:read runtime-authority-delivery:revoke ingress-authority:register
+ingress-authority:read ingress-authority:revoke ingress-authority:use secret-provider:register
+secret-provider:read secret-provider:use secret-provider:revoke secret-material:provision
+delegation-key:generate delegation-key:register delegation-key:read delegation-key:activate
+delegation-key:retire delegation-key:revoke delegation-key:use delegation-key:rotate
+delegation-key:rotate-approve gateway-probe:use node-control:read node-control:apply node-control:execute
+""".split())
