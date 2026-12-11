@@ -879,12 +879,20 @@ consumer_kind = "production"
 consumer = "Authorized provider-policy schema transition recognizes only the accepted predecessor or exact final relation set before locked verification"
 
 [[read]]
-module = "control_plane_kit_operations.postgres.command_diagnostic_upgrade"
+module = "control_plane_kit_operations.postgres._receipt_schema_transition"
 selector = "_timeouts"
 category = "fixed-cardinality"
 sql = "pg_settings restricted to two unique names: lock_timeout and statement_timeout"
 consumer_kind = "production"
-consumer = "Explicit diagnostic upgrade preserves caller timeouts and establishes bounded waits before acquiring locks"
+consumer = "Receipt upgrade and inspection read the caller's timeout settings to bound lock and statement waits"
+
+[[read]]
+module = "control_plane_kit_operations.postgres.receipt_scope_capacity_upgrade"
+selector = "_validate"
+category = "exact-verifier"
+sql = "Strict (run_id, idempotency_key) keyset order with LIMIT 32 until the final short page"
+consumer_kind = "production"
+consumer = "Receipt scope capacity upgrade and inspection verify the recorded permissions and intent fingerprint of every execution command receipt"
 
 [[read]]
 module = "control_plane_kit_operations.postgres.execution"
