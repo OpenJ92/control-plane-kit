@@ -30,6 +30,7 @@ class PolicyScope(StrEnum):
     PLAN_APPROVE = "plan:approve"
     PLAN_APPROVE_DESTRUCTIVE = "plan:approve-destructive"
     PLAN_EXECUTE = "plan:execute"
+    RECOVERY_RENEW_CLAIM = "recovery:renew-claim"
     EXECUTION_OPERATE = "execution:operate"
     RUNTIME_AUTHORITY_REGISTER = "runtime-authority:register"
     RUNTIME_AUTHORITY_READ = "runtime-authority:read"

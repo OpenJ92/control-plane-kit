@@ -107,6 +107,18 @@ class AdapterParityContractTests(unittest.TestCase):
                     "DesiredTopologyDraftsReadResponse",
                 ),
                 (
+                    "read.execution-lease-renewal",
+                    "read.execution-lease-renewal",
+                    "preview_execution_lease_renewal",
+                    "ExecutionLeaseRenewalProposal",
+                ),
+                (
+                    "read.execution-lease-renewal-receipt",
+                    "read.execution-lease-renewal-receipt",
+                    "get_execution_lease_renewal_receipt",
+                    "ExecutionLeaseRenewalReceipt",
+                ),
+                (
                     "read.gateway-probe-detail",
                     "read.gateway-probe-detail",
                     "get_gateway_probe_detail",

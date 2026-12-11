@@ -29,6 +29,7 @@ class HttpAuthScope(StrEnum):
     READ = "read"
     PLAN_WRITE = "plan:write"
     APPROVAL_DECIDE = "approval:decide"
+    RECOVERY_RENEW_CLAIM = "recovery:renew-claim"
     EXECUTION_RUN = "execution:run"
     ADMIN = "admin"
 
@@ -504,6 +505,12 @@ def operator_read_http_routes() -> tuple[HttpApiRouteContract, ...]:
                 "read.runtime-authority-delivery-detail",
                 "/workspaces/{workspace_id}/runtime-authority-deliveries/{authority_ref}",
                 "RuntimeAuthorityDeliveryDetailReadResponse",
+            ),
+            ("read.execution-lease-renewal", "/workspaces/{workspace_id}/runs/{run_id}/lease-renewal", "ExecutionLeaseRenewalProposal"),
+            (
+                "read.execution-lease-renewal-receipt",
+                "/workspaces/{workspace_id}/runs/{run_id}/lease-renewals/{action_id}",
+                "ExecutionLeaseRenewalReceipt",
             ),
             ("read.health-reobservation", "/workspaces/{workspace_id}/health-reobservations/preview", "HealthReobservationProposal"),
             ("read.prepared-replacement-handoff", "/workspaces/{workspace_id}/prepared-replacement-handoffs/preview", "PreparedReplacementHandoffProposal"),
@@ -1039,6 +1046,15 @@ def operator_command_http_routes() -> tuple[HttpApiRouteContract, ...]:
                 HttpOperationSafety.COMMAND,
                 "AdvanceCurrentGraphRequest",
                 "CurrentGraphAdvancementResult",
+            ),
+            (
+                "command.execution-lease-renewal.confirm",
+                "/workspaces/{workspace_id}/runs/{run_id}/lease-renewal/confirm",
+                ControlPlaneServiceRole.RECOVERY,
+                HttpAuthScope.RECOVERY_RENEW_CLAIM,
+                HttpOperationSafety.COMMAND,
+                "ConfirmExecutionLeaseRenewal",
+                "ExecutionLeaseRenewalReceipt",
             ),
             (
                 "command.recovery.decide",
