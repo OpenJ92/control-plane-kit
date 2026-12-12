@@ -13073,14 +13073,18 @@
       ],
       "destination": "control_plane_kit_operations.execution_lease_recovery",
       "internal_dependencies": [
+        "control_plane_kit_core.identity",
         "control_plane_kit_core.operations",
+        "control_plane_kit_core.operations.lifecycle",
         "control_plane_kit_operations.execution_leases",
         "control_plane_kit_operations.lifecycle",
         "control_plane_kit_operations.records",
-        "control_plane_kit_operations.workflows"
+        "control_plane_kit_operations.workflows",
+        "control_plane_kit_operations.workspace_permissions"
       ],
       "known_package_consumers": [
-        "control_plane_kit_operations"
+        "control_plane_kit_operations",
+        "control_plane_kit_operations.execution_lease_recovery_interpreter"
       ],
       "migration_prerequisites": [],
       "module": "control_plane_kit_operations.execution_lease_recovery",
@@ -13179,15 +13183,22 @@
       ],
       "destination": "control_plane_kit_operations.execution_lease_recovery_interpreter",
       "internal_dependencies": [
+        "control_plane_kit_core.identity",
+        "control_plane_kit_core.operations",
         "control_plane_kit_core.operations.lifecycle",
+        "control_plane_kit_core.planning",
+        "control_plane_kit_core.policies",
         "control_plane_kit_operations._execution_lease_recovery_support",
         "control_plane_kit_operations.execution_lease_recovery",
         "control_plane_kit_operations.execution_leases",
         "control_plane_kit_operations.lifecycle",
-        "control_plane_kit_operations.records"
+        "control_plane_kit_operations.records",
+        "control_plane_kit_operations.workflows",
+        "control_plane_kit_operations.workspace_permissions"
       ],
       "known_package_consumers": [
-        "control_plane_kit_operations"
+        "control_plane_kit_operations",
+        "control_plane_kit_operations.cpk_server"
       ],
       "migration_prerequisites": [],
       "module": "control_plane_kit_operations.execution_lease_recovery_interpreter",
@@ -13197,7 +13208,8 @@
       "owner": "operation",
       "protecting_tests": [
         "tests/test_postgres_execution_lease_recovery_eligibility_errors.py",
-        "tests/test_postgres_execution_lease_recovery_first_replay.py"
+        "tests/test_postgres_execution_lease_recovery_first_replay.py",
+        "tests/test_postgres_workspace_lease_renewal.py"
       ],
       "role": "durable-control-plane-operation",
       "semantic_roles": [

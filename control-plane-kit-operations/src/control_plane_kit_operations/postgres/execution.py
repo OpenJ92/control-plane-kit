@@ -1144,21 +1144,25 @@ class PostgresExecutionStore:
         )
         return record
 
-    def get_run(self, run_id: str) -> ActivityRunRecord:
+    def get_run(self, run_id: str, *, workspace_id: str | None = None) -> ActivityRunRecord:
         from .configuration_cleanup_phase_read_bounds import _phase_context
         _phase_context(self._connection)
         _require_run_id(run_id)
+        where, params = "run_id=%s", (run_id,)
+        if workspace_id is not None:
+            where += (" AND EXISTS (SELECT 1 FROM cpk_execution_requests q "
+                      "WHERE q.request_id=cpk_activity_runs.request_id AND q.workspace_id=%s)")
+            params += (workspace_id,)
         from .configuration_evidence import _active_read
         if (read := _active_read(self._connection)) is not None:
-            return self._configuration_run(read, "run_id=%s", (run_id,))
+            return self._configuration_run(read, where, params)
         row = self._connection.execute(
             """
             SELECT run_id, plan_id, request_id, attempt, prior_run_id, status,
                    created_at, started_at, settled_at, metadata
             FROM cpk_activity_runs
-            WHERE run_id = %s
-            """,
-            (run_id,),
+            WHERE """ + where,
+            params,
         ).fetchone()
         if row is None:
             raise KeyError(f"missing activity run {run_id!r}")

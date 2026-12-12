@@ -3978,5 +3978,78 @@ MCowBQYDK2VwAyEAbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb=
         self.assertEqual(raised.exception.status, 501)
 
 
+class WorkspaceLeaseRenewalRouteTests(unittest.TestCase):
+    """Check route authority and argument framing before any durable access."""
+
+    def setUp(self):
+        services = cpk_server_services(
+            unit_of_work_factory=self.unexpected_store,
+            planning=None, approval=None, admission=None, lifecycle=None, execution=None,
+        )
+        self.app = CpkServerOperationsApplication(services)
+        self.confirm = RouteRequest(
+            "mcp", "command.execution-lease-renewal.confirm", ControlPlaneServiceRole.RECOVERY,
+            {}, {"workspace_id": "workspace-a", "run_id": "run-a",
+                 "proposal_fingerprint": "a" * 64, "idempotency_key": "decision-a"},
+            operator_principal(scopes=(PolicyScope.RECOVERY_RENEW_CLAIM,)),
+        )
+
+    def unexpected_store(self):
+        self.fail("a refused request reached the database")
+
+    def assert_status(self, request, status):
+        with self.assertRaises(CpkServerApplicationError) as raised:
+            self.app.handle(request)
+        self.assertEqual(raised.exception.status, status)
+
+    def test_execution_permission_cannot_confirm_and_workers_cannot_confirm(self):
+        for principal in (
+            operator_principal(scopes=(PolicyScope.EXECUTION_OPERATE,)),
+            worker_principal(scopes=(PolicyScope.RECOVERY_RENEW_CLAIM,)),
+            operator_principal(workspace_ids=("workspace-b",)),
+        ):
+            with self.subTest(principal=principal.identity.kind):
+                self.assert_status(replace(self.confirm, principal=principal), 403)
+
+    def test_disabled_installation_cannot_confirm(self):
+        self.assert_status(self.confirm, 503)
+
+    def test_preview_and_receipt_require_workspace_read(self):
+        for route_id, extra in (
+            ("read.execution-lease-renewal", {}),
+            ("read.execution-lease-renewal-receipt", {"action_id": "action-a"}),
+        ):
+            request = replace(self.confirm, route_id=route_id, service_role=ControlPlaneServiceRole.READS,
+                payload={"workspace_id": "workspace-a", "run_id": "run-a", **extra})
+            with self.subTest(route=route_id):
+                self.assert_status(request, 403)
+                self.assert_status(replace(request, principal=operator_principal(
+                    scopes=(PolicyScope.INSTANCE_WORKSPACE_READ,))), 503)
+
+    def test_receipt_and_idempotency_key_use_their_own_byte_bounds(self):
+        receipt = replace(self.confirm, route_id="read.execution-lease-renewal-receipt",
+            service_role=ControlPlaneServiceRole.READS,
+            principal=operator_principal(scopes=(PolicyScope.INSTANCE_WORKSPACE_READ,)))
+        for size, expected in ((512, 503), (513, 400)):
+            with self.subTest(action_id_bytes=size):
+                self.assert_status(replace(receipt, payload={"workspace_id": "workspace-a",
+                    "run_id": "run-a", "action_id": "r" * size}), expected)
+        for size, expected in ((200, 503), (201, 400)):
+            with self.subTest(idempotency_key_bytes=size):
+                self.assert_status(replace(self.confirm, payload={**self.confirm.payload,
+                    "idempotency_key": "k" * size}), expected)
+
+    def test_closed_envelope_rejects_forged_fields_and_ambiguous_ids(self):
+        for request in (
+            replace(self.confirm, payload={**self.confirm.payload, "authority": "admin"}),
+            replace(self.confirm, payload={**self.confirm.payload, "lease_duration_seconds": 3600}),
+            replace(self.confirm, payload={**self.confirm.payload, "proposal_fingerprint": "invalid"}),
+            replace(self.confirm, surface="http", path_parameters={"workspace_id": "workspace-a",
+                "run_id": "run-b"}),
+        ):
+            with self.subTest(surface=request.surface, names=tuple(request.payload)):
+                self.assert_status(request, 400)
+
+
 if __name__ == "__main__":
     unittest.main()

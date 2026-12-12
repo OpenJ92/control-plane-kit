@@ -36,6 +36,7 @@ class PolicyDecisionTests(unittest.TestCase):
             "plan:approve",
             "plan:approve-destructive",
             "plan:execute",
+            "recovery:renew-claim",
             "execution:operate",
             "runtime-authority:register",
             "runtime-authority:read",

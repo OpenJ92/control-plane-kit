@@ -8,6 +8,7 @@ import unittest
 
 CONTRACT_PATH = Path(__file__).resolve().parents[1] / "session-command-serialization.json"
 SOURCE_ROOT = Path(__file__).resolve().parents[1] / "src" / "control_plane_kit_operations"
+RECOVERY_SOURCE = SOURCE_ROOT / "execution_lease_recovery_interpreter.py"
 EXPECTED_ROLES = (
     "command-identity",
     "session-lifecycle",
@@ -78,10 +79,18 @@ class SessionCommandSerializationContractTests(unittest.TestCase):
         expected = {item["writer"] for item in self.contract["command_roles"]}
 
         self.assertEqual(_operation_action_writers(), expected)
+        recovery = next(item for item in self.contract["command_roles"]
+                        if item["command"] == "record-recovery-decision")
+        self.assertCountEqual(recovery["entrypoints"], ("execute", "confirm"))
+        self.assertCountEqual(_recovery_write_paths(), recovery["entrypoints"])
 
     def test_every_existing_session_writer_acquires_locks_in_contract_order(self) -> None:
-        writers = _writer_call_sequences()
+        for item, entrypoint, calls in self._session_writer_paths():
+            with self.subTest(command=item["command"], entrypoint=entrypoint):
+                self._assert_lock_order(item["command"], calls)
 
+    def _session_writer_paths(self):
+        writers = _writer_call_sequences()
         for item in self.contract["command_roles"]:
             if item["command"] == "start-operation-session":
                 continue
@@ -90,38 +99,52 @@ class SessionCommandSerializationContractTests(unittest.TestCase):
                 writers,
                 f"missing declared session writer {item['writer']}",
             )
-            calls = writers[item["writer"]]
-            with self.subTest(command=item["command"]):
-                # Publication consumes a same-transaction prepared key/guard;
-                # its real PostgreSQL composition is covered by lifecycle locks.
-                identity = calls.index(
-                    "require" if item["command"] == "publish-desired-realized-projection"
-                    else "lock_action_idempotency"
-                )
-                session = calls.index("get_session_for_update")
-                if item["command"] in {
-                    "record-recovery-decision",
-                    "retry-failed-activity-run",
-                }:
-                    observation = calls.index(
-                        "observe_request_lease_for_update"
-                    )
-                    event_ordinal = calls.index("next_event_ordinal")
-                    self.assertLess(session, observation)
-                    self.assertLess(observation, event_ordinal)
-                ordinal = calls.index("next_action_ordinal")
-                if item["command"] in {"approve-prepared-replacement-handoff", "approve-health-reobservation"}:
-                    self.assertLess(session, calls.index("observe_request_lease_for_update"))
-                    self.assertLess(calls.index("observe_request_lease_for_update"),
-                                    calls.index("_rotate_request_claim"))
-                    self.assertLess(calls.index("_rotate_request_claim"), ordinal)
-                self.assertLess(identity, session)
-                self.assertLess(session, ordinal)
-                if item["command"] in {
-                    "record-recovery-decision",
-                    "retry-failed-activity-run",
-                }:
-                    self.assertLess(event_ordinal, ordinal)
+            if item["command"] == "record-recovery-decision":
+                paths = _recovery_write_paths()
+                for entrypoint in item["entrypoints"]:
+                    yield item, entrypoint, paths[entrypoint]
+            else:
+                yield item, item["service"], writers[item["writer"]]
+
+    def _assert_lock_order(self, command, calls):
+        # Publication consumes a same-transaction prepared key/guard;
+        # its real PostgreSQL composition is covered by lifecycle locks.
+        identity = calls.index("require" if command == "publish-desired-realized-projection"
+                               else "lock_action_idempotency")
+        session = calls.index("get_session_for_update")
+        ordinal = calls.index("next_action_ordinal")
+        self.assertLess(identity, session)
+        self.assertLess(session, ordinal)
+        if command in {"record-recovery-decision", "retry-failed-activity-run"}:
+            observation = calls.index("observe_request_lease_for_update")
+            event_ordinal = calls.index("next_event_ordinal")
+            self.assertLess(session, observation)
+            self.assertLess(observation, event_ordinal)
+            self.assertLess(event_ordinal, ordinal)
+        if command == "record-recovery-decision":
+            self.assertEqual(calls.count("add_action"), 1)
+            self.assertLess(ordinal, calls.index("add_action"))
+        if command in {"approve-prepared-replacement-handoff", "approve-health-reobservation"}:
+            observation = calls.index("observe_request_lease_for_update")
+            rotation = calls.index("_rotate_request_claim")
+            self.assertLess(session, observation)
+            self.assertLess(observation, rotation)
+            self.assertLess(rotation, ordinal)
+
+    def test_recovery_requires_the_lock_and_checkpoint_on_each_path(self):
+        source = RECOVERY_SOURCE.read_text(encoding="utf-8")
+        for entrypoint, original, replacement in (
+            ("execute", "history.lock_action_idempotency(", "history.no_lock("),
+            ("confirm", "checkpoint = _workspace_checkpoint(", "checkpoint = other._workspace_checkpoint("),
+        ):
+            with self.subTest(entrypoint=entrypoint):
+                before, method, rest = source.partition(f"def {entrypoint}(")
+                changed = before + method + rest.replace(original, replacement, 1)
+                paths = _recovery_write_paths(changed)
+                with self.assertRaises((AssertionError, ValueError)):
+                    self._assert_lock_order("record-recovery-decision", paths[entrypoint])
+                other = "confirm" if entrypoint == "execute" else "execute"
+                self._assert_lock_order("record-recovery-decision", paths[other])
 
     def test_rotation_projection_locks_workspace_before_rotation_truth(self) -> None:
         source = (
@@ -190,6 +213,43 @@ class SessionCommandSerializationContractTests(unittest.TestCase):
         )
         for law in laws.values():
             self.assertTrue(law)
+
+
+def _recovery_write_paths(source: str | None = None) -> dict[str, tuple[str, ...]]:
+    """Expand only the fresh decision path at each actual helper call site."""
+    tree = ast.parse(source if source is not None else RECOVERY_SOURCE.read_text(encoding="utf-8"))
+    owner = next(node for node in tree.body if isinstance(node, ast.ClassDef)
+                 and node.name == "ExecutionLeaseRecoveryCommandService")
+    methods = {node.name: node for node in owner.body if isinstance(node, ast.FunctionDef)}
+    functions = {node.name: node for node in tree.body if isinstance(node, ast.FunctionDef)}
+    helpers = {name: functions[name] for name in ("_workspace_checkpoint", "_inspect_claim")}
+    helpers["self._record"] = methods["_record"]
+
+    def expand(body):
+        for statement in body:
+            # A lock in the replay branch cannot authorize a fresh write.
+            if isinstance(statement, ast.If):
+                value = statement.test
+            elif isinstance(statement, (ast.Expr, ast.Assign)):
+                value = statement.value
+            else:
+                continue
+            for call in (node for node in ast.walk(value) if isinstance(node, ast.Call)):
+                target = ast.unparse(call.func)
+                if target in helpers:
+                    yield from expand(helpers[target].body)
+                else:
+                    yield _call_name(call)
+
+    paths = {}
+    for name, method in methods.items():
+        if any(isinstance(node, ast.Call) and ast.unparse(node.func) == "self._record"
+               for node in ast.walk(method)):
+            transaction, = (stmt for stmt in method.body if isinstance(stmt, ast.With)
+                            and ast.unparse(stmt.items[0].context_expr) == "self._unit_of_work_factory()")
+            paths[name] = tuple(expand(transaction.body))
+    return paths
+
 
 def _operation_action_writers() -> set[str]:
     return set(_writer_call_sequences())

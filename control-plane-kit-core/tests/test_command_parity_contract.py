@@ -225,6 +225,14 @@ class CommandParityContractTests(unittest.TestCase):
                     ApprovalPolicy.NOT_REQUIRED,
                 ),
                 (
+                    "execution-lease-renewal.confirm",
+                    "command.execution-lease-renewal.confirm",
+                    "confirm_execution_lease_renewal",
+                    ControlPlaneServiceRole.RECOVERY,
+                    CommandIdempotencyPolicy.REQUIRED,
+                    ApprovalPolicy.REQUIRES_CURRENT_APPROVAL,
+                ),
+                (
                     "gateway-probe.request",
                     "command.gateway-probe.request",
                     "request_gateway_probe",

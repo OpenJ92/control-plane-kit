@@ -190,10 +190,11 @@
     {
       "command": "record-recovery-decision",
       "service": "ExecutionLeaseRecoveryCommandService.execute",
-      "writer": "execution_lease_recovery_interpreter.py:ExecutionLeaseRecoveryCommandService.execute",
+      "entrypoints": ["execute", "confirm"],
+      "writer": "execution_lease_recovery_interpreter.py:ExecutionLeaseRecoveryCommandService._record",
       "source": "execution_lease_recovery_interpreter.py",
       "roles": ["command-identity", "session-lifecycle", "dependent-truth", "action-ordinal"],
-      "session_rule": "requires OPEN after lock; immutable request linkage may locate the session before locking"
+      "session_rule": "Both execute and workspace confirm serialize the action identity before checking the claim. Fresh decisions require OPEN under the session lock before observing the lease and allocating event and action ordinals in the shared writer. Replay does not append another action."
     },
     {
       "command": "retire-competing-execution",
