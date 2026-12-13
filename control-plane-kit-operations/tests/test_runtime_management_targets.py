@@ -266,3 +266,52 @@ class RuntimeManagementTargetTests(unittest.TestCase):
         ):
             with self.subTest(kind=tuple(type(value).__name__ for value in args)):
                 self.refuse(project, error, *args)
+
+
+class CurrentReceiverSelectionTests(unittest.TestCase):
+    """The deployed receiver comes from Current even while a new one is Desired."""
+
+    def setUp(self):
+        from tests.health_receiver_trust_fixture import context
+        from control_plane_kit_operations.records import (
+            RealizedGraphProjectionKind, RealizedGraphProjectionRecord, WorkspaceRecord,
+        )
+        self.workspace = WorkspaceRecord("workspace-a", "demo",
+            current_graph_id="a", current_realized_projection_id="projection-a",
+            desired_graph_id="b", desired_realized_projection_id="projection-b")
+        self.projections = {}
+        for revision, receiver_id in (("a", "a" * 32), ("b", "c" * 32)):
+            values, _, _ = context(self, receiver=True,
+                changes={"workload": {"receiver_id": receiver_id}})
+            projection = RealizedGraphProjectionRecord.from_graph(
+                projection_id="projection-" + revision, workspace_id="workspace-a",
+                source_authored_graph_id=revision, projection_kind=RealizedGraphProjectionKind.IDENTITY,
+                projection_key="identity", graph=values[3].graph, created_by="test",
+                created_at="2026-01-01T00:00:00Z")
+            self.projections[projection.projection_id] = projection
+
+    def select(self, workspace=None, projection=None, node="api", socket="http"):
+        from control_plane_kit_operations import runtime_management_targets as targets
+        self.assertTrue(hasattr(targets, "select_current_health_receiver"),
+            "standalone health needs a Current-lineage receiver selector")
+        return targets.select_current_health_receiver(
+            workspace or self.workspace, projection or self.projections["projection-a"],
+            node_id=node, provider_socket_name=socket, kind=NodeHealthReadKind.READINESS)
+
+    def test_current_and_desired_have_different_receivers(self):
+        result = self.select()
+        self.assertEqual(result.authority_context.authored_graph_id, "a")
+        self.assertEqual(result.authority_context.realized_projection_id, "projection-a")
+        self.assertEqual(result.receiver.receiver_id, "a" * 32)
+        self.assertEqual(result.gateway.receiver_id, "b" * 32)
+        self.assertEqual(result.ingress.connector_node_id, "connector")
+        self.assertIs(result.kind, NodeHealthReadKind.READINESS)
+
+    def test_refuses_desired_foreign_absent_or_undeclared_target(self):
+        from control_plane_kit_operations.runtime_management_targets import ManagementHealthTargetProjectionError
+        for kwargs in (dict(projection=self.projections["projection-b"]),
+                       dict(workspace=replace(self.workspace, workspace_id="other")),
+                       dict(workspace=replace(self.workspace, current_realized_projection_id=None)),
+                       dict(node="absent"), dict(socket="absent")):
+            with self.subTest(kwargs=tuple(kwargs)), self.assertRaises(ManagementHealthTargetProjectionError):
+                self.select(**kwargs)
