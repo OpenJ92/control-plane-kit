@@ -290,13 +290,14 @@ class CurrentReceiverSelectionTests(unittest.TestCase):
                 created_at="2026-01-01T00:00:00Z")
             self.projections[projection.projection_id] = projection
 
-    def select(self, workspace=None, projection=None, node="api", socket="http"):
+    def select(self, workspace=None, projection=None, node="api", socket="http",
+               kind=NodeHealthReadKind.LIVENESS):
         from control_plane_kit_operations import runtime_management_targets as targets
         self.assertTrue(hasattr(targets, "select_current_health_receiver"),
             "standalone health needs a Current-lineage receiver selector")
         return targets.select_current_health_receiver(
             workspace or self.workspace, projection or self.projections["projection-a"],
-            node_id=node, provider_socket_name=socket, kind=NodeHealthReadKind.READINESS)
+            node_id=node, provider_socket_name=socket, kind=kind)
 
     def test_current_and_desired_have_different_receivers(self):
         result = self.select()
@@ -305,13 +306,15 @@ class CurrentReceiverSelectionTests(unittest.TestCase):
         self.assertEqual(result.receiver.receiver_id, "a" * 32)
         self.assertEqual(result.gateway.receiver_id, "b" * 32)
         self.assertEqual(result.ingress.connector_node_id, "connector")
-        self.assertIs(result.kind, NodeHealthReadKind.READINESS)
+        self.assertIs(result.kind, NodeHealthReadKind.LIVENESS)
 
     def test_refuses_desired_foreign_absent_or_undeclared_target(self):
         from control_plane_kit_operations.runtime_management_targets import ManagementHealthTargetProjectionError
         for kwargs in (dict(projection=self.projections["projection-b"]),
                        dict(workspace=replace(self.workspace, workspace_id="other")),
+                       dict(workspace=replace(self.workspace, current_graph_id="b")),
+                       dict(workspace=replace(self.workspace, current_realized_projection_id="projection-b")),
                        dict(workspace=replace(self.workspace, current_realized_projection_id=None)),
-                       dict(node="absent"), dict(socket="absent")):
+                       dict(node="absent"), dict(socket="absent"), dict(kind=NodeHealthReadKind.READINESS)):
             with self.subTest(kwargs=tuple(kwargs)), self.assertRaises(ManagementHealthTargetProjectionError):
                 self.select(**kwargs)

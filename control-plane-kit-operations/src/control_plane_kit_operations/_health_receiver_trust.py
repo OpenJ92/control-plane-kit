@@ -6,13 +6,13 @@ from control_plane_kit_core.node_control_surface_reads import WorkloadNodeContro
 from control_plane_kit_core.planning import PlanGraphSide
 from control_plane_kit_core.products import ProductReference, product_configuration_slots
 from control_plane_kit_core.receiver_configuration import (
-    ReceiverNodeControlConfigurationCodec, select_receiver_node_control_configuration_artifact,
+    select_receiver_node_control_configuration_artifact,
     select_receiver_node_control_configuration_slot,
 )
 from control_plane_kit_core.receiver_identity import NodeControlAuthorityContext
 from control_plane_kit_operations.graph_authoring import product_reference_in_node
 from control_plane_kit_operations.health_receiver_trust import (
-    GatewayHealthReceiverTrust, HealthReceiverDecoders, HealthReceiverSelection, HealthReceiverTrustError,
+    configured_health_receiver, GatewayHealthReceiverTrust, HealthReceiverDecoders, HealthReceiverSelection, HealthReceiverTrustError,
     _INPUT_ERRORS, _PURPOSES, _require, _same,
 )
 from control_plane_kit_operations.products import RegisteredProduct
@@ -44,22 +44,9 @@ def _context(plan, graphs, selected, workspace):
 
 def original_receiver_health_configurations(graph, selected, workspace):
     """Pure original-byte composition; no current membership, keys or registry."""
-    configurations = []
-    for node_id in (selected.target_node_id, selected.gateway_node_id):
-        node = graph.node(node_id)
-        artifact = select_receiver_node_control_configuration_artifact(
-            artifacts=node.configuration_artifacts,
-            environment=node.public_environment + node.socket_environment,
-            control_surfaces=node.block_spec.control_surfaces)
-        configured = ReceiverNodeControlConfigurationCodec().decode_bytes(artifact.content.encode("utf-8"))
-        target = configured.target
-        _require((target.workspace_id.value, target.runtime_id.value, target.node_id.value) ==
-            (workspace, selected.operation.target.runtime_id, node_id))
-        _require(node.runtime_id == target.runtime_id.value
-            and target.provider_socket_name == configured.declaration.surface.provider_socket_name
-            and any(socket.name == target.provider_socket_name.value for socket in node.sockets.providers))
-        configurations.append(configured)
-    workload, gateway = configurations
+    runtime_id = selected.operation.target.runtime_id
+    workload = configured_health_receiver(graph.node(selected.target_node_id), workspace, runtime_id)
+    gateway = configured_health_receiver(graph.node(selected.gateway_node_id), workspace, runtime_id)
     _require(workload.target.provider_socket_name.value == selected.target_provider_socket_name
         and workload.declaration == WorkloadNodeControlSurfaceDeclaration(selected.target_surface,
             WorkloadNodeControlSurfaceDeclarationProfile.V2))

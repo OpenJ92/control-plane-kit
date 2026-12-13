@@ -13,6 +13,11 @@ from control_plane_kit_core.node_control import NodeControlGraphReference, NodeC
 from control_plane_kit_core.node_control_surface_reads import WorkloadNodeControlSurfaceDeclaration, WorkloadNodeControlSurfaceDeclarationCodec
 from control_plane_kit_core.planning import PlanGraphSide
 from control_plane_kit_core.products import ProductDescriptorCodec, ProductDescriptorDocument, ProductReference, ProductReferenceCodec
+from control_plane_kit_core.receiver_configuration import (
+    ReceiverNodeControlConfiguration, ReceiverNodeControlConfigurationCodec,
+    select_receiver_node_control_configuration_artifact,
+)
+from control_plane_kit_core.topology.graph import Node
 from control_plane_kit_core.receiver_identity import NodeControlReceiverTarget, NodeControlReceiverTargetCodec
 
 
@@ -236,3 +241,20 @@ class HealthReceiverDecoders:
 
 __all__ = ["GatewayHealthReceiverTrust", "WorkloadHealthReceiverTrust", "HealthReceiverSelection",
            "HealthReceiverDecoder", "HealthReceiverDecoderBinding", "HealthReceiverDecoders", "HealthReceiverTrustError"]
+
+
+def configured_health_receiver(node: Node, workspace_id: str, runtime_id: str) -> ReceiverNodeControlConfiguration:
+    """Resolve and bind the node's own receiver from the realized configuration."""
+    artifact = select_receiver_node_control_configuration_artifact(
+        artifacts=node.configuration_artifacts,
+        environment=node.public_environment + node.socket_environment,
+        control_surfaces=node.block_spec.control_surfaces,
+    )
+    configured = ReceiverNodeControlConfigurationCodec().decode_bytes(artifact.content.encode("utf-8"))
+    target = configured.target
+    _require((target.workspace_id.value, target.runtime_id.value, target.node_id.value)
+             == (workspace_id, runtime_id, node.node_id))
+    _require(node.runtime_id == runtime_id
+             and target.provider_socket_name == configured.declaration.surface.provider_socket_name
+             and any(socket.name == target.provider_socket_name.value for socket in node.sockets.providers))
+    return configured

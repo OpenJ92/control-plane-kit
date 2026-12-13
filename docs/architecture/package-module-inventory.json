@@ -13571,8 +13571,12 @@
       "owner": "operation",
       "destination": "control_plane_kit_operations.runtime_management_targets",
       "role": "pinned-management-health-target-projection",
-      "motivation": "Classify native versus signed management observation operations and select exact plan activities and graph-derived signed health references without external effects or dispatch authority.",
+      "motivation": "Classify native versus signed management observation operations and select exact plan activities, Current logical receivers, and graph-derived signed health references without external effects or dispatch authority.",
       "internal_dependencies": [
+        "control_plane_kit_core.node_control_surface_reads",
+        "control_plane_kit_core.receiver_identity",
+        "control_plane_kit_operations.health_receiver_trust",
+        "control_plane_kit_operations.records",
         "control_plane_kit_core.node_control",
         "control_plane_kit_core.planning",
         "control_plane_kit_core.public_ingress",
@@ -13583,6 +13587,8 @@
         "projections"
       ],
       "canonical_public_exports": [
+        "CurrentHealthReceiver",
+        "select_current_health_receiver",
         "ManagementHealthTargetProjectionError",
         "ManagementHealthTargetProjection",
         "project_management_health_target"
@@ -13915,6 +13921,7 @@
     },
     {
       "canonical_public_exports": [
+        "configured_health_receiver",
         "GatewayHealthReceiverTrust",
         "HealthReceiverDecoder",
         "HealthReceiverDecoderBinding",
@@ -13925,6 +13932,8 @@
       ],
       "destination": "control_plane_kit_operations.health_receiver_trust",
       "internal_dependencies": [
+        "control_plane_kit_core.receiver_configuration",
+        "control_plane_kit_core.topology.graph",
         "control_plane_kit_core._node_control_public_wire",
         "control_plane_kit_core.configuration",
         "control_plane_kit_core.delegation_keys",
@@ -13935,6 +13944,7 @@
         "control_plane_kit_core.products"
       ],
       "known_package_consumers": [
+        "control_plane_kit_operations.runtime_management_targets",
         "control_plane_kit_operations",
         "control_plane_kit_operations._health_receiver_trust",
         "control_plane_kit_operations.effect_attempt_start_interpreter",
