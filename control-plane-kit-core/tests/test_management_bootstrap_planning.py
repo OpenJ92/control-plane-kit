@@ -2388,6 +2388,13 @@ class RetainedConfigurationDeclaredChecksTests(unittest.TestCase):
         self.assertIn(reconcile.activity_id, predecessors(plan, observe))
         self.assertIn(observe.activity_id, predecessors(plan, wait))
         self.assertEqual(len(plan.activities), 6)
+
+        transit = GatewayTransitDeclaration("http-api", GatewayTransitProtocol.RECEIVER_HEALTH_READ_V2)
+        transit_spec = replace(node.block_spec, gateway_transit=transit)
+        before_transit = graph.update_node(replace(node, block_spec=transit_spec))
+        after_transit = after.update_node(replace(after.node("workload"), block_spec=transit_spec))
+        self.assertFalse(self.compile(before_transit, after_transit).ready_for_execution)
+
         double = change("samples", content="{}", source_digest=None).node("workload")
         double = replace(double, configuration_artifacts=tuple(
             a if a.artifact_id != "metrics" else replace(a, content='{"enabled":true}', source_digest=None)

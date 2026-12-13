@@ -532,7 +532,7 @@ def _retained_configuration_target(current, desired, diff):
         return None
     if len(changes) == 1 and changes[0].subject.field is StructuralField.CONFIGURATION_ARTIFACTS:
         # Keep the original profile for graph pairs it can already realize.
-        if _managed_configuration_update_shape(current, desired, diff):
+        if before.block_spec.gateway_transit is not None or _managed_configuration_update_shape(current, desired, diff):
             return None
         wrapper = _retained_update_wrapper(current, desired, node_id, declared_checks=True)
         edit = single_file_content_edit(before.configuration_artifacts, after.configuration_artifacts)
