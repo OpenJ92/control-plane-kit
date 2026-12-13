@@ -2367,6 +2367,32 @@ class RetainedConfigurationDeclaredChecksTests(unittest.TestCase):
         desired.require_valid()
         return core.compile_retained_configuration_declared_checks_activity_plan(current, desired)
 
+    def test_existing_file_update_retains_runtime_access_and_declared_checks(self):
+        _, graph = self.pair()
+        node = graph.node("workload")
+
+        def change(artifact_id, **fields):
+            return graph.update_node(replace(node, configuration_artifacts=tuple(
+                replace(a, **fields) if a.artifact_id == artifact_id else a
+                for a in node.configuration_artifacts)))
+
+        after = change("metrics", content='{"enabled":true}', source_digest=None)
+        plan = self.compile(graph, after)
+        self.assertTrue(plan.ready_for_execution)
+        self.assertTrue(node.runtime_authority_deliveries)
+        checks = core.match_retained_replacement_checks(plan, validate_graph(graph), validate_graph(after))
+        self.assertEqual((checks.node_id, checks.check_ids), ("workload", ("live", "ready")))
+        reconcile, = [a for a in plan.activities if isinstance(a.operation, ReconcileNode)]
+        observe, = [a for a in plan.activities if isinstance(a.operation, core.ObserveNodeHealth)]
+        wait, = [a for a in plan.activities if isinstance(a.operation, WaitForHealthy)]
+        self.assertIn(reconcile.activity_id, predecessors(plan, observe))
+        self.assertIn(observe.activity_id, predecessors(plan, wait))
+        self.assertEqual(len(plan.activities), 6)
+        for invalid in (change("metrics", target_path="/etc/moved.json"),
+                change("metrics", source_digest="a" * 64),
+                after.update_node(replace(after.node("workload"), runtime_authority_deliveries=()))):
+            self.assertFalse(self.compile(graph, invalid).ready_for_execution)
+
     def test_add_instance_configuration_with_and_without_secret_rotation(self):
         for rotate in (False, True):
             with self.subTest(rotate=rotate):

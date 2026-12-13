@@ -154,6 +154,30 @@ class ConfigurationPredecessorTests(unittest.TestCase):
             with self.subTest(candidate=candidate.node_id), self.assertRaises(ValueError):
                 runtime_effects.ConfigurationPredecessor.for_materials(**dict(args, desired=candidate))
 
+    def test_content_edit_replaces_only_the_changed_allocation(self):
+        _, args = self.pair()
+        old = args["previous"]
+        contract = old.product.runtime_contract
+        first, other = contract.configuration_artifacts
+        updated = replace(first, content='{"workers":6}', source_digest=None)
+        successor = replace(old, product=replace(old.product, runtime_contract=replace(
+            contract, configuration_artifacts=(updated, other))))
+        prior = args["previous_instances"]
+        changed, unchanged = prior.instances
+        next_ref = replace(changed, allocation_id="new-file", content_digest=updated.content_digest)
+        selected = replace(prior, instances=(next_ref, unchanged))
+        args.update(desired=successor, desired_instances=selected)
+        binding = runtime_effects.ConfigurationPredecessor
+        proof = binding.for_materials(**args)
+        self.assertEqual(binding.from_descriptor(proof.descriptor()), proof)
+        self.assertEqual(proof.previous.runtime_authority_deliveries, successor.runtime_authority_deliveries)
+        for invalid in ((replace(next_ref, allocation_id=changed.allocation_id), unchanged),
+                        (next_ref, replace(unchanged, allocation_id="unrelated"))):
+            with self.assertRaises(ValueError):
+                binding.for_materials(**dict(args, desired_instances=replace(selected, instances=invalid)))
+        with self.assertRaises(ValueError):
+            binding.for_materials(**dict(args, desired=replace(successor, runtime_authority_deliveries=())))
+
     def test_credential_only_pair_preserves_product_mounts_and_file_allocations(self):
         from control_plane_kit_core.lifecycle import ResourceLifecycle
         from control_plane_kit_core.products import RetainedDataMount
