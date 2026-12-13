@@ -8,7 +8,7 @@ from enum import Enum
 import hashlib
 import re
 
-from control_plane_kit_core.configuration import ConfigurationMediaType, ConfigurationFileMode
+from control_plane_kit_core.configuration import ConfigurationMediaType, ConfigurationFileMode, single_file_content_edit
 from control_plane_kit_core.environment import PublicStaticEnvironmentBinding
 from control_plane_kit_core.http_verification_sample_installation import (
     HTTP_VERIFICATION_SAMPLES_CONFIGURATION_ENVIRONMENT,
@@ -344,17 +344,8 @@ def _managed_configuration_update_shape(current, desired, diff):
     wrapper = _retained_update_wrapper(current, desired, node_id)
     if wrapper is None:
         return False
-    old = {value.artifact_id: value for value in before.configuration_artifacts}
-    new = {value.artifact_id: value for value in after.configuration_artifacts}
-    if old.keys() != new.keys():
-        return False
-    changed = [key for key in old if old[key] != new[key]]
-    if len(changed) != 1 or changed[0] == wrapper.artifact_id:
-        return False
-    original, successor = old[changed[0]], new[changed[0]]
-    return (original.media_type is ConfigurationMediaType.JSON
-            and original.content != successor.content
-            and replace(successor, content=original.content, source_digest=original.source_digest) == original)
+    edit = single_file_content_edit(before.configuration_artifacts, after.configuration_artifacts)
+    return edit is not None and edit.media_type is ConfigurationMediaType.JSON and edit.artifact_id != wrapper.artifact_id
 
 
 def _managed_verifier_refresh_shape(current, desired, diff):
@@ -506,7 +497,7 @@ def _unique_receiver_routes(node):
 
 
 def _retained_configuration_target(current, desired, diff):
-    """Recognize supported configuration additions and protected-input rotations on one owned node."""
+    """Recognize a bounded file or protected-input update on one owned node."""
     changes = diff.changes
     if not changes or not all(isinstance(change, ModifiedChange)
             and isinstance(change.subject, FieldSubject)
@@ -539,6 +530,18 @@ def _retained_configuration_target(current, desired, diff):
         return None
     if not _same_image_product_successor(before, after, configuration_update=True):
         return None
+    if len(changes) == 1 and changes[0].subject.field is StructuralField.CONFIGURATION_ARTIFACTS:
+        # Keep the original profile for graph pairs it can already realize.
+        if before.block_spec.gateway_transit is not None or _managed_configuration_update_shape(current, desired, diff):
+            return None
+        wrapper = _retained_update_wrapper(current, desired, node_id, declared_checks=True)
+        edit = single_file_content_edit(before.configuration_artifacts, after.configuration_artifacts)
+        if wrapper is None or edit is None or edit.artifact_id == wrapper.artifact_id:
+            return None
+        if any(v.name == HTTP_VERIFICATION_SAMPLES_CONFIGURATION_ENVIRONMENT and v.value == edit.target_path
+               for v in before.public_environment + before.socket_environment):
+            return None
+        return node_id
     if (not set(before.public_environment) < set(after.public_environment)
             or not set(before.configuration_artifacts) < set(after.configuration_artifacts)
             or len(after.configuration_artifacts) != len(before.configuration_artifacts) + 1):
