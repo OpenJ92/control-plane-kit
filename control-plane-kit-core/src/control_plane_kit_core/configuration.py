@@ -163,6 +163,20 @@ class ConfigurationArtifact:
         return artifact
 
 
+def single_file_content_edit(before, after) -> ConfigurationArtifact | None:
+    """Return the edited artifact if only one existing slot changes content."""
+    removed = set(before) - set(after)
+    added = set(after) - set(before)
+    if len(removed) != 1 or len(added) != 1:
+        return None
+    original, = removed
+    updated, = added
+    if (original.content_digest != updated.content_digest
+            and replace(updated, content=original.content, source_digest=original.source_digest) == original):
+        return updated
+    return None
+
+
 def validate_configuration_target_path(value: str) -> None:
     """Reject paths that cannot safely become container file targets."""
 

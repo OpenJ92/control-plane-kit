@@ -16,6 +16,7 @@ from urllib.parse import urlsplit
 
 import rfc8785
 
+from control_plane_kit_core.configuration import single_file_content_edit
 from control_plane_kit_core.configuration_instances import (
     ConfigurationCleanupOutcomeSet, ConfigurationCleanupOutcomeSetCodec,
     ConfigurationCleanupStatus, ConfigurationInstanceSelection,
@@ -55,7 +56,7 @@ from control_plane_kit_core.runtime_authority import (
     RuntimeEffectContractError,
     normalize_runtime_authority_deliveries,
 )
-from control_plane_kit_core.lifecycle import ResourceLifecycle
+from control_plane_kit_core.lifecycle import OWNED_EPHEMERAL, ResourceLifecycle
 from control_plane_kit_core.secrets import (
     CredentialReference,
     SecretResolutionError,
@@ -515,14 +516,23 @@ class ConfigurationPredecessor:
             raise RuntimeEffectContractError("configuration predecessor has no approved graph pair")
         for text in (workspace_id, plan_id, base_graph_id, desired_graph_id):
             _required_text(text, "configuration predecessor source")
-        _require_configuration_successor(previous, desired)
+        edited = _require_configuration_successor(previous, desired)
         for material, instances in ((previous, previous_instances), (desired, desired_instances)):
             _validate_configuration_effect(RuntimeEffectKind.CONFIGURATION_ACTIVITY_V1,
                 ReconcileNode(NodeTarget(material.node_id)), workspace_id, (material,),
                 material.runtime_authority_deliveries, instances)
             if any(access.authority_ref != authority_ref for access in material.runtime_authority_deliveries):
                 raise RuntimeEffectContractError("configuration predecessor runtime authority changed")
-        if previous.product.runtime_contract.lifecycle.data or previous.product == desired.product:
+        if edited is not None:
+            # The material checks above already bind every slot and digest.
+            # Only the edited slot can acquire a fresh allocation.
+            for old_ref, new_ref in zip(previous_instances.instances, desired_instances.instances, strict=True):
+                if old_ref.artifact_id == edited.artifact_id:
+                    if old_ref.allocation_id == new_ref.allocation_id:
+                        raise RuntimeEffectContractError("updated configuration needs a fresh allocation")
+                elif old_ref != new_ref:
+                    raise RuntimeEffectContractError("unchanged configuration must retain its allocation")
+        elif previous.product.runtime_contract.lifecycle.data or previous.product == desired.product:
             if previous_instances != desired_instances:
                 raise RuntimeEffectContractError("credential rotation cannot change file allocations")
         elif not set(previous_instances.instances) < set(desired_instances.instances):
@@ -555,6 +565,18 @@ def _require_configuration_successor(previous, desired):
     if (replace(previous, secret_selections=desired.secret_selections) == desired
             and paired_access_input_rotation(left.secret_deliveries, previous.secret_selections, desired.secret_selections)):
         return
+    edit = single_file_content_edit(left.configuration_artifacts, right.configuration_artifacts)
+    if edit is not None:
+        from control_plane_kit_core.http_verification_sample_installation import HTTP_VERIFICATION_SAMPLES_CONFIGURATION_ENVIRONMENT
+        from control_plane_kit_core.wrapper_configuration import WORKLOAD_NODE_CONTROL_CONFIGURATION_ENVIRONMENT
+        unchanged = replace(right, configuration_artifacts=left.configuration_artifacts)
+        protected = {WORKLOAD_NODE_CONTROL_CONFIGURATION_ENVIRONMENT, HTTP_VERIFICATION_SAMPLES_CONFIGURATION_ENVIRONMENT}
+        if (left.lifecycle != OWNED_EPHEMERAL or left.gateway_transit is not None
+                or replace(desired, product=replace(new, runtime_contract=unchanged)) != previous
+                or any(v.name in protected and v.value == edit.target_path
+                       for v in previous.public_environment + previous.socket_environment)):
+            raise RuntimeEffectContractError("file edit changes protected or unrelated material")
+        return edit
     if previous.reference != desired.reference:
         if (old.identity.namespace != new.identity.namespace or old.identity.name != new.identity.name
                 or old.identity.contract_revision >= new.identity.contract_revision

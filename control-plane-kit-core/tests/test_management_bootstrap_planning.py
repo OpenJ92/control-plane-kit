@@ -2388,7 +2388,13 @@ class RetainedConfigurationDeclaredChecksTests(unittest.TestCase):
         self.assertIn(reconcile.activity_id, predecessors(plan, observe))
         self.assertIn(observe.activity_id, predecessors(plan, wait))
         self.assertEqual(len(plan.activities), 6)
-        for invalid in (change("metrics", target_path="/etc/moved.json"),
+        double = change("samples", content="{}", source_digest=None).node("workload")
+        double = replace(double, configuration_artifacts=tuple(
+            a if a.artifact_id != "metrics" else replace(a, content='{"enabled":true}', source_digest=None)
+            for a in double.configuration_artifacts))
+        for invalid in (change("receiver", content="{}", source_digest=None),
+                change("samples", content="{}", source_digest=None), graph.update_node(double),
+                change("metrics", target_path="/etc/moved.json"),
                 change("metrics", source_digest="a" * 64),
                 after.update_node(replace(after.node("workload"), runtime_authority_deliveries=()))):
             self.assertFalse(self.compile(graph, invalid).ready_for_execution)
