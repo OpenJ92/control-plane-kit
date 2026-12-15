@@ -3,6 +3,12 @@ from dataclasses import replace
 import unittest
 
 import control_plane_kit_core as core
+from control_plane_kit_core.capabilities import CapabilityName
+from control_plane_kit_core.products import (
+    ContainerServerProduct, OciImageReference, ProductIdentity, ProductInstanceConfiguration,
+    ProductRuntimeContract, ProviderRuntimePort, instantiate_product,
+)
+from control_plane_kit_core.verification import VerificationPolicy
 from control_plane_kit_core.environment import PublicStaticEnvironmentBinding
 from control_plane_kit_core.topology import GraphDescriptorCodec, validate_graph
 from control_plane_kit_core.topology.graph import Endpoint, LiteralAddress
@@ -40,16 +46,27 @@ class FirstManagementBindingTests(unittest.TestCase):
         node = desired.node("workload")
         greeting = PublicStaticEnvironmentBinding("GREETING", "Hello Jacob")
         receiver = self.fx.artifact(desired, "workload", "receiver")
-        node = replace(node, configuration_artifacts=(receiver,),
-            public_environment=(*node.public_environment, greeting))
-        desired = desired.update_node(node)
-        old = replace(node, configuration_artifacts=(), public_environment=(greeting,),
-            block_spec=replace(node.block_spec, capabilities=(), control_surfaces=(),
-                verification=VerificationContract((HttpCheck(check_id="ready",
-                    provider_socket="control", path="/ready"),))),
-            metadata={**node.metadata, "product_identity": "examples/receiver/1",
-                "product_descriptor_digest": "1" * 64,
-                "oci_image": "registry.example.invalid/apps/receiver@sha256:" + "b" * 64})
+        def instance(revision, contract, digit):
+            product = ContainerServerProduct(ProductIdentity("examples", "receiver", revision),
+                OciImageReference("registry.example.invalid", "apps/receiver", "sha256:" + digit * 64),
+                contract)
+            block = instantiate_product(product, "workload", ProductInstanceConfiguration.from_contract(contract))
+            topology = planning.topology()
+            graph = planning.compile_topology(replace(topology, root=replace(topology.root,
+                children=(*topology.root.children[:2], block))))
+            return graph.node("workload")
+
+        policy = VerificationPolicy(maximum_attempts=5)
+        ordinary = ProductRuntimeContract(sockets=node.sockets,
+            provider_ports=(ProviderRuntimePort("control", 8000),), public_environment=(greeting,),
+            capabilities=(CapabilityName.HEALTH_CHECKABLE,),
+            verification=VerificationContract(tuple(HttpCheck(check_id=kind, provider_socket="control",
+                path="/health/" + kind, policy=policy) for kind in ("live", "ready"))))
+        managed = replace(ordinary, verification=VerificationContract(),
+            capabilities=node.block_spec.capabilities, control_surfaces=node.block_spec.control_surfaces,
+            configuration_artifacts=(receiver,), public_environment=(*node.public_environment, greeting))
+        old = instance(1, ordinary, "b")
+        desired = desired.update_node(instance(2, managed, "a"))
         current = self.fx.with_routes(desired.update_node(old), replace(routes,
             targets=tuple(t for t in routes.targets if t.target_id != "retained-alias")))
         return current, desired
@@ -85,6 +102,8 @@ class FirstManagementBindingTests(unittest.TestCase):
         self.assertEqual(set(installs), {"workload", "gateway"})
         health, = [a for a in plan.activities if isinstance(a.operation, core.ObserveNodeHealth)]
         self.assertEqual(health.operation.node_id, "workload")
+        self.assertEqual(health.operation.health_kind.value, "readiness")
+        self.assertEqual(health.operation.provider_socket_name, "control")
         stages = {a.operation.stage: a for a in plan.activities
                   if isinstance(a.operation, core.ObserveManagementBootstrap)}
         chain = [installs["workload"], installs["gateway"], *(stages[s] for s in (
@@ -94,6 +113,62 @@ class FirstManagementBindingTests(unittest.TestCase):
         for prior, later in zip(chain, chain[1:]):
             self.assertIn(prior.activity_id, planning.predecessors(plan, later))
         self.assertEqual(self.codec.encode(current), legacy)
+
+    def test_explicit_predecessor_adds_only_one_edge_and_the_same_dependencies(self):
+        from control_plane_kit_core.topology import AddedChange, StructuralField, diff_graphs
+        current, desired = self.pair()
+        authored = self.codec.decode(self.authored_wire(desired))
+        wire = self.authored_wire(current)
+        del wire["management_edges"]["retained-alias"]
+        explicit = self.codec.decode(wire)
+        changes = diff_graphs(validate_graph(explicit), validate_graph(authored)).changes
+        edge, = [item for item in changes if getattr(item.subject, "field", None) is StructuralField.MANAGEMENT_EDGE]
+        self.assertIsInstance(edge, AddedChange)
+        self.assertEqual(edge.subject.key, "retained-alias")
+        self.assertTrue(self.fx.compile(explicit, authored).ready_for_execution)
+
+    def test_selected_check_change_at_same_socket_is_visible_and_needs_review(self):
+        from control_plane_kit_core.topology import ModifiedChange, StructuralField, diff_graphs
+        _, desired = self.pair()
+        wire = self.authored_wire(desired)
+        authored = self.codec.decode(wire)
+        wire["management_edges"]["retained-alias"]["check"] = "liveness"
+        changed = self.codec.decode(wire)
+        edit, = diff_graphs(validate_graph(authored), validate_graph(changed)).changes
+        self.assertIsInstance(edit, ModifiedChange)
+        self.assertIs(edit.subject.field, StructuralField.MANAGEMENT_EDGE)
+        self.assertEqual(edit.subject.key, "retained-alias")
+        self.assertEqual(self.fx.routes(authored), self.fx.routes(changed))
+        self.fx.refused(authored, changed)
+        from control_plane_kit_core.topology import management_ingress_for_health_read
+        from control_plane_kit_core.node_control import NodeHealthReadKind
+        from control_plane_kit_core.runtime_management import RuntimeManagementError
+        management_ingress_for_health_read(validate_graph(authored), "workload", "control", NodeHealthReadKind.READINESS)
+        with self.assertRaises(RuntimeManagementError):
+            management_ingress_for_health_read(validate_graph(authored), "workload", "control", NodeHealthReadKind.LIVENESS)
+
+    def test_first_receiver_cannot_discard_an_independent_probe(self):
+        current, desired = self.pair()
+        authored = self.codec.decode(self.authored_wire(desired))
+        old = current.node("workload")
+        live, ready = old.block_spec.verification.checks
+        for checks in ((live, replace(ready, expected_body_sha256="f" * 64)),
+                       (live, replace(ready, path="/inventory")),
+                       (live, ready, replace(ready, check_id="other", path="/other"))):
+            with self.subTest(checks=checks):
+                previous = replace(old, block_spec=replace(old.block_spec, verification=VerificationContract(checks)))
+                self.fx.refused(current.update_node(previous), authored)
+
+    def test_capability_metadata_must_follow_each_product_contract(self):
+        current, desired = self.pair()
+        authored = self.codec.decode(self.authored_wire(desired))
+        before, after = current.node("workload"), authored.node("workload")
+        self.assertNotEqual(before.metadata["capabilities"], after.metadata["capabilities"])
+        for update in ({"capabilities": before.metadata["capabilities"]}, {"extra": True}):
+            wrong = replace(after, metadata={**after.metadata, **update})
+            self.fx.refused(current, authored.update_node(wrong))
+        stale = replace(before, metadata={**before.metadata, "capabilities": after.metadata["capabilities"]})
+        self.fx.refused(current.update_node(stale), authored)
 
     def test_member_without_a_call_has_no_route_and_no_new_start_dependency(self):
         current, desired = self.pair()
