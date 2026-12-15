@@ -2,7 +2,14 @@
 from dataclasses import replace
 import unittest
 
+from control_plane_kit_core.algebra import DeploymentTopology, DockerRuntime
+from control_plane_kit_core.capabilities import CapabilityName
+from control_plane_kit_core.environment import PublicStaticEnvironmentBinding
 from control_plane_kit_core.node_control import NodeHealthReadKind
+from control_plane_kit_core.products import ProductInstanceConfiguration, instantiate_product
+from control_plane_kit_core.topology import ManagementEdge, compile_topology, render_management_routes
+from control_plane_kit_core.verification import HttpCheck, VerificationContract
+from tests.receiver_admission_fixture import ReceiverAdmissionFixture
 from control_plane_kit_core.planning import ReconcileNode
 from control_plane_kit_core.products import ProductDescriptorCodec, ProductReference
 from control_plane_kit_core.receiver_configuration import (
@@ -265,3 +272,90 @@ class ManagedDeclarationUpdateAdmissionTests(unittest.TestCase):
         self.refused(*wrong_origins, products)
         self.refused(*(graph.update_node(replace(graph.node("api-x"), metadata={**graph.node("api-x").metadata,
             "oci_image": "ghcr.io/test/test-api-x@sha256:" + "c" * 64})) for graph in (current, desired)), products)
+
+
+class FirstReceiverAdmissionTests(unittest.TestCase):
+    """The ordinary and receiver images both honor a saved instance override."""
+    transition = image_fixtures.ManagedImageUpdateAdmissionTests.transition
+    refused = image_fixtures.ManagedImageUpdateAdmissionTests.refused
+    registered = ManagedDeclarationUpdateAdmissionTests.registered
+
+    def pair(self):
+        graph, _, _, products = managed_update_graphs(self, workload_ids=("api", "other"))
+        api = graph.node("api")
+        base, = (p for p in products if p.reference.identity.key == api.metadata["product_identity"])
+        product = base.descriptor_document.product
+        default = PublicStaticEnvironmentBinding("GREETING", "Hello World")
+        authored = replace(default, value="Hello Jacob")
+        receiver, doc = selected_wrapper(api)
+        declaration = replace(doc.declaration, surface=replace(doc.declaration.surface,
+            health_reads=(NodeHealthReadKind.LIVENESS, NodeHealthReadKind.READINESS)))
+        receiver = replace(receiver, content=WRAPPERS.encode_bytes(replace(doc, declaration=declaration)).decode(),
+            source_digest=None)
+        old_contract = replace(product.runtime_contract, configuration_artifacts=(), control_surfaces=(),
+            public_environment=(default,), capabilities=(CapabilityName.HEALTH_CHECKABLE,),
+            verification=VerificationContract(tuple(HttpCheck(check_id=kind, provider_socket="http",
+                path="/health/" + kind) for kind in ("live", "ready"))))
+        new_contract = replace(product.runtime_contract, configuration_artifacts=(receiver,),
+            public_environment=(*api.public_environment, default), control_surfaces=(declaration.surface,))
+        old = self.registered(ProductDescriptorCodec().encode_document(replace(product, runtime_contract=old_contract)))
+        new = image_fixtures.registered_successor(old, contract=new_contract)
+
+        def instance(registration):
+            product = registration.descriptor_document.product
+            config = ProductInstanceConfiguration.from_contract(product.runtime_contract)
+            config = replace(config, public_environment=tuple(
+                authored if item.name == default.name else item for item in config.public_environment))
+            block = instantiate_product(product, "api", config)
+            return compile_topology(DeploymentTopology("service", DockerRuntime(children=(block,)))).node("api")
+
+        def with_routes(value, edges):
+            selected = replace(value, management_edges=edges)
+            content = ROUTES.encode_bytes(render_management_routes(selected, "gateway")).decode()
+            gateway = selected.node("gateway")
+            return selected.update_node(replace(gateway, configuration_artifacts=tuple(
+                replace(item, content=content, source_digest=None)
+                if item.artifact_id == "gateway-health-targets" else item for item in gateway.configuration_artifacts)))
+
+        self_edge = ManagementEdge("self", "gateway", "gateway", "http", NodeHealthReadKind.READINESS)
+        target = ManagementEdge("api", "gateway", "api", "http", NodeHealthReadKind.READINESS)
+        current = replace(with_routes(graph.update_node(instance(old)), (self_edge,)), management_edges=())
+        desired = with_routes(graph.update_node(instance(new)), (self_edge, target))
+        return current, desired, tuple(p for p in products if p != base) + (old, new)
+
+    def test_first_receiver_keeps_override_and_rechecks_the_recorded_plan(self):
+        current, desired, products = self.pair()
+        transition = self.transition(current, desired)
+        plan = derive_activity_plan(transition, profile=PROFILE)
+        self.assertTrue(plan.ready_for_execution)
+        self.assertEqual(decode_stored_activity_plan(encode_stored_activity_plan(plan, profile=PROFILE)), (plan, PROFILE))
+        self.assertIs(runtime_management_plan_profile(transition, registered_products=products), PROFILE)
+        self.assertFalse(runtime_management_execution_is_unsupported(current, desired, plan,
+            registered_products=products, derivation_profile=PROFILE))
+        changed = replace(plan, activities=tuple(replace(item, dependencies=())
+            if type(item.operation) is ReconcileNode and item.operation.target.node_id == "gateway"
+            else item for item in plan.activities))
+        self.assertNotEqual(plan, changed)
+        self.assertTrue(runtime_management_execution_is_unsupported(current, desired, changed,
+            registered_products=products, derivation_profile=PROFILE))
+
+
+class FirstReceiverDraftTests(ReceiverAdmissionFixture, unittest.TestCase):
+    def test_first_receiver_survives_postgres_draft_revision_and_preserves_workspace(self):
+        current, desired, products = FirstReceiverAdmissionTests().pair()
+        original = self.pins()
+        with self.unit_of_work() as uow:
+            for item in products:
+                uow.stores.registered_products.register(workspace_id=item.workspace_id,
+                    descriptor_document=item.descriptor_document, source=InlineDescriptorSource(),
+                    imported_by="operator-a", imported_at=item.imported_at)
+            uow.commit()
+        draft = self.catalogue().execute(self.receiver_create(graph=current))
+        revised = self.catalogue().execute(self.receiver_revise(draft, graph=desired))
+        self.assertEqual(revised.revision, draft.revision + 1)
+        with self.unit_of_work() as uow:
+            for saved, expected in ((draft, current), (revised, desired)):
+                record = uow.stores.graphs.get(saved.graph_id)
+                self.assertEqual(record.graph_descriptor, DEFAULT_GRAPH_CODEC.encode(expected))
+                self.assertEqual(DEFAULT_GRAPH_CODEC.decode(record.graph_descriptor), expected)
+        self.assertEqual(self.pins(), original)
