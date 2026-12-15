@@ -244,7 +244,7 @@ class HealthReceiverDecoders:
         return binding
 
 
-__all__ = ["GatewayHealthReceiverTrust", "WorkloadHealthReceiverTrust", "HealthReceiverSelection",
+__all__ = ["CurrentReceiverSource", "GatewayHealthReceiverTrust", "WorkloadHealthReceiverTrust", "HealthReceiverSelection",
            "HealthReceiverDecoder", "HealthReceiverDecoderBinding", "HealthReceiverDecoders", "HealthReceiverTrustError"]
 
 
