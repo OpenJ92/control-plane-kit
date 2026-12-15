@@ -29,11 +29,14 @@ class FirstManagementBindingTests(unittest.TestCase):
         desired = desired.update_node(replace(gateway, endpoints={**gateway.endpoints, "control": control}))
         peer = desired.node("peer")
         peer_doc = self.fx.wrapper_codec.decode_bytes(peer.configuration_artifacts[0].content.encode())
-        extra = replace(peer_doc, target=replace(peer_doc.target, receiver_id="d" * 32,
+        dual = self.fx.wrapper_codec.decode_bytes(
+            self.fx.artifact(desired, "workload", "receiver").content.encode())
+        extra = replace(dual, target=replace(peer_doc.target, receiver_id="d" * 32,
             node_id=replace(peer_doc.target.node_id, value="other")))
         extra_file = replace(peer.configuration_artifacts[0],
             content=self.fx.wrapper_codec.encode_bytes(extra).decode(), source_digest=None)
-        other = replace(peer, node_id="other", block_spec=replace(peer.block_spec, role_id="other"),
+        other = replace(peer, node_id="other", block_spec=replace(peer.block_spec, role_id="other",
+            control_surfaces=(dual.declaration.surface,)),
             configuration_artifacts=(extra_file,),
             endpoints={"control": Endpoint(LiteralAddress("http://other:8000"), Protocol.HTTP)})
         runtime = desired.runtimes["runtime"]
@@ -158,6 +161,14 @@ class FirstManagementBindingTests(unittest.TestCase):
             with self.subTest(checks=checks):
                 previous = replace(old, block_spec=replace(old.block_spec, verification=VerificationContract(checks)))
                 self.fx.refused(current.update_node(previous), authored)
+
+    def test_legacy_transition_must_preserve_the_retained_peers_readiness_check(self):
+        current, desired = self.pair()
+        wire = self.authored_wire(desired)
+        wire["management_edges"]["other-alias"]["check"] = "liveness"
+        changed = self.codec.decode(wire)
+        self.assertEqual(self.fx.routes(desired), self.fx.routes(changed))
+        self.fx.refused(current, changed)
 
     def test_capability_metadata_must_follow_each_product_contract(self):
         current, desired = self.pair()
