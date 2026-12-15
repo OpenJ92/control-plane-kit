@@ -110,12 +110,24 @@ class CurrentHealthObservationExecutionTests(CurrentHealthObservationFixture, un
 
     def test_clock_regression_refuses_first_effect_and_retains_receipt(self):
         self.calls = []
-        stamps = iter(('2026-12-15T01:40:00Z', '2026-12-15T01:39:59Z', '2026-12-15T01:39:58Z'))
+        stamps = iter(('2026-12-15T01:40:00.900000Z', '2026-12-15T01:40:00.100000Z', '2026-12-15T01:40:00.050000Z'))
         result = asyncio.run(self.service(clock=lambda: next(stamps)).observe(self.actor, node_id='api',
             provider_socket_name='http', health_kind='liveness', idempotency_key='clock-regression'))
         self.assertEqual((result['status'], result['reason']), ('failed', 'clock-regressed'))
         self.assertEqual(result['completed_at'], result['requested_at'])
         self.assertEqual(self.calls, [])
+
+    def test_backward_clock_after_send_preserves_correlated_verdict_or_uncertainty(self):
+        self.calls = []
+        for lost_reply in (False, True):
+            self.lose_reply = lost_reply
+            stamps = iter(('2026-12-15T01:40:00.900000Z',) * 4 + ('2026-12-15T01:40:00.100000Z',))
+            receipt = asyncio.run(self.service(clock=lambda: next(stamps)).observe(self.actor, node_id='api',
+                provider_socket_name='http', health_kind='liveness', idempotency_key='sent-' + str(lost_reply)))
+            self.assertEqual((receipt['status'], receipt['outcome']),
+                ('uncertain', None) if lost_reply else ('observed', 'healthy'))
+            self.assertEqual(receipt['completed_at'], receipt['requested_at'])
+        self.assertEqual(len(self.calls), 2)
 
     def service(self, *, offline=False, **options):
         service_type = getattr(importlib.import_module('control_plane_kit_operations'), 'CurrentHealthObservationService', None)
