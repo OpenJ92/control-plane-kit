@@ -160,8 +160,12 @@ _WORKSPACE_ATTEMPT = _object(**{**_ATTEMPT_FIELDS, "source_linked": "src.session
         "JOIN cpk_operation_sessions a_s ON a_s.session_id=ar.session_id "
         "WHERE ar.request_id=q.approval_request_id AND a_s.workspace_id=s.workspace_id)")
 _MARKER_DETAILS = f"""
-SELECT {_time("m.created_at")},m.tag,{_text("m.item_id")},m.revision,{_text("m.graph_id")},d.detail
-FROM candidates m
+SELECT {_time("m.created_at")},m.tag,{_text("m.item_id")},m.revision,
+       CASE WHEN m.visible THEN {_text("m.graph_id")} END,d.detail
+FROM (
+    SELECT *, row_number() OVER (ORDER BY created_at,tag,item_id,revision) <= %s AS visible
+    FROM candidates
+) m
 LEFT JOIN LATERAL (
     SELECT {_WORKSPACE_ATTEMPT}::text AS detail
     FROM cpk_activity_runs c JOIN cpk_execution_requests q ON q.request_id=c.request_id
@@ -169,7 +173,7 @@ LEFT JOIN LATERAL (
     JOIN cpk_operation_sessions s ON s.session_id=p.session_id
     {_EVIDENCE_JOINS}
     {_RECEIPT_JOINS}
-    WHERE m.tag=1 AND c.run_id=m.item_id
+    WHERE m.visible AND m.tag=1 AND c.run_id=m.item_id
 ) d ON true
 ORDER BY m.created_at,m.tag,m.item_id,m.revision
 """
@@ -229,14 +233,17 @@ class PostgresRevisionHistoryStore:
             seek = "WHERE (created_at,tag,item_id,revision) > (%s,%s,%s,%s)"
             params.extend((encode_postgres_cursor_timestamp(cursor.instant),
                            0 if cursor.kind == "revision" else 1, cursor.item_id, cursor.revision))
-        params.append(limit + 1)
+        params.extend((limit + 1, limit))
         rows = self.connection.execute(_MARKERS.format(seek=seek) + _MARKER_DETAILS, tuple(params)).fetchall()
         items = []
         positions = []
         for instant, tag, identity, ordinal, graph_id, detail in rows:
-            _general_identifier(graph_id)
             kind = "revision" if tag == 0 else "run"
             positions.append(WorkspaceHistoryCursor(scope.workspace_id, instant, kind, identity, ordinal))
+            if len(positions) > limit:
+                # Validate only the seek identity. The next page owns its evidence.
+                break
+            _general_identifier(graph_id)
             if tag == 0:
                 items.append(dict(kind=kind, draft_id=identity, revision=ordinal,
                                   graph_id=graph_id, created_at=instant))
@@ -247,8 +254,8 @@ class PostgresRevisionHistoryStore:
                 run = self._attempt(scope, row, graph_id)
                 items.append(dict(kind=kind, **{key: run[key] for key in (
                     "run_id", "plan_id", "created_at", "status", "attempt", "source", "advancement")}))
-        next_cursor = positions[limit-1] if len(items) > limit else None
-        return WorkspaceHistoryPage(scope.workspace_id, tuple(items[:limit]), next_cursor)
+        next_cursor = positions[limit - 1] if len(positions) > limit else None
+        return WorkspaceHistoryPage(scope.workspace_id, tuple(items), next_cursor)
 
     def _parent(self, scope):
         if type(scope) is not RevisionReadScope:

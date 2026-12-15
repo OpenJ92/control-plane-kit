@@ -102,7 +102,7 @@ consumer = "InstanceReadService revision preparation and attempt history pages"
 module = "control_plane_kit_operations.postgres.revision_history_store"
 selector = "PostgresRevisionHistoryStore.workspace_page"
 category = "public-paged"
-sql = "workspace revision and run keyset, LIMIT plus one at most eleven markers before bounded source and receipt decoding. PostgreSQL scan and sort work may grow with history"
+sql = "workspace revision and run keyset, at most ten visible markers with bounded source and receipt decoding plus one lookahead identity. PostgreSQL scan and sort work may grow with history"
 consumer_kind = "production"
 consumer = "WorkspaceHistoryReadService paged workspace chronology"
 

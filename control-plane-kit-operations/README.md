@@ -627,12 +627,19 @@ records its own identity even when its saved origin is unavailable. Use its
 `run_id` with the Run Graph reader below. Only a verified advancement receipt
 establishes that a run advanced Current.
 
+A run marker reports a recorded workspace attempt. Opening its Run Graph
+independently validates the retained approval, plan and evidence. A conflicting
+same-workspace approval can leave the marker visible and the detail unavailable.
+Every call needs a freshly authorized context. Reusing an older context cannot
+detect a grant revoked since it was issued.
+
 Each page uses one read-only snapshot. Continue with `cursor=page.next_cursor`
 when present. At equal creation times revisions precede runs, with bytewise
 IDs and numeric revision numbers breaking ties. New records after the cursor
 can appear on the next page. Refresh from the beginning to see insertions at
-earlier positions. The database returns up to ten markers and one lookahead
-with bounded evidence. Its scan and sort work may still grow with history.
+earlier positions. The database returns up to ten markers with bounded evidence
+and one extra identity to signal continuation. The following page owns that
+identity’s evidence. Scan and sort work may still grow with history.
 
 ## Inspect one run
 

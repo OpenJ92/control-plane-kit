@@ -121,6 +121,40 @@ class WorkspaceHistoryTests(RevisionHistoryFixture, unittest.TestCase):
             sizes.append(observed.value_bytes)
         self.assertEqual(sizes[0], sizes[1])
 
+    def test_bad_retry_evidence_on_next_page_does_not_suppress_visible_runs(self):
+        draft = self.selected()
+        plan = self.plan(self.program().prepare(self.prepare_command(draft)))
+        first = self.recorded_run(plan, "a")
+        second = self.recorded_run(plan, "b")
+        # Retain a valid identity but cite a predecessor from a different request.
+        self.assertEqual(self.connection.execute(
+            "UPDATE cpk_activity_runs SET attempt=2, prior_run_id=%s WHERE run_id=%s",
+            (first.run_id, second.run_id)).rowcount, 1)
+        before = self.history_truth()
+        history = self.service()
+        page = history.read("workspace-a", context=reader(), limit=2)
+        self.assertEqual([item["kind"] for item in page.items], ["revision", "run"])
+        self.assertEqual(page.items[1]["run_id"], first.run_id)
+        self.assertEqual(page.next_cursor.item_id, first.run_id)
+        with self.assertRaises(revision_history.WorkspaceHistoryReadError) as error:
+            history.read("workspace-a", context=reader(), cursor=page.next_cursor)
+        self.assertEqual(error.exception.status, 409)
+        self.assertEqual(self.history_truth(), before)
+
+    def test_recorded_run_is_not_proof_of_detail_admission(self):
+        draft = self.selected()
+        plan = self.plan(self.program().prepare(self.prepare_command(draft)))
+        run = self.recorded_run(plan, "a")
+        other = self.start_session("workspace-a")
+        self.assertEqual(self.connection.execute(
+            "UPDATE cpk_approval_requests SET session_id=%s WHERE request_id=%s",
+            (other, "approval-a")).rowcount, 1)
+        page = self.service().read("workspace-a", context=reader())
+        self.assertEqual(page.items[-1]["run_id"], run.run_id)
+        with self.assertRaises(RunGraphReadError) as error:
+            RunGraphReadService(self.unit_of_work).read("workspace-a", run.run_id, context=reader())
+        self.assertEqual(error.exception.status, 409)
+
     def test_success_and_verified_advancement_remain_distinct(self):
         import test_revision_history_advancement as receipts
         fixture = receipts.RevisionHistoryAdvancementTests()
@@ -132,13 +166,17 @@ class WorkspaceHistoryTests(RevisionHistoryFixture, unittest.TestCase):
             page = service.read("workspace-a", context=reader())
             # The workspace includes the deployment that established the old
             # Current, even though that deployment targeted another graph.
-            original, run = [item for item in page.items if item["kind"] == "run"]
+            times = [item["created_at"] for item in page.items]
+            self.assertEqual(times, sorted(times))
+            runs = [item for item in page.items if item["kind"] == "run"]
             origin = fixture.fixture.origin_acceptance
-            self.assertEqual(original["run_id"], origin.run_id)
+            target = fixture.fixture.command().run_id
+            self.assertCountEqual([item["run_id"] for item in runs], [origin.run_id, target])
+            by_id = {item["run_id"]: item for item in runs}
+            original = by_id[origin.run_id]
             self.assertEqual(original["advancement"]["state"], "accepted")
             self.assertEqual(original["advancement"]["receipt"]["event_id"], origin.event.event_id)
-            self.assertEqual(run["run_id"], fixture.fixture.command().run_id)
-            return run
+            return by_id[target]
 
         before = run_marker()
         self.assertEqual(before["advancement"]["state"], "none-recorded")
