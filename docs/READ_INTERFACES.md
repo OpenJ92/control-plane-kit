@@ -671,3 +671,19 @@ ten recorded rows can mean seven against the activity and three during
 command preparation. Focusing on an activity keeps the full run subtotal
 beside the selected activity's own subtotal. All counts use the existing
 workspace read permission.
+
+## Current receiver health
+
+Use `request_current_health_observation` to ask for one fresh liveness or
+readiness result. Supply the workspace, node ID, provider socket name, health
+kind and an idempotency key. CPK takes the receiver, gateway and route from
+the workspace's Current graph. The HTTP counterpart is
+`POST /workspaces/{workspace_id}/health-observations`.
+
+Keep the returned observation ID. A fresh client can call
+`get_current_health_observation`, or
+`GET /workspaces/{workspace_id}/health-observations/{observation_id}`, to read
+the recorded result. Use the same operator identity and workspace. The receipt
+identifies the graph and receiver, records when the check was requested, and
+distinguishes a workload verdict from a failure to obtain one. Reading the
+receipt performs no gateway or Secrets call.
