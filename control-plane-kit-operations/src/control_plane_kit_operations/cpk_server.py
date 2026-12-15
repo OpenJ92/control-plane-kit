@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from contextlib import contextmanager
 from copy import deepcopy
 from dataclasses import dataclass, field, replace
 import json
@@ -504,6 +505,7 @@ _ROUTE_AUTHORIZATION_POLICIES: dict[str, RouteAuthorizationPolicy] = {
     "read.secret-reference-detail": RouteAuthorizationPolicy(
         required_scopes=(PolicyScope.SECRET_PROVIDER_READ,)
     ),
+    "read.current-health-observation": _WORKSPACE_READ,
     "read.gateway-probe-timeline": _WORKSPACE_READ,
     "read.gateway-probe-detail": _WORKSPACE_READ,
     "read.delegation-keys": RouteAuthorizationPolicy(
@@ -550,6 +552,10 @@ _ROUTE_AUTHORIZATION_POLICIES: dict[str, RouteAuthorizationPolicy] = {
     "command.secret-reference.revoke": RouteAuthorizationPolicy(
         required_scopes=(PolicyScope.SECRET_PROVIDER_REVOKE,)
     ),
+    "command.current-health.observe": RouteAuthorizationPolicy(required_scopes=(
+        PolicyScope.NODE_CONTROL_EXECUTE, PolicyScope.NODE_CONTROL_READ,
+        PolicyScope.DELEGATION_KEY_USE, PolicyScope.SECRET_PROVIDER_USE,
+    )),
     "command.gateway-probe.request": RouteAuthorizationPolicy(
         required_scopes=(
             PolicyScope.GATEWAY_PROBE_USE,
@@ -684,6 +690,10 @@ class CpkServerOperationsApplication:
 
     async def handle_async(self, request: CpkServerRouteRequest) -> Mapping[str, object]:
         request = self._prepare(request)
+        if request.route_id == "command.current-health.observe" and request.service_role is ControlPlaneServiceRole.OBSERVATION:
+            service = self.services[request.service_role]
+            if isinstance(service, CpkServerObservationService):
+                return await service.observe(request)
         if request.service_role is ControlPlaneServiceRole.EXECUTION:
             service = self.services[request.service_role]
             if isinstance(service, CpkServerExecutionService):
@@ -768,13 +778,22 @@ class CpkServerReadService:
         unit_of_work_factory: Callable[[], Any],
         *,
         lease_renewal=None,
+        current_health_observations=None,
         clock: Callable[[], object] | None = None,
     ) -> None:
         self._unit_of_work_factory = unit_of_work_factory
         self._clock = clock
         self._renewal = lease_renewal
+        self._current_health = current_health_observations
 
     def handle(self, request: CpkServerRouteRequest) -> Mapping[str, object]:
+        if request.route_id == "read.current-health-observation":
+            args = _current_health_arguments(request, receipt=True)
+            context = _trusted_context(request, values=args)
+            if self._current_health is None:
+                raise _service_not_configured(request)
+            with _current_health_errors():
+                return self._current_health.receipt(context, observation_id=_text(args, "observation_id"))
         if request.route_id in {"read.execution-lease-renewal", "read.execution-lease-renewal-receipt"}:
             return _handle_lease_renewal(request, self._renewal)
         if request.route_id in ("read.prepared-replacement-handoff", "read.health-reobservation"):
@@ -2123,6 +2142,65 @@ class CpkServerExecutionService:
         raise CpkServerApplicationError(*failure)
 
 
+def _current_health_arguments(request: CpkServerRouteRequest, *, receipt: bool) -> dict[str, object]:
+    path_keys = {"workspace_id", "observation_id"} if receipt else {"workspace_id"}
+    body_keys = set() if receipt else {"node_id", "provider_socket_name", "health_kind", "idempotency_key"}
+    path, body = request.path_parameters, request.payload
+    if request.surface == "http" and set(path) == path_keys and set(body) == body_keys:
+        return {**path, **body}
+    if request.surface == "mcp" and not path and set(body) == path_keys | body_keys:
+        return dict(body)
+    raise CpkServerApplicationError(400, "health observation arguments are malformed")
+
+
+@contextmanager
+def _current_health_errors():
+    from control_plane_kit_operations.current_health_observations import (
+        CurrentHealthObservationConflict, CurrentHealthObservationDenied, CurrentHealthObservationInvalid,
+        CurrentHealthObservationNotFound, CurrentHealthObservationUnavailable,
+    )
+    try:
+        yield
+        return
+    except CurrentHealthObservationDenied:
+        failure = (403, "current health observation authority is denied")
+    except CurrentHealthObservationNotFound:
+        failure = (404, "health observation was not found")
+    except CurrentHealthObservationConflict:
+        failure = (409, "health observation conflicts with current or recorded state")
+    except CurrentHealthObservationInvalid:
+        failure = (400, "health observation arguments are malformed")
+    except CurrentHealthObservationUnavailable:
+        failure = (503, "current health observation is unavailable")
+    raise CpkServerApplicationError(*failure)
+
+
+class CpkServerObservationService:
+    def __init__(self, gateway_probes, current_health_observations):
+        self._probes = gateway_probes
+        self._current_health = current_health_observations
+
+    def handle(self, request):
+        if request.route_id == "command.current-health.observe":
+            _trusted_context(request)
+            raise CpkServerApplicationError(503, "health observation requires asynchronous dispatch")
+        return self._probes.handle(request)
+
+    async def observe(self, request):
+        args = _current_health_arguments(request, receipt=False)
+        context = _trusted_context(request, values=args)
+        if self._current_health is None:
+            raise _service_not_configured(request)
+        with _current_health_errors():
+            return await self._current_health.observe(
+                context,
+                node_id=_text(args, "node_id"),
+                provider_socket_name=_text(args, "provider_socket_name"),
+                health_kind=_text(args, "health_kind"),
+                idempotency_key=_text(args, "idempotency_key"),
+            )
+
+
 class CpkServerGatewayProbeService:
     """Public route adapter for operations-owned delegated gateway probes."""
 
@@ -2833,6 +2911,7 @@ def cpk_server_services(
     operations: OperationCommandService | None = None,
     advancement: CurrentGraphAdvancementCommandService | None = None,
     gateway_probes: GatewayProbeCommandService | None = None,
+    current_health_observations=None,
     deployment_program: DeploymentProgram | None = None,
     workspace_administration: CpkServerWorkspaceAdministrationService | None = None,
     provider_policy_administration: CpkServerProviderPolicyAdministrationService
@@ -2898,11 +2977,13 @@ def cpk_server_services(
             unit_of_work_factory,
             clock=clock,
             lease_renewal=renewal,
+            current_health_observations=current_health_observations,
         ),
-        ControlPlaneServiceRole.OBSERVATION: (
+        ControlPlaneServiceRole.OBSERVATION: CpkServerObservationService(
             CpkServerUnsupportedService(ControlPlaneServiceRole.OBSERVATION)
             if gateway_probes is None
-            else CpkServerGatewayProbeService(gateway_probes)
+            else CpkServerGatewayProbeService(gateway_probes),
+            current_health_observations,
         ),
         ControlPlaneServiceRole.RECOVERY: CpkServerRecoveryService(renewal),
         ControlPlaneServiceRole.AUTHORIZATION: CpkServerAuthorizationService(
