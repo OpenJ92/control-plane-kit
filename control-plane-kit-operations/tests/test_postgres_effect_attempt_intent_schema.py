@@ -116,7 +116,7 @@ class PostgresEffectAttemptIntentSchemaTests(
         self.assertEqual(len(contract.indexes), 223)
         self.assertEqual(
             sum(value.kind == "f" for value in contract.constraints),
-            197,
+            199,
         )
         columns = tuple(
             value.name for value in contract.columns if value.relation == RELATION
@@ -400,7 +400,7 @@ class PostgresEffectAttemptIntentSchemaTests(
             "sha256=c2a91ad283d9795845e35ac5ab08b36c9a24d6f7ff5d379278aebed2d10da36a",
             atlas,
         )
-        self.assertIn("foreign-keys=197", atlas)
+        self.assertIn("foreign-keys=199", atlas)
         for name in (*EXPECTED_KEYS, *EXPECTED_FOREIGN_KEYS):
             with self.subTest(name=name):
                 self.assertIn(name, atlas)
