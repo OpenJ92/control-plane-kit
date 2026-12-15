@@ -9,6 +9,7 @@ from control_plane_kit_core.topology.graph import (
     GraphConstructionError,
     GraphIdentityKind,
     LiteralAddress,
+    ManagementEdge,
     Node,
     RuntimeRecord,
     SecretReferenceAddress,
@@ -73,10 +74,12 @@ from control_plane_kit_core.topology.changes import (
     UnsupportedReason,
 )
 from control_plane_kit_core.topology.diff import diff_graphs
-from control_plane_kit_core.topology.compiler import compile_recipe, compile_topology
+from control_plane_kit_core.topology.compiler import compile_recipe, compile_topology, render_management_routes
 from control_plane_kit_core.types import SocketBinding
 
 __all__ = [
+    "ManagementEdge",
+    "render_management_routes",
     "RuntimeManagementValue",
     "management_ingress_for_health_read",
     "AddedChange",

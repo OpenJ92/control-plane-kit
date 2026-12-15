@@ -40,7 +40,7 @@ from control_plane_kit_core.lifecycle import (
     ResourcePersistence,
 )
 from control_plane_kit_core.node_control import (
-    MAX_NODE_CONTROL_SURFACES,
+    MAX_NODE_CONTROL_SURFACES, NodeHealthReadKind,
     WorkloadNodeControlSurfaceDescriptorCodec,
 )
 from control_plane_kit_core.public_ingress import NamedPublicIngress, NamedPublicIngressCodec
@@ -53,7 +53,10 @@ from control_plane_kit_core.runtime_authority import (
     RuntimeAuthorityReferenceCodec,
     RuntimeEffectContractError,
 )
+from control_plane_kit_core.receiver_management_routes import ReceiverManagementRoutesCodec, ReceiverManagementRoutesError
+from control_plane_kit_core.topology.compiler import render_management_routes
 from control_plane_kit_core.topology.graph import (
+    ManagementEdge,
     DeploymentGraph,
     Edge,
     Endpoint,
@@ -220,6 +223,8 @@ class GraphDescriptorCodec:
                 )
             ],
         }
+        if graph.management_edges:
+            descriptor["management_edges"] = {edge.edge_id: edge.descriptor() for edge in graph.management_edges}
         if graph.delegation_authorities:
             descriptor["delegation_authorities"] = [
                 value.descriptor() for value in graph.delegation_authorities
@@ -258,6 +263,20 @@ class GraphDescriptorCodec:
             graph = graph.add_node(self._decode_node(str(node_id), _mapping(value, "node")))
         for edge_id, value in sorted(_mapping(top.get("edges", {}), "edges").items()):
             graph = graph.add_edge(self._decode_edge(str(edge_id), _mapping(value, "edge")))
+        if "management_edges" in top:
+            edges = []
+            for key, raw in _mapping(top["management_edges"], "management_edges").items():
+                item = _mapping(raw, "management edge")
+                try:
+                    edges.append(ManagementEdge(key, _text(item, "gateway"), _text(item, "member"),
+                        _text(item, "socket") if "socket" in item else None,
+                        NodeHealthReadKind(_text(item, "check")) if "check" in item else None))
+                except (TypeError, ValueError):
+                    raise MalformedGraphDescriptor("invalid management edge") from None
+            try:
+                graph = replace(graph, management_edges=tuple(edges))
+            except (TypeError, ValueError):
+                raise MalformedGraphDescriptor("invalid management edge set") from None
         for value in _list(top.get("public_ingresses", [])):
             graph = graph.add_public_ingress(
                 NamedPublicIngressCodec().decode(
@@ -460,6 +479,19 @@ class GraphDescriptorCodec:
                     raise InvalidGraphReference(
                         f"endpoint {node_id}.{name} protocol does not match provider"
                     )
+        for gateway_id in sorted({edge.gateway for edge in graph.management_edges}):
+            try:
+                expected = render_management_routes(graph, gateway_id)
+                installed = []
+                for artifact in graph.node(gateway_id).configuration_artifacts:
+                    try:
+                        installed.append(ReceiverManagementRoutesCodec().decode_bytes(artifact.content.encode("utf-8")))
+                    except ReceiverManagementRoutesError:
+                        continue
+                if installed != [expected]:
+                    raise ValueError("inconsistent routes")
+            except (KeyError, ValueError, TypeError, AttributeError):
+                raise InvalidGraphReference("management edges do not match declared receivers and routes") from None
         for edge_id, edge in graph.edges.items():
             if edge_id != edge.edge_id:
                 raise InvalidGraphReference(f"edge key does not match edge_id {edge_id!r}")

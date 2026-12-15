@@ -8,6 +8,7 @@ from enum import Enum
 import hashlib
 import re
 
+from control_plane_kit_core.capabilities import CapabilityName
 from control_plane_kit_core.configuration import ConfigurationMediaType, ConfigurationFileMode, single_file_content_edit
 from control_plane_kit_core.environment import PublicStaticEnvironmentBinding
 from control_plane_kit_core.http_verification_sample_installation import (
@@ -565,6 +566,84 @@ def _retained_configuration_target(current, desired, diff):
     return node_id
 
 
+def _first_receiver_shape(current, desired):
+    """One new callable binding. Every other installed route must survive."""
+    old, new = current.graph, desired.graph
+    if not new.management_edges or not set(old.management_edges) < set(new.management_edges):
+        return None
+    if old.management_edges and len(new.management_edges) != len(old.management_edges) + 1:
+        return None
+    added = [edge for edge in new.management_edges if edge not in old.management_edges]
+    gateways = {edge.gateway for edge in added}
+    if len(gateways) != 1 or any(edge.socket is None for edge in added):
+        return None
+    gateway_id, = gateways
+    if gateway_id not in old.nodes:
+        return None
+    left, right = old.nodes[gateway_id], new.nodes[gateway_id]
+    prior, successor = _unique_receiver_routes(left), _unique_receiver_routes(right)
+    if not prior or not successor or not _retained_update_eligible(left, right):
+        return None
+    original_file, original = prior
+    changed_file, changed = successor
+    # The graph codec has independently re-rendered the new routes from the
+    # explicit edges. Only an exact old target can count as a legacy match.
+    extra = [route for route in changed.targets if route not in original.targets]
+    if (len(extra) != 1 or original.gateway_target != changed.gateway_target
+            or tuple(route for route in changed.targets if route != extra[0]) != original.targets
+            or replace(changed_file, content=original_file.content, source_digest=original_file.source_digest)
+                != original_file):
+        return None
+    route, = extra
+    node_id = route.target.node_id.value
+    edge = next((item for item in added if item.edge_id == route.target_id), None)
+    if (not edge or edge.check is not NodeHealthReadKind.READINESS or node_id not in old.nodes
+            or any(item.target.node_id.value == node_id for item in original.targets)):
+        return None
+    before, after = old.nodes[node_id], new.nodes[node_id]
+    runtime_id = after.runtime_id
+    if (node_id in (gateway_id, _management_ingress(new, runtime_id).connector_node_id)
+            or new.runtimes[runtime_id].kind is not RuntimeKind.DOCKER
+            or not _retained_update_eligible(before, after, declared_checks=True)
+            or before.runtime_authority_deliveries or after.runtime_authority_deliveries
+            or before.block_spec.control_surfaces or before.configuration_artifacts
+            or before.block_spec.gateway_transit or after.block_spec.gateway_transit
+            or before.block_spec.health_path or _independent_verification(after)
+            or not before.block_spec.verification.checks
+            or any(type(check) is not HttpCheck for check in before.block_spec.verification.checks)
+            or len(after.configuration_artifacts) != 1
+            or after.block_spec.control_surfaces != (route.declaration.surface,)):
+        return None
+    try:
+        previous, following = _pinned_product_identity(before), _pinned_product_identity(after)
+    except (ValueError, KeyError, TypeError, AttributeError, OverflowError):
+        return None
+    pins = ("product_identity", "product_descriptor_digest", "oci_image")
+    if ((previous.namespace, previous.name) != (following.namespace, following.name)
+            or following.contract_revision <= previous.contract_revision
+            or any(before.metadata[k] == after.metadata[k] for k in pins)
+            or before.metadata["oci_image"].partition("@")[0] != after.metadata["oci_image"].partition("@")[0]
+            or {**after.metadata, **{k: before.metadata[k] for k in pins}} != before.metadata):
+        return None
+    health = {CapabilityName.HEALTH_CHECKABLE, CapabilityName.NODE_CONTROLLABLE}
+    if (set(after.block_spec.capabilities) != set(before.block_spec.capabilities) | health
+            or replace(after.block_spec, control_surfaces=(), capabilities=before.block_spec.capabilities,
+                       verification=before.block_spec.verification) != before.block_spec):
+        return None
+    env_key = WORKLOAD_NODE_CONTROL_CONFIGURATION_ENVIRONMENT
+    remaining = tuple(item for item in after.public_environment if item.name != env_key)
+    if remaining != before.public_environment:
+        return None
+    restored_member = replace(after, block_spec=before.block_spec, metadata=before.metadata,
+                              configuration_artifacts=(), public_environment=remaining)
+    restored_gateway = replace(right, configuration_artifacts=tuple(
+        original_file if item == changed_file else item for item in right.configuration_artifacts))
+    restored = new.update_node(restored_gateway).update_node(restored_member)
+    if replace(restored, management_edges=old.management_edges) != old:
+        return None
+    return node_id, gateway_id, runtime_id
+
+
 def _managed_declaration_update_shape(current, desired, diff):
     """One health-only workload successor and its exact retained gateway route."""
     if len(diff.changes) != 4 or any(not isinstance(change, ModifiedChange)
@@ -812,6 +891,20 @@ def compile_managed_update_activity_plan(current: ValidatedGraph, desired: Valid
     """Derive closed managed updates, including coupled declaration/route changes."""
     _require_pair(current, desired)
     diff = diff_graphs(current, desired)
+    if any(isinstance(change.subject, FieldSubject) and change.subject.field is StructuralField.MANAGEMENT_EDGE
+           for change in diff.changes):
+        shape = _first_receiver_shape(current, desired)
+        if shape is None:
+            return _review_blocked(compile_graph_activity_plan(current, desired), diff)
+        # Management relations constrain the affected operations. They do not
+        # introduce ordinary connect/start activities or change snapshot pins.
+        effective = replace(diff, changes=tuple(change for change in diff.changes
+            if not (isinstance(change.subject, FieldSubject)
+                    and change.subject.field is StructuralField.MANAGEMENT_EDGE)))
+        base = _compile_graph_activity_plan(current, desired, diff=effective)
+        if not base.ready_for_execution:
+            return base
+        return _declaration_update_plan(base, shape) or _review_blocked(base, diff)
     base = compile_graph_activity_plan(current, desired)
     if (not diff.changes or _managed_configuration_update_shape(current, desired, diff)
             or _managed_image_update_shape(current, desired, diff)

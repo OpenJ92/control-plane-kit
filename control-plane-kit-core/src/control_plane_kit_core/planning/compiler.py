@@ -405,6 +405,8 @@ def _compile_change(change: StructuralChange) -> tuple[_ActivityDraft, ...]:
                     ActivityImpact.DISRUPTIVE,
                 ),
             )
+        case ModifiedChange(subject=FieldSubject(field=StructuralField.MANAGEMENT_EDGE)):
+            return (_review(change, change.subject, ReviewReason.UNSUPPORTED_CHANGE),)
         case ModifiedChange(subject=FieldSubject(owner=GraphSubject())):
             return ()
         case UnsupportedChange(subject=subject):

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field, replace
 from enum import StrEnum
+import re
 from typing import Mapping
 from urllib.parse import urlsplit
 
@@ -30,6 +31,7 @@ from control_plane_kit_core.secrets import (
     secret_delivery_sort_key,
 )
 from control_plane_kit_core.lifecycle import OWNED_EPHEMERAL, ResourceLifecycle
+from control_plane_kit_core.node_control import NodeHealthReadKind
 from control_plane_kit_core.public_ingress import NamedPublicIngress
 from control_plane_kit_core.runtime_management import RuntimeManagement
 from control_plane_kit_core.runtime_authority import (
@@ -401,6 +403,33 @@ class GraphConstructionError(ValueError):
 
 
 @dataclass(frozen=True)
+class ManagementEdge:
+    """An authored relationship. A membership without a socket cannot be called."""
+
+    edge_id: str
+    gateway: str
+    member: str
+    socket: str | None = None
+    check: NodeHealthReadKind | None = None
+
+    def __post_init__(self) -> None:
+        if type(self.edge_id) is not str or not re.fullmatch(r"[a-z][a-z0-9_.-]{0,127}", self.edge_id):
+            raise ValueError("invalid management edge id")
+        if not all(type(value) is str and value.strip() for value in (self.gateway, self.member)):
+            raise ValueError("management edge needs a gateway and member")
+        if self.socket is None and self.check is None:
+            return
+        if type(self.socket) is not str or not self.socket.strip() or type(self.check) is not NodeHealthReadKind:
+            raise ValueError("management binding needs an exact socket and check")
+
+    def descriptor(self) -> dict[str, str]:
+        fields = {"gateway": self.gateway, "member": self.member}
+        if self.socket is not None:
+            fields.update(socket=self.socket, check=self.check.value)
+        return fields
+
+
+@dataclass(frozen=True)
 class DeploymentGraph:
     """Pure compiled topology."""
 
@@ -410,8 +439,18 @@ class DeploymentGraph:
     runtimes: Mapping[str, RuntimeRecord] = field(default_factory=dict)
     public_ingresses: tuple[NamedPublicIngress, ...] = ()
     delegation_authorities: tuple[DelegationAuthorityBinding, ...] = ()
+    management_edges: tuple[ManagementEdge, ...] = field(default=(), kw_only=True)
 
     def __post_init__(self) -> None:
+        if type(self.management_edges) is not tuple or any(
+            type(edge) is not ManagementEdge for edge in self.management_edges
+        ):
+            raise TypeError("management edges must be typed bindings")
+        if len({edge.edge_id for edge in self.management_edges}) != len(self.management_edges):
+            raise ValueError("duplicate management edge id")
+        if len({(edge.gateway, edge.member, edge.socket) for edge in self.management_edges}) != len(self.management_edges):
+            raise ValueError("duplicate management relationship")
+        object.__setattr__(self, "management_edges", tuple(sorted(self.management_edges, key=lambda edge: edge.edge_id)))
         identities = tuple(ingress.ingress_id for ingress in self.public_ingresses)
         if len(set(identities)) != len(identities):
             duplicate = next(
