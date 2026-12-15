@@ -313,9 +313,10 @@ class FirstReceiverAdmissionTests(unittest.TestCase):
             selected = replace(value, management_edges=edges)
             content = ROUTES.encode_bytes(render_management_routes(selected, "gateway")).decode()
             gateway = selected.node("gateway")
-            return selected.update_node(replace(gateway, configuration_artifacts=tuple(
+            artifacts = tuple(sorted(
                 replace(item, content=content, source_digest=None)
-                if item.artifact_id == "gateway-health-targets" else item for item in gateway.configuration_artifacts)))
+                if item.artifact_id == "gateway-health-targets" else item for item in gateway.configuration_artifacts))
+            return selected.update_node(replace(gateway, configuration_artifacts=artifacts))
 
         self_edge = ManagementEdge("self", "gateway", "gateway", "http", NodeHealthReadKind.READINESS)
         target = ManagementEdge("api", "gateway", "api", "http", NodeHealthReadKind.READINESS)
@@ -337,6 +338,48 @@ class FirstReceiverAdmissionTests(unittest.TestCase):
             else item for item in plan.activities))
         self.assertNotEqual(plan, changed)
         self.assertTrue(runtime_management_execution_is_unsupported(current, desired, changed,
+            registered_products=products, derivation_profile=PROFILE))
+
+        for item in plan.activities:
+            if type(item.operation) is not ReconcileNode:
+                continue
+            context = _context(activity=replace(item, dependencies=()), base_graph=current,
+                desired_graph=desired, registered_products=products)
+            context = replace(context, activity=item, plan_record=replace(context.plan_record,
+                plan=plan, derivation_profile=PROFILE))
+            material, = runtime_effect_request_for_context(context).products
+            node = desired.node(item.operation.target.node_id)
+            self.assertEqual(material.public_environment, node.public_environment)
+            self.assertEqual(material.product.runtime_contract.configuration_artifacts, node.configuration_artifacts)
+
+    def test_first_receiver_requires_both_products_registered_and_the_same_port(self):
+        from tests.required_configuration_fixture import bind_document, required_registration
+        current, desired, products = self.pair()
+        for item in products:
+            with self.subTest(product=item.reference.identity.key):
+                self.refused(current, desired, tuple(p for p in products if p != item))
+                self.refused(current, desired, tuple(replace(p, status=RegisteredProductStatus.REVOKED)
+                    if p == item else p for p in products))
+        *peers, old, new = products
+        self.refused(current, desired, (*peers, replace(old, workspace_id="workspace-b"), new))
+        self.refused(current, desired, (*products, new))
+        product = old.descriptor_document.product
+        contract = product.runtime_contract
+        port, = contract.provider_ports
+        for changed in (replace(contract, provider_ports=(replace(port, container_port=9001),)),
+                        replace(contract, public_environment=())):
+            wrong = self.registered(ProductDescriptorCodec().encode_document(replace(product, runtime_contract=changed)))
+            before = current.update_node(bind_document(current.node("api"), wrong.descriptor_document))
+            self.refused(before, desired, (*peers, wrong, new))
+        required = required_registration(new)
+        graph = desired.update_node(bind_document(desired.node("api"), required.descriptor_document))
+        selected = (*peers, old, required)
+        transition = self.transition(current, graph)
+        self.assertIs(runtime_management_plan_profile(transition, registered_products=selected), PROFILE)
+        plan = derive_activity_plan(transition, profile=PROFILE)
+        self.assertFalse(runtime_management_execution_is_unsupported(current, graph, plan,
+            registered_products=selected, derivation_profile=PROFILE))
+        self.assertTrue(runtime_management_execution_is_unsupported(current, desired, plan,
             registered_products=products, derivation_profile=PROFILE))
 
 
