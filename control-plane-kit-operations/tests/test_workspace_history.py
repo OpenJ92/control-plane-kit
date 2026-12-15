@@ -7,9 +7,10 @@ from control_plane_kit_core.operations.lifecycle import ActivityEventKind
 from control_plane_kit_core.policies import PolicyScope
 from control_plane_kit_operations.postgres import PostgresUnitOfWork
 from control_plane_kit_operations.read_services import revision_history
-from control_plane_kit_operations.read_services.run_graph import RunGraphReadService
+from control_plane_kit_operations.read_services.run_graph import RunGraphReadService, RunGraphReadError
 from control_plane_kit_operations.records import ActivityEventRecord
 from draft_catalogue_fixture import NOW, principal
+from tests.receiver_authoring_context_fixture import ReceiverAuthoringContextFixture
 from revision_history_fixture import RevisionHistoryFixture
 
 
@@ -61,3 +62,82 @@ class WorkspaceHistoryTests(RevisionHistoryFixture, unittest.TestCase):
                 detail = graph.read("workspace-a", marker["run_id"], context=reader())
                 self.assertEqual((detail.run_id, detail.plan_id), (marker["run_id"], marker["plan_id"]))
         self.assertEqual(before, self.history_truth())
+
+    def test_seek_between_equal_timestamp_runs_and_recheck_authority(self):
+        draft = self.selected()
+        plan = self.plan(self.program().prepare(self.prepare_command(draft)))
+        for label in ("a", "c"):
+            self.recorded_run(plan, label)
+        service = self.service()
+        first = service.read("workspace-a", context=reader(), limit=2)
+        cursor = first.next_cursor
+        self.assertEqual(first.items[-1]["run_id"], "run-a")
+        for label in ("0", "b"):
+            self.recorded_run(plan, label)
+        continued = service.read("workspace-a", context=reader(), cursor=cursor)
+        self.assertEqual([item["run_id"] for item in continued.items], ["run-b", "run-c"])
+        fresh = service.read("workspace-a", context=reader())
+        self.assertEqual([item["run_id"] for item in fresh.items[1:]],
+                         ["run-0", "run-a", "run-b", "run-c"])
+        revoked = principal(scopes=()).command_context("workspace-a")
+        before = self.history_truth()
+        for workspace, context, position, limit, status in (
+                ("workspace-a", revoked, cursor, 1, 403),
+                ("workspace-a", reader("workspace-b"), cursor, 1, 403),
+                ("workspace-b", reader("workspace-b"), cursor, 1, 400),
+                ("workspace-a", reader(), {"marker": "private-marker"}, 1, 400),
+                ("workspace-a", reader(), None, True, 400),
+                ("workspace-a", reader(), None, 11, 400)):
+            with self.assertRaises(revision_history.WorkspaceHistoryReadError) as error:
+                self.service(lambda: self.fail("must refuse before a read")).read(
+                    workspace, context=context, cursor=position, limit=limit)
+            self.assertEqual(error.exception.status, status)
+            self.assertNotIn("private-marker", str(error.exception))
+        self.assertEqual(service.read("workspace-b", context=reader("workspace-b")).items, ())
+        with self.assertRaises(RunGraphReadError) as error:
+            RunGraphReadService(self.unit_of_work).read("workspace-a", "run-a", context=revoked)
+        self.assertEqual(error.exception.status, 403)
+        self.assertEqual(self.history_truth(), before)
+
+    def test_read_only_snapshot_and_bounded_return_as_history_grows(self):
+        draft = self.selected()
+        plan = self.plan(self.program().prepare(self.prepare_command(draft)))
+        self.recorded_run(plan, "a")
+        self.recorded_run(plan, "b")
+        sizes = []
+        for size in (0, 12):
+            for i in range(size):
+                self.recorded_run(plan, f"c-{i}")
+            factory, observations = ReceiverAuthoringContextFixture.measured_factory(self)
+            page = self.service(factory).read("workspace-a", context=reader(), limit=2)
+            self.assertEqual(len(page.items), 2)
+            self.assertIsNotNone(page.next_cursor)
+            observed, = observations
+            self.assertEqual(observed.observation_failures, [])
+            self.assertEqual(set(observed.modes), {("repeatable read", "on")})
+            self.assertTrue(observed.connection.closed)
+            self.assertEqual(observed.data_reads, 1)
+            self.assertEqual(observed.rows, 3)
+            sizes.append(observed.value_bytes)
+        self.assertEqual(sizes[0], sizes[1])
+
+    def test_success_and_verified_advancement_remain_distinct(self):
+        import test_revision_history_advancement as receipts
+        fixture = receipts.RevisionHistoryAdvancementTests()
+        self.addCleanup(fixture.doCleanups)
+        fixture.setUp()
+        service = self.service(fixture.fixture.unit_of_work)
+
+        def run_marker():
+            page = service.read("workspace-a", context=reader())
+            run, = [item for item in page.items if item["kind"] == "run"]
+            return run
+
+        before = run_marker()
+        self.assertEqual(before["advancement"]["state"], "none-recorded")
+        self.assertEqual(before["source"]["state"], "unavailable")
+        accepted = fixture.accepted()
+        after = run_marker()
+        self.assertEqual(before["run_id"], after["run_id"])
+        self.assertEqual(after["advancement"]["state"], "accepted")
+        self.assertEqual(after["advancement"]["receipt"]["event_id"], accepted.event.event_id)

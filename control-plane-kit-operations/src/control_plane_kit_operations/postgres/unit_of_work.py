@@ -79,6 +79,12 @@ class PostgresUnitOfWork:
                 activity_id=activity_id, node_id=node_id, authority_ref=authority_ref, fence=fence)
 
     @contextmanager
+    def workspace_history_snapshot(self):
+        """Hold a single read-only snapshot for a page of revisions and runs."""
+        with self._read_snapshot() as stores:
+            yield stores.revision_history
+
+    @contextmanager
     def run_graph_snapshot(self):
         """Inspect one run using one fresh read-only transaction."""
         from .run_graph_read import RunGraphSnapshot

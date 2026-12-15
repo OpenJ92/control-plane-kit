@@ -1,13 +1,14 @@
 """Pure attribution of bounded revision history; association never grants authority."""
 from __future__ import annotations
 
+from dataclasses import asdict, dataclass
 from typing import Protocol
 from datetime import datetime
 
 from control_plane_kit_operations.advancement import CurrentGraphAdvancementError, CurrentGraphAdvancementResult
 from control_plane_kit_operations.workflows import InvalidOperationCommand
 from control_plane_kit_operations.read_pages import (
-    ReadPage, ReadPageRequest, RevisionReadScope, _canonical_instant, _general_identifier,
+    ReadPage, ReadPageRequest, RevisionReadScope, _canonical_instant, _general_identifier, _run_identifier,
 )
 from control_plane_kit_operations.saved_deployment_preparation import (
     validate_saved_preparation_source, validate_saved_preparation_start,
@@ -15,6 +16,40 @@ from control_plane_kit_operations.saved_deployment_preparation import (
 
 
 HISTORY_SCOPE = "source-or-target-sessions-and-exact-target-attempts"
+
+
+@dataclass(frozen=True, slots=True)
+class WorkspaceHistoryCursor:
+    """Strict seek position. Revision markers sort before runs at the same instant."""
+
+    workspace_id: str
+    instant: str
+    kind: str
+    item_id: str
+    revision: int
+
+    def __post_init__(self):
+        _general_identifier(self.workspace_id)
+        _canonical_instant(self.instant)
+        if type(self.kind) is not str or type(self.revision) is not int:
+            raise ValueError("invalid history position")
+        if self.kind == "revision":
+            RevisionReadScope(self.workspace_id, self.item_id, self.revision)
+        elif self.kind == "run" and self.revision == 0:
+            _run_identifier(self.item_id)
+        else:
+            raise ValueError("invalid history position")
+
+
+@dataclass(frozen=True, slots=True)
+class WorkspaceHistoryPage:
+    workspace_id: str
+    items: tuple[dict, ...]
+    next_cursor: WorkspaceHistoryCursor | None
+
+    def descriptor(self):
+        return {"workspace_id": self.workspace_id, "items": list(self.items),
+                "next_cursor": asdict(self.next_cursor) if self.next_cursor else None}
 
 
 def validate_retry_predecessor(*, prior_run_id, attempt, plan_id, request_id, created_at, prior):

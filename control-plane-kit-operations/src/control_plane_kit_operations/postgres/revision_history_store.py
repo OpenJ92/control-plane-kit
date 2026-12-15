@@ -2,16 +2,18 @@
 from __future__ import annotations
 
 from dataclasses import replace
+import json
 
 from control_plane_kit_core.operations import ActivityRunStatus
 from control_plane_kit_operations.desired_topology_drafts import DesiredTopologyDraftRevisionRecord
 from control_plane_kit_operations.records import OperationSessionStatus, RetryIdentity, SavedPreparationSourceRecord
 from control_plane_kit_operations.read_pages import (
     ReadCollection, ReadPage, ReadPageCandidate, ReadPageError, ReadPageRequest,
-    RevisionReadScope, TemporalReadCursor, _canonical_instant, _general_identifier, _run_identifier,
+    RevisionReadScope, TemporalReadCursor, WorkspaceReadScope, _canonical_instant, _general_identifier, _run_identifier,
 )
 from control_plane_kit_operations.revision_history import (
-    HISTORY_SCOPE, historical_advancement, saved_revision_source,
+    HISTORY_SCOPE, WorkspaceHistoryCursor, WorkspaceHistoryPage, historical_advancement,
+    saved_revision_source, unavailable_source,
 )
 from .activity_history import _action_record, _session_record
 from .execution import _activity_event
@@ -102,7 +104,7 @@ _PLAN = _object(base_graph_id=_text("p.base_graph_id"), base_realized_projection
     desired_graph_revision="p.desired_graph_revision")
 _EVENT = _array(_text("e.event_id"), _text("e.run_id"), "e.ordinal", _text("e.event_type"),
                _time("e.occurred_at"), _blob("e.payload"))
-_ATTEMPT_ITEM = _object(**_COMMON, plan_id=_text("p.plan_id"), request_id=_text("c.request_id"),
+_ATTEMPT_FIELDS = dict(**_COMMON, plan_id=_text("p.plan_id"), request_id=_text("c.request_id"),
     run_id=_text("c.run_id"), prior_run_id=_text("c.prior_run_id"), attempt="c.attempt",
     prior_present="c.prior_run_id IS NOT NULL", created_at=_time("c.created_at"), status=_text("c.status"), plan=_PLAN,
     prior="CASE WHEN prior.run_id IS NOT NULL THEN " + _array(_text("prior.run_id"), _text("prior.plan_id"),
@@ -111,6 +113,7 @@ _ATTEMPT_ITEM = _object(**_COMMON, plan_id=_text("p.plan_id"), request_id=_text(
         "bp.projection_id=p.base_realized_projection_id AND bp.source_authored_graph_id=p.base_graph_id "
         "AND bp.workspace_id=s.workspace_id) AND dp.workspace_id=s.workspace_id",
     projection_digest=_text("dp.projection_digest"), events="events.items", actions="actions.items")
+_ATTEMPT_ITEM = _object(**_ATTEMPT_FIELDS)
 _RECEIPT_JOINS = """
 LEFT JOIN cpk_activity_runs prior ON prior.run_id=c.prior_run_id
 LEFT JOIN cpk_realized_graph_projections dp ON dp.projection_id=p.desired_realized_projection_id
@@ -132,6 +135,46 @@ LEFT JOIN LATERAL (
 """
 
 
+# Seek narrow identities before decoding source or advancement records. A run
+# enters through its own workspace request, even if no draft exists for it.
+_MARKERS = """
+WITH candidates AS MATERIALIZED (
+  SELECT * FROM (
+    SELECT created_at, 0 AS tag, draft_id COLLATE "C" AS item_id, revision, graph_id
+    FROM cpk_desired_topology_draft_revisions WHERE workspace_id=%s
+    UNION ALL
+    SELECT r.created_at, 1, r.run_id COLLATE "C", 0::bigint, p.desired_graph_id
+    FROM cpk_operation_sessions s
+    JOIN cpk_activity_plans p ON p.session_id=s.session_id
+    JOIN cpk_activity_runs r ON r.plan_id=p.plan_id
+    JOIN cpk_execution_requests q ON (q.request_id,q.workspace_id,q.plan_id,q.session_id)
+        =(r.request_id,s.workspace_id,p.plan_id,s.session_id)
+    WHERE s.workspace_id=%s
+  ) AS markers
+  {seek}
+  ORDER BY created_at,tag,item_id,revision LIMIT %s
+)
+"""
+_WORKSPACE_ATTEMPT = _object(**{**_ATTEMPT_FIELDS, "source_linked": "src.session_id IS NOT NULL"},
+    approval_in_workspace="EXISTS (SELECT 1 FROM cpk_approval_requests ar "
+        "JOIN cpk_operation_sessions a_s ON a_s.session_id=ar.session_id "
+        "WHERE ar.request_id=q.approval_request_id AND a_s.workspace_id=s.workspace_id)")
+_MARKER_DETAILS = f"""
+SELECT {_time("m.created_at")},m.tag,{_text("m.item_id")},m.revision,{_text("m.graph_id")},d.detail
+FROM candidates m
+LEFT JOIN LATERAL (
+    SELECT {_WORKSPACE_ATTEMPT}::text AS detail
+    FROM cpk_activity_runs c JOIN cpk_execution_requests q ON q.request_id=c.request_id
+    JOIN cpk_activity_plans p ON p.plan_id=c.plan_id
+    JOIN cpk_operation_sessions s ON s.session_id=p.session_id
+    {_EVIDENCE_JOINS}
+    {_RECEIPT_JOINS}
+    WHERE m.tag=1 AND c.run_id=m.item_id
+) d ON true
+ORDER BY m.created_at,m.tag,m.item_id,m.revision
+"""
+
+
 def _decode_optional(decoder, values, date_positions):
     if values is None:
         return None
@@ -147,6 +190,10 @@ def _decode_optional(decoder, values, date_positions):
 
 def _source(scope, row, *, plan=None):
     source = _decode_optional(lambda value: SavedPreparationSourceRecord(*value), row["source"], ())
+    if type(scope) is WorkspaceReadScope:
+        if source is None:
+            return unavailable_source()
+        scope = RevisionReadScope(scope.workspace_id, source.draft_id, source.revision)
     revision = _decode_optional(lambda value: DesiredTopologyDraftRevisionRecord(
         *value[:5], decode_postgres_timestamp(value[5])), row["source_revision"], (5,))
     session = _decode_optional(_session_record, row["session"], (5, 6))
@@ -170,6 +217,38 @@ def _receipt(scope, row):
 class PostgresRevisionHistoryStore:
     def __init__(self, connection):
         self.connection = connection
+
+    def workspace_page(self, scope, limit, cursor):
+        if type(scope) is not WorkspaceReadScope or type(limit) is not int or not 1 <= limit <= 10:
+            raise ReadPageError("workspace history request is malformed")
+        seek = ""
+        params = [scope.workspace_id, scope.workspace_id]
+        if cursor is not None:
+            if type(cursor) is not WorkspaceHistoryCursor or replace(cursor).workspace_id != scope.workspace_id:
+                raise ReadPageError("workspace history cursor is incongruent")
+            seek = "WHERE (created_at,tag,item_id,revision) > (%s,%s,%s,%s)"
+            params.extend((encode_postgres_cursor_timestamp(cursor.instant),
+                           0 if cursor.kind == "revision" else 1, cursor.item_id, cursor.revision))
+        params.append(limit + 1)
+        rows = self.connection.execute(_MARKERS.format(seek=seek) + _MARKER_DETAILS, tuple(params)).fetchall()
+        items = []
+        positions = []
+        for instant, tag, identity, ordinal, graph_id, detail in rows:
+            _general_identifier(graph_id)
+            kind = "revision" if tag == 0 else "run"
+            positions.append(WorkspaceHistoryCursor(scope.workspace_id, instant, kind, identity, ordinal))
+            if tag == 0:
+                items.append(dict(kind=kind, draft_id=identity, revision=ordinal,
+                                  graph_id=graph_id, created_at=instant))
+            else:
+                row = json.loads(detail)
+                if not row["approval_in_workspace"] or row["run_id"] != identity or row["created_at"] != instant:
+                    raise ReadPageError("workspace run is incongruent")
+                run = self._attempt(scope, row, graph_id)
+                items.append(dict(kind=kind, **{key: run[key] for key in (
+                    "run_id", "plan_id", "created_at", "status", "attempt", "source", "advancement")}))
+        next_cursor = positions[limit-1] if len(items) > limit else None
+        return WorkspaceHistoryPage(scope.workspace_id, tuple(items[:limit]), next_cursor)
 
     def _parent(self, scope):
         if type(scope) is not RevisionReadScope:
