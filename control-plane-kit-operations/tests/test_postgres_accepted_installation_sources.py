@@ -435,7 +435,7 @@ class _TwoIngressProvider(RecordingIngressInterpreter):
             endpoint_url="https://" + ingress.hostname)
 
 
-class PostgresTwoIngressAcceptanceTests(ManagedApplicationFixture):
+class TwoIngressFixture(ManagedApplicationFixture):
     """#2076 actual owner composition; only external effects are recorded."""
 
     def setUp(self):
@@ -676,6 +676,8 @@ class PostgresTwoIngressAcceptanceTests(ManagedApplicationFixture):
                 return self.native_attempt(1)
         self.fail("the native attempt never produced an outcome")
 
+
+class PostgresTwoIngressAcceptanceTests(TwoIngressFixture):
     async def test_retained_bootstrap_delivers_original_connector_receipt_to_native_reader(self):
         from control_plane_kit_operations.plan_derivation import PlanDerivationProfile
 

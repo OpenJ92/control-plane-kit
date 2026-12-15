@@ -49,14 +49,9 @@ def initialize_receiver_fixture_origin(case, *, runtime_graph=None):
         prefix="scope-origin", timestamp="2026-07-22T12:00:15Z")
 
 
-def accept_selected_fixture_origin(case, plan, *, workspace_id="workspace-a",
-                                   prefix="fixture-origin", timestamp="2026-07-22T11:00:00Z",
-                                   expected_configurations=(), actor_scopes=(PolicyScope.PLAN_EXECUTE,)):
-    """Approve, execute and accept explicit authored origin material.
-
-    Opt-in entries are (activity_id, runtime_id, node_id, authored_artifacts).
-    Empty input retains the exact historical zero-slot fixture contract.
-    """
+def start_selected_fixture_run(case, plan, *, workspace_id, prefix, timestamp, actor_scopes,
+                               derivation_profile=None):
+    """Open a separately approved run on the selected graph pair before dispatch."""
     clock = lambda: timestamp
     identity = lambda suffix: f"{prefix}-{suffix}"
     requirement = ApprovalPolicy().requirement_for(plan)
@@ -71,7 +66,7 @@ def accept_selected_fixture_origin(case, plan, *, workspace_id="workspace-a",
             workspace.desired_graph_id, ActivityPlanStatus.PLANNED, timestamp, plan,
             base_realized_projection_id=workspace.current_realized_projection_id,
             desired_realized_projection_id=workspace.desired_realized_projection_id,
-            desired_graph_revision=workspace.desired_graph_revision))
+            desired_graph_revision=workspace.desired_graph_revision, derivation_profile=derivation_profile))
         stores.activity_history.add_approval_request(ApprovalRequestRecord(
             identity("approval"), identity("session"), ActivityPlanApprovalSubject(identity("plan")),
             "operator-a", timestamp, requirement.required_scope, requirement.max_risk, requirement.destructive))
@@ -93,6 +88,21 @@ def accept_selected_fixture_origin(case, plan, *, workspace_id="workspace-a",
     run_id = opened.run.run_id
     fence = ExecutionLeaseFence(opened.request.claim.worker_id, opened.request.claim.generation)
     lifecycle.execute(StartActivityRun(run_id, engine.authority(), fence, IdempotencyKey(identity("start"))))
+    return workspace, engine, lifecycle, run_id, fence
+
+
+def accept_selected_fixture_origin(case, plan, *, workspace_id="workspace-a",
+                                   prefix="fixture-origin", timestamp="2026-07-22T11:00:00Z",
+                                   expected_configurations=(), actor_scopes=(PolicyScope.PLAN_EXECUTE,)):
+    """Approve, execute and accept explicit authored origin material.
+
+    Opt-in entries are (activity_id, runtime_id, node_id, authored_artifacts).
+    Empty input retains the exact historical zero-slot fixture contract.
+    """
+    clock = lambda: timestamp
+    identity = lambda suffix: f"{prefix}-{suffix}"
+    workspace, engine, lifecycle, run_id, fence = start_selected_fixture_run(
+        case, plan, workspace_id=workspace_id, prefix=prefix, timestamp=timestamp, actor_scopes=actor_scopes)
     success = lambda _context, request: RuntimeEffectResult.succeeded(
         request.effect_id, evidence={"adapter": "fixture-origin"})
     adapter = coordinator_fixture.RecordingAdapter(engine.tracker, *((success,) * len(plan.activities)))
