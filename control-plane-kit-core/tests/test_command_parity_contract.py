@@ -98,6 +98,11 @@ class CommandParityContractTests(unittest.TestCase):
                     ApprovalPolicy.SUBMITS_FOR_APPROVAL,
                 ),
                 (
+                    "current-health.observe", "command.current-health.observe",
+                    "request_current_health_observation", ControlPlaneServiceRole.OBSERVATION,
+                    CommandIdempotencyPolicy.REQUIRED, ApprovalPolicy.NOT_REQUIRED,
+                ),
+                (
                     "delegation-key-generation.reconcile", "command.delegation-key-generation.reconcile",
                     "reconcile_delegation_key_generation", ControlPlaneServiceRole.EXECUTION,
                     CommandIdempotencyPolicy.REQUIRED, ApprovalPolicy.NOT_REQUIRED,

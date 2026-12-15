@@ -222,7 +222,7 @@ that schema only when CPK's owned namespace is object-free. An already-current
 namespace is verified without mutation. Any other owned state fails with a
 bounded reset-required error; CPK does not infer or execute a repair.
 
-A database with the preceding 38-scope execution-receipt constraint has an
+A database with the historical 38-scope execution-receipt constraint has an
 explicit upgrade path to 39. An installation administrator binds the database
 name, schema and installation ID in a `ReceiptScopeCapacityUpgradePolicy`.
 Inspect the plan on an idle connection and apply it under that same policy.
@@ -247,6 +247,28 @@ upgraded database, `result.replayed` is true. Within a caller-owned transaction,
 `result.provisional` remains true until the caller commits. If transaction exit
 is uncertain, inspect the same plan using a fresh connection. A backup made
 before the upgrade supports restoration of the earlier catalog.
+
+The next explicit transition adds `cpk_current_health_observations` to the
+exact 39-scope catalog. An installation administrator can inspect this
+transition on a restored copy using the same database and schema binding.
+
+```python
+policy = postgres.CurrentHealthObservationUpgradePolicy(
+    installation_id, database_name, schema_name, (administrator.identity,)
+)
+plan = policy.plan(administrator)
+authority = dict(principal=administrator, administration_policy=policy)
+inspection = postgres.inspect_current_health_observation_upgrade(connection, plan, **authority)
+# After approval for this database and schema
+result = postgres.upgrade_current_health_observations(connection, plan, **authority)
+```
+
+A standalone health observation binds one operator's request key to a saved
+Current revision, receiver, and probe kind. Operations checks the current
+workspace grant, management assignment, and two signing registrations before
+each key lookup and before the gateway send. Reusing the key returns the
+original receipt. After an interrupted send the receipt can remain uncertain.
+The same operator can read it using workspace read permission.
 
 The current secret-use authorization constraint includes Core's existing
 `secrets.custody-root-key` and `secrets.provider-credentials-document` intents.

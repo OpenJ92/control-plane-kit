@@ -725,7 +725,10 @@ from .workspaces import (
 
 __version__ = "0.1.0"
 
+from .current_health_observations import CurrentHealthObservationService
+
 __all__ = [
+    "CurrentHealthObservationService",
     "RuntimeEffectOriginRecord",
     "ExecutionInvocationService", "BoundExecutionInvocations",
     "IngressInvocationService",

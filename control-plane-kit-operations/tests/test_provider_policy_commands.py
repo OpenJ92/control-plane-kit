@@ -763,10 +763,13 @@ class ProviderPolicyCommandTests(LifecycleLockFixture, unittest.TestCase):
         self.addCleanup(self.connection.execute, f'DROP SCHEMA "{prior}" CASCADE')
         self.connection.execute(f'SET search_path TO "{prior}"')
         package = files("control_plane_kit_operations.postgres")
-        current = package.joinpath("current_schema.sql").read_text(encoding="utf-8")
+        # This archived schema contains the expanded signing/sampling constraints
+        # and the provider-policy tables. Removing the latter models the specific
+        # look-alike predecessor that this upgrade must refuse.
+        expanded = historical_sql("pre_command_diagnostics")
         additive = package.joinpath("provider_policy_command_schema.sql").read_text(encoding="utf-8")
-        self.assertTrue(current.endswith(additive))
-        self.connection.execute(current[:-len(additive)])
+        self.assertTrue(expanded.endswith(additive))
+        self.connection.execute(expanded.removesuffix(additive))
         before = namespace_state(self.connection)
         with self.assertRaises(ProviderPolicyCommandUpgradeError):
             upgrade_provider_policy_commands(

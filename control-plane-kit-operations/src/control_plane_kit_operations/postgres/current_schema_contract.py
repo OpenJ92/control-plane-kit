@@ -2237,3 +2237,50 @@ RECEIPT_SCOPE_CAPACITY_TARGET_CONTRACT = replace(
 CURRENT_POSTGRES_SCHEMA_CONTRACT = RECEIPT_SCOPE_CAPACITY_TARGET_CONTRACT
 RECEIPT_SCOPE_CAPACITY_TARGET_SHA256 = "1167ec9aa458f205b3eec2397bab1a1fccfceb1173a5836c4dc61c8677bc9031"
 CURRENT_POSTGRES_SCHEMA_CONTRACT_SHA256 = RECEIPT_SCOPE_CAPACITY_TARGET_SHA256
+
+# #2084 pins an independent predecessor. Earlier authorized transitions still end at their own targets.
+_CURRENT_HEALTH_TABLE = "cpk_current_health_observations"
+_CURRENT_HEALTH_CALLER_KEY = ("workspace_id", "actor_issuer", "actor_kind", "actor_subject", "idempotency_key")
+_CURRENT_HEALTH_STAGES = ("reserved", "transit-admitted", "transit-returned", "workload-admitted",
+    "workload-returned", "send-admitted", "send-returned", "observed", "failed", "uncertain")
+_CURRENT_HEALTH_STAGE_CHECK = "(stage = ANY (ARRAY[" + ", ".join(repr(s) + "::text" for s in _CURRENT_HEALTH_STAGES) + "]))"
+_CURRENT_HEALTH_FINISH_CHECK = (
+    "(((stage = 'observed'::text) AND (completed_at IS NOT NULL) AND (outcome IS NOT NULL) AND (reason IS NULL)) OR "
+    "((stage = ANY (ARRAY['failed'::text, 'uncertain'::text])) AND (completed_at IS NOT NULL) AND (reason IS NOT NULL) AND (outcome IS NULL)) OR "
+    "((stage <> ALL (ARRAY['observed'::text, 'failed'::text, 'uncertain'::text])) AND (completed_at IS NULL) AND (outcome IS NULL) AND (reason IS NULL)))"
+)
+
+def _current_health_constraint(suffix, kind, columns, **options):
+    return _provider_constraint(_CURRENT_HEALTH_TABLE, "cpk_current_health_" + suffix, kind, columns, **options)
+
+
+def _current_health_schema(previous):
+    table = _CURRENT_HEALTH_TABLE
+    relation = RelationContract(table, "r", "p", "heap", "d", False, False, False, 0, 0, 0)
+    columns = (*(_provider_text_column(table, name) for name in (
+        "observation_id", *_CURRENT_HEALTH_CALLER_KEY, "graph_id", "projection_id")),
+        _provider_json_column(table, "intent"), _provider_text_column(table, "stage"),
+        _provider_time_column(table, "requested_at"), _provider_time_column(table, "completed_at", required=False),
+        *(replace(_provider_text_column(table, name), not_null=False) for name in ("outcome", "reason")))
+    constraints = (
+        _current_health_constraint("pkey", "p", ("observation_id",)),
+        _current_health_constraint("caller_key", "u", _CURRENT_HEALTH_CALLER_KEY),
+        _current_health_constraint("graph_fk", "f", ("graph_id", "workspace_id"), referenced="cpk_graph_versions", referenced_columns=("graph_id", "workspace_id")),
+        _current_health_constraint("projection_fk", "f", ("projection_id", "graph_id"), referenced="cpk_realized_graph_projections", referenced_columns=("projection_id", "source_authored_graph_id")),
+        _current_health_constraint("intent_check", "c", ("intent",), expression="((jsonb_typeof(intent) = 'object'::text) AND (octet_length((intent)::text) <= 8192))"),
+        _current_health_constraint("stage_check", "c", ("stage",), expression=_CURRENT_HEALTH_STAGE_CHECK),
+        _current_health_constraint("finish_check", "c", ("stage", "completed_at", "outcome", "reason"), expression=_CURRENT_HEALTH_FINISH_CHECK),
+        _current_health_constraint("time_check", "c", ("completed_at", "requested_at"), expression="((completed_at IS NULL) OR (completed_at >= requested_at))"))
+    indexes = (_provider_index(table, "cpk_current_health_pkey", ("observation_id",), unique=True, primary=True),
+               _provider_index(table, "cpk_current_health_caller_key", _CURRENT_HEALTH_CALLER_KEY, unique=True))
+    return CurrentSchemaContract(
+        tuple(sorted((*previous.relations, relation), key=lambda item: item.name)),
+        tuple(sorted((*previous.columns, *columns), key=lambda item: item.relation)),
+        tuple(sorted((*previous.constraints, *constraints), key=lambda item: (item.relation, item.name))),
+        tuple(sorted((*previous.indexes, *indexes), key=lambda item: (item.relation, item.name))))
+
+
+CURRENT_HEALTH_OBSERVATION_CONTRACT = _current_health_schema(RECEIPT_SCOPE_CAPACITY_TARGET_CONTRACT)
+CURRENT_POSTGRES_SCHEMA_CONTRACT = CURRENT_HEALTH_OBSERVATION_CONTRACT
+CURRENT_HEALTH_OBSERVATION_SHA256 = "c2a91ad283d9795845e35ac5ab08b36c9a24d6f7ff5d379278aebed2d10da36a"
+CURRENT_POSTGRES_SCHEMA_CONTRACT_SHA256 = CURRENT_HEALTH_OBSERVATION_SHA256

@@ -55,6 +55,10 @@ class AdapterParityContractTests(unittest.TestCase):
                     "GraphReadResponse",
                 ),
                 (
+                    "read.current-health-observation", "read.current-health-observation",
+                    "get_current_health_observation", "CurrentHealthObservationReceipt",
+                ),
+                (
                     "read.delegation-key-generation", "read.delegation-key-generation",
                     "get_delegation_key_generation", "GeneratedDelegationKeyReceipt",
                 ),

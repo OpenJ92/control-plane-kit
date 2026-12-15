@@ -67,6 +67,12 @@ class CommandWorkflowContractTests(unittest.TestCase):
                     ActivityHistoryPolicy.RECORD_ACCEPTED_AND_REJECTED_COMMANDS,
                 ),
                 (
+                    "current-health.observe", OperatorCommandKind.OBSERVE_CURRENT_HEALTH,
+                    OperatorCommandFamily.CURRENT_HEALTH, DeploymentProgramStage.EXECUTE,
+                    ControlPlaneServiceRole.OBSERVATION, CommandIdempotencyPolicy.REQUIRED,
+                    ApprovalPolicy.NOT_REQUIRED, ActivityHistoryPolicy.RECORD_ACCEPTED_AND_REJECTED_COMMANDS,
+                ),
+                (
                     "delegation-key-generation.reconcile",
                     OperatorCommandKind.RECONCILE_DELEGATION_KEY_GENERATION,
                     OperatorCommandFamily.DELEGATION_KEY,

@@ -36,6 +36,7 @@ _EXPECTED_RELATIONS = (
     "cpk_configuration_cleanup_reservations",
     "cpk_configuration_invocation_closures",
     "cpk_configuration_invocation_completions",
+    "cpk_current_health_observations",
     "cpk_delegation_key_generation_attempts",
     "cpk_delegation_signing_keys",
     "cpk_desired_topology_draft_revisions",
@@ -151,10 +152,10 @@ _FORBIDDEN_SCHEMA_NAMES = frozenset(
     }
 )
 _CURRENT_CONTRACT_SHA256 = (
-    "1167ec9aa458f205b3eec2397bab1a1fccfceb1173a5836c4dc61c8677bc9031"
+    "c2a91ad283d9795845e35ac5ab08b36c9a24d6f7ff5d379278aebed2d10da36a"
 )
 _CURRENT_SCHEMA_SQL_SHA256 = (
-    "ae0b7343ac0ef1db310e674ee8a4a7f15b91ef416d667cf7692aa78113a6f119"
+    "fbfa769d84907fdb75570ece7d6ef58e0d3eb8186a8dea6df546164fa9edff8c"
 )
 _CONTRACT_DOMAIN = "control-plane-kit.operations.postgres.current-schema"
 _CONTRACT_FORMAT_VERSION = 1
@@ -469,10 +470,10 @@ class CurrentSchemaStaticLawTests(unittest.TestCase):
         from control_plane_kit_operations.postgres import current_schema_contract
 
         contract = current_schema_contract.CURRENT_POSTGRES_SCHEMA_CONTRACT
-        self.assertEqual(len(contract.relations), 70)
-        self.assertEqual(len(contract.columns), 855)
-        self.assertEqual(len(contract.constraints), 780)
-        self.assertEqual(len(contract.indexes), 221)
+        self.assertEqual(len(contract.relations), 71)
+        self.assertEqual(len(contract.columns), 869)
+        self.assertEqual(len(contract.constraints), 788)
+        self.assertEqual(len(contract.indexes), 223)
         self.assertFalse(hasattr(contract, "history"))
         self.assertEqual(
             tuple(relation.name for relation in contract.relations),
@@ -695,7 +696,7 @@ class CurrentSchemaStaticLawTests(unittest.TestCase):
                 )
         self.assertEqual(
             sum(statement.lower().startswith("create table ") for statement in statements),
-            70,
+            71,
         )
         self.assertEqual(
             hashlib.sha256(sql.encode("utf-8")).hexdigest(),
@@ -804,7 +805,7 @@ class CurrentSchemaInstallationTests(unittest.TestCase):
         postgres.install_schema(self.connection)
 
         self.assertEqual(self._relations(), _EXPECTED_RELATIONS)
-        self.assertEqual(self._catalog_counts(), (70, 855, 780, 221))
+        self.assertEqual(self._catalog_counts(), (71, 869, 788, 223))
         self.assertEqual(
             self.connection.execute(
                 "SELECT to_regclass('cpk_schema_migrations') IS NULL"
@@ -1623,7 +1624,7 @@ class CurrentSchemaInstallationTests(unittest.TestCase):
         self.assertFalse(any(thread.is_alive() for thread in threads))
         self.assertEqual(failures, [])
         self.assertEqual(self._relations(), _EXPECTED_RELATIONS)
-        self.assertEqual(self._catalog_counts(), (70, 855, 780, 221))
+        self.assertEqual(self._catalog_counts(), (71, 869, 788, 223))
 
     def test_relation_lock_timeout_is_generic_and_retryable_after_release(self) -> None:
         postgres.install_schema(self.connection)

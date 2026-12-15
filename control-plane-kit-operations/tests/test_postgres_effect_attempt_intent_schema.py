@@ -109,14 +109,14 @@ class PostgresEffectAttemptIntentSchemaTests(
         self.require_intent_schema()
         contract = CURRENT_POSTGRES_SCHEMA_CONTRACT
         relations = tuple(value.name for value in contract.relations)
-        self.assertEqual(len(relations), 70)
+        self.assertEqual(len(relations), 71)
         self.assertEqual(relations.count(RELATION), 1)
-        self.assertEqual(len(contract.columns), 855)
-        self.assertEqual(len(contract.constraints), 780)
-        self.assertEqual(len(contract.indexes), 221)
+        self.assertEqual(len(contract.columns), 869)
+        self.assertEqual(len(contract.constraints), 788)
+        self.assertEqual(len(contract.indexes), 223)
         self.assertEqual(
             sum(value.kind == "f" for value in contract.constraints),
-            197,
+            199,
         )
         columns = tuple(
             value.name for value in contract.columns if value.relation == RELATION
@@ -397,10 +397,10 @@ class PostgresEffectAttemptIntentSchemaTests(
         )
         self.assertIn("### `cpk_effect_attempt_intents`", atlas)
         self.assertIn(
-            "sha256=1167ec9aa458f205b3eec2397bab1a1fccfceb1173a5836c4dc61c8677bc9031",
+            "sha256=c2a91ad283d9795845e35ac5ab08b36c9a24d6f7ff5d379278aebed2d10da36a",
             atlas,
         )
-        self.assertIn("foreign-keys=197", atlas)
+        self.assertIn("foreign-keys=199", atlas)
         for name in (*EXPECTED_KEYS, *EXPECTED_FOREIGN_KEYS):
             with self.subTest(name=name):
                 self.assertIn(name, atlas)

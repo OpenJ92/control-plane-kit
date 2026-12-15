@@ -29,6 +29,7 @@ class HttpAuthScope(StrEnum):
     READ = "read"
     PLAN_WRITE = "plan:write"
     APPROVAL_DECIDE = "approval:decide"
+    NODE_CONTROL_EXECUTE = "node-control:execute"
     RECOVERY_RENEW_CLAIM = "recovery:renew-claim"
     EXECUTION_RUN = "execution:run"
     ADMIN = "admin"
@@ -512,6 +513,9 @@ def operator_read_http_routes() -> tuple[HttpApiRouteContract, ...]:
                 "/workspaces/{workspace_id}/runs/{run_id}/lease-renewals/{action_id}",
                 "ExecutionLeaseRenewalReceipt",
             ),
+            ("read.current-health-observation",
+             "/workspaces/{workspace_id}/health-observations/{observation_id}",
+             "CurrentHealthObservationReceipt"),
             ("read.health-reobservation", "/workspaces/{workspace_id}/health-reobservations/preview", "HealthReobservationProposal"),
             ("read.prepared-replacement-handoff", "/workspaces/{workspace_id}/prepared-replacement-handoffs/preview", "PreparedReplacementHandoffProposal"),
             ("read.products", "/workspaces/{workspace_id}/products", "RegisteredProductsReadResponse"),
@@ -698,6 +702,15 @@ def operator_command_http_routes() -> tuple[HttpApiRouteContract, ...]:
                 HttpOperationSafety.COMMAND,
                 "RevokeDelegationSigningKeyRequest",
                 "RegisteredDelegationSigningKeyResponse",
+            ),
+            (
+                "command.current-health.observe",
+                "/workspaces/{workspace_id}/health-observations",
+                ControlPlaneServiceRole.OBSERVATION,
+                HttpAuthScope.NODE_CONTROL_EXECUTE,
+                HttpOperationSafety.COMMAND,
+                "CurrentHealthObservationRequest",
+                "CurrentHealthObservationReceipt",
             ),
             (
                 "command.gateway-probe.request",

@@ -173,7 +173,7 @@ class PostgresHealthEffectStartFixture(HealthEffectStartValues, PostgresEffectAt
         PostgresEffectAttemptStartFixture.reset_start_truth(self)
         self.seed_ready_health()
 
-    def seed_health_registrations(self):
+    def seed_health_registrations(self, *, public_keys=None):
         service = SecretProviderRegistrationService(self.unit_of_work)
         self.family_intents = (
             SecretUseIntent.GATEWAY_NODE_HEALTH_READ_TRANSIT_SIGNING_KEY,
@@ -200,8 +200,8 @@ class PostgresHealthEffectStartFixture(HealthEffectStartValues, PostgresEffectAt
                 actor_scopes=(PolicyScope.SECRET_PROVIDER_REGISTER,)))
             self.keys[family] = key_service.register(RegisterDelegationSigningKeyCommand(
                 workspace_id="workspace-a", purpose=purpose, issuer="cpk-server",
-                public_key=DelegationPublicKey(key_id="health-" + family, algorithm=DelegationKeyAlgorithm.ED25519,
-                    public_key_pem=pem), private_key_reference=reference, admitted_by="operator-a",
+                public_key=(public_keys[family] if public_keys is not None else DelegationPublicKey(
+                    key_id="health-" + family, algorithm=DelegationKeyAlgorithm.ED25519, public_key_pem=pem)), private_key_reference=reference, admitted_by="operator-a",
                 admitted_at="2026-08-01T11:06:00Z", actor_scopes=(PolicyScope.DELEGATION_KEY_REGISTER,)))
             self.keys[family] = key_service.activate(ActivateDelegationSigningKeyCommand(
                 workspace_id="workspace-a", purpose=purpose, issuer="cpk-server",

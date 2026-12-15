@@ -9,7 +9,13 @@ from control_plane_kit_core.planning import (
     resolve_management_observation,
 )
 from control_plane_kit_core.public_ingress import NamedPublicIngress
-from control_plane_kit_core.topology import ValidatedGraph
+from control_plane_kit_core.receiver_identity import NodeControlAuthorityContext, NodeControlReceiverTarget
+from control_plane_kit_core.node_control_surface_reads import WorkloadNodeControlSurfaceDeclarationIdentity
+from control_plane_kit_core.topology import (
+    DEFAULT_GRAPH_CODEC, ValidatedGraph, management_ingress_for_health_read, validate_graph,
+)
+from control_plane_kit_operations.health_receiver_trust import configured_health_receiver
+from control_plane_kit_operations.records import RealizedGraphProjectionRecord, WorkspaceRecord
 
 
 class ManagementHealthTargetProjectionError(ValueError):
@@ -115,3 +121,48 @@ def project_management_health_target(
         target_health_kind=health_kind,
         target_surface=surface,
     )
+
+
+@dataclass(frozen=True, slots=True)
+class CurrentHealthReceiver:
+    """Public target of one check. Dispatch also requires current signing authority."""
+
+    authority_context: NodeControlAuthorityContext
+    receiver: NodeControlReceiverTarget
+    declaration_identity: WorkloadNodeControlSurfaceDeclarationIdentity
+    gateway: NodeControlReceiverTarget
+    ingress: NamedPublicIngress
+    kind: NodeHealthReadKind
+
+
+def select_current_health_receiver(
+    workspace: WorkspaceRecord,
+    projection: RealizedGraphProjectionRecord,
+    *,
+    node_id: str,
+    provider_socket_name: str,
+    kind: NodeHealthReadKind,
+) -> CurrentHealthReceiver:
+    """Bind a requested health read to an exact Current projection, without I/O."""
+    lineage = workspace.current_lineage
+    if (lineage is None or projection.workspace_id != workspace.workspace_id
+            or projection.source_authored_graph_id != lineage.authored_graph_id
+            or projection.projection_id != lineage.realized_projection_id):
+        raise ManagementHealthTargetProjectionError("health target is outside Current")
+    try:
+        graph = DEFAULT_GRAPH_CODEC.decode(projection.graph_descriptor)
+        ingress = management_ingress_for_health_read(
+            validate_graph(graph), node_id, provider_socket_name, kind)
+        node = graph.node(node_id)
+        gateway_node = graph.node(graph.runtimes[node.runtime_id].management.gateway_node_id)
+        workload = configured_health_receiver(node, workspace.workspace_id, node.runtime_id)
+        gateway = configured_health_receiver(gateway_node, workspace.workspace_id, node.runtime_id)
+        if (workload.target.provider_socket_name.value == provider_socket_name
+                and workload.declaration.surface in node.block_spec.control_surfaces
+                and kind in workload.declaration.surface.health_reads):
+            return CurrentHealthReceiver(
+                NodeControlAuthorityContext(lineage.authored_graph_id, lineage.realized_projection_id),
+                workload.target, workload.declaration.identity(), gateway.target, ingress, kind)
+    except (KeyError, ValueError):
+        pass
+    raise ManagementHealthTargetProjectionError("Current has no matching managed health receiver")

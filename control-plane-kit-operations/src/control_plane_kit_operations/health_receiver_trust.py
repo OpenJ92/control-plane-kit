@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from collections.abc import Mapping
+from enum import StrEnum
 from dataclasses import dataclass, field, fields, is_dataclass, replace
 from types import MappingProxyType
 from typing import Protocol
@@ -13,6 +14,11 @@ from control_plane_kit_core.node_control import NodeControlGraphReference, NodeC
 from control_plane_kit_core.node_control_surface_reads import WorkloadNodeControlSurfaceDeclaration, WorkloadNodeControlSurfaceDeclarationCodec
 from control_plane_kit_core.planning import PlanGraphSide
 from control_plane_kit_core.products import ProductDescriptorCodec, ProductDescriptorDocument, ProductReference, ProductReferenceCodec
+from control_plane_kit_core.receiver_configuration import (
+    ReceiverNodeControlConfiguration, ReceiverNodeControlConfigurationCodec,
+    select_receiver_node_control_configuration_artifact,
+)
+from control_plane_kit_core.topology.graph import Node
 from control_plane_kit_core.receiver_identity import NodeControlReceiverTarget, NodeControlReceiverTargetCodec
 
 
@@ -127,6 +133,10 @@ class WorkloadHealthReceiverTrust:
         raise failure
 
 
+class CurrentReceiverSource(StrEnum):
+    CURRENT = "current"
+
+
 @dataclass(frozen=True, slots=True, repr=False)
 class HealthReceiverSelection:
     """Original approved pins, canonical product provenance and selected bytes."""
@@ -134,7 +144,7 @@ class HealthReceiverSelection:
     workspace_id: str
     authored_graph_id: str
     realized_projection_id: str
-    graph_side: PlanGraphSide
+    graph_side: PlanGraphSide | CurrentReceiverSource
     receiver_node_id: str
     runtime_id: str
     provider_socket_name: str
@@ -144,7 +154,7 @@ class HealthReceiverSelection:
 
     def __post_init__(self) -> None:
         try:
-            _require(type(self) is HealthReceiverSelection and type(self.graph_side) is PlanGraphSide)
+            _require(type(self) is HealthReceiverSelection and type(self.graph_side) in (PlanGraphSide, CurrentReceiverSource))
             for name in ("workspace_id", "authored_graph_id", "realized_projection_id",
                          "receiver_node_id", "runtime_id", "provider_socket_name"):
                 value = getattr(self, name)
@@ -234,5 +244,22 @@ class HealthReceiverDecoders:
         return binding
 
 
-__all__ = ["GatewayHealthReceiverTrust", "WorkloadHealthReceiverTrust", "HealthReceiverSelection",
+__all__ = ["CurrentReceiverSource", "GatewayHealthReceiverTrust", "WorkloadHealthReceiverTrust", "HealthReceiverSelection",
            "HealthReceiverDecoder", "HealthReceiverDecoderBinding", "HealthReceiverDecoders", "HealthReceiverTrustError"]
+
+
+def configured_health_receiver(node: Node, workspace_id: str, runtime_id: str) -> ReceiverNodeControlConfiguration:
+    """Resolve and bind the node's own receiver from the realized configuration."""
+    artifact = select_receiver_node_control_configuration_artifact(
+        artifacts=node.configuration_artifacts,
+        environment=node.public_environment + node.socket_environment,
+        control_surfaces=node.block_spec.control_surfaces,
+    )
+    configured = ReceiverNodeControlConfigurationCodec().decode_bytes(artifact.content.encode("utf-8"))
+    target = configured.target
+    _require((target.workspace_id.value, target.runtime_id.value, target.node_id.value)
+             == (workspace_id, runtime_id, node.node_id))
+    _require(node.runtime_id == runtime_id
+             and target.provider_socket_name == configured.declaration.surface.provider_socket_name
+             and any(socket.name == target.provider_socket_name.value for socket in node.sockets.providers))
+    return configured

@@ -888,11 +888,19 @@ consumer = "Receipt upgrade and inspection read the caller's timeout settings to
 
 [[read]]
 module = "control_plane_kit_operations.postgres.receipt_scope_capacity_upgrade"
-selector = "_validate"
+selector = "validate_all_command_receipts"
 category = "exact-verifier"
 sql = "Strict (run_id, idempotency_key) keyset order with LIMIT 32 until the final short page"
 consumer_kind = "production"
-consumer = "Receipt scope capacity upgrade and inspection verify the recorded permissions and intent fingerprint of every execution command receipt"
+consumer = "Receipt scope capacity and Current health observation upgrades and inspections verify the recorded permissions and intent fingerprint of every execution command receipt"
+
+[[read]]
+module = "control_plane_kit_operations.postgres.current_health_observation_store"
+selector = "validate_current_health_observations"
+category = "exact-verifier"
+sql = "Strict observation_id keyset order with LIMIT 32 until the final short page"
+consumer_kind = "production"
+consumer = "Current schema verification and observation upgrade validation decode every retained health observation and reject malformed records"
 
 [[read]]
 module = "control_plane_kit_operations.postgres.execution"

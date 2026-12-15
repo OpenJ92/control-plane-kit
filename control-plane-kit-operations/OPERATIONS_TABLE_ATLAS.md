@@ -1,6 +1,6 @@
 # CPK Operations Table Atlas
 
-<!-- current-schema-contract: sha256=1167ec9aa458f205b3eec2397bab1a1fccfceb1173a5836c4dc61c8677bc9031 relations=70 columns=855 constraints=780 indexes=221 foreign-keys=197 -->
+<!-- current-schema-contract: sha256=c2a91ad283d9795845e35ac5ab08b36c9a24d6f7ff5d379278aebed2d10da36a relations=71 columns=869 constraints=788 indexes=223 foreign-keys=199 -->
 
 This atlas explains the durable operational truth owned by CPK. The frozen
 contract header, foreign-key ledger, and dependency graph below are checked
@@ -457,6 +457,8 @@ cpk_configuration_invocation_closures -->|cpk_invocation_closures_completion_fk|
 cpk_configuration_invocation_closures -->|cpk_invocation_closures_reservation_fk| cpk_configuration_cleanup_reservations
 cpk_configuration_invocation_completions -->|cpk_configuration_completions_intent_fk| cpk_effect_attempt_intents
 cpk_configuration_invocation_completions -->|cpk_configuration_completions_outcome_fk| cpk_effect_attempt_outcomes
+cpk_current_health_observations -->|cpk_current_health_graph_fk| cpk_graph_versions
+cpk_current_health_observations -->|cpk_current_health_projection_fk| cpk_realized_graph_projections
 cpk_delegation_key_generation_attempts -->|cpk_delegation_key_generation_attempts_key_fk| cpk_delegation_signing_keys
 cpk_delegation_key_generation_attempts -->|cpk_delegation_key_generation_attempts_reference_fk| cpk_secret_references
 cpk_delegation_key_generation_attempts -->|cpk_delegation_key_generation_attempts_workspace_fk| cpk_workspaces
@@ -665,6 +667,8 @@ order is semantically significant for every composite identity.
 | `cpk_invocation_closures_reservation_fk` | `cpk_configuration_invocation_closures` | `cleanup_run_id, cleanup_activity_id, cleanup_attempt, workspace_id` | `cpk_configuration_cleanup_reservations` | `cleanup_run_id, cleanup_activity_id, cleanup_attempt, workspace_id` | Retains exact cleanup ownership and reciprocal disposition; no release or provider authority. |
 | `cpk_configuration_completions_intent_fk` | `cpk_configuration_invocation_completions` | `run_id, activity_id, attempt` | `cpk_effect_attempt_intents` | `run_id, activity_id, attempt` | Every completion retains its exact original invocation intent; owner validation proves the full selection. |
 | `cpk_configuration_completions_outcome_fk` | `cpk_configuration_invocation_completions` | `run_id, activity_id, attempt, workspace_id, request_fingerprint, outcome_fingerprint` | `cpk_effect_attempt_outcomes` | `run_id, activity_id, attempt, workspace_id, request_fingerprint, outcome_fingerprint` | Completion pins the exact immutable direct outcome and its workspace/request commitments; typed completion and original-event correlation remain owner-validated. |
+| `cpk_current_health_graph_fk` | `cpk_current_health_observations` | `graph_id, workspace_id` | `cpk_graph_versions` | `graph_id, workspace_id` | Pins the original authored graph in the observing workspace. |
+| `cpk_current_health_projection_fk` | `cpk_current_health_observations` | `projection_id, graph_id` | `cpk_realized_graph_projections` | `projection_id, source_authored_graph_id` | Pins the exact realized graph seen at admission. |
 | `cpk_delegation_key_generation_attempts_key_fk` | `cpk_delegation_key_generation_attempts` | `key_registration_id, workspace_id` | `cpk_delegation_signing_keys` | `registration_id, workspace_id` | An admitted attempt retains its exact signing-key registration in the same workspace; owner validation also binds its public identity to the receipt. |
 | `cpk_delegation_key_generation_attempts_reference_fk` | `cpk_delegation_key_generation_attempts` | `reference_registration_id, workspace_id` | `cpk_secret_references` | `registration_id, workspace_id` | An admitted attempt retains its exact reference registration in the same workspace; owner validation binds provider/version and original destination. |
 | `cpk_delegation_key_generation_attempts_workspace_fk` | `cpk_delegation_key_generation_attempts` | `workspace_id` | `cpk_workspaces` | `workspace_id` | Every immutable generation intent belongs to its retained workspace; restrictive deletion preserves attempt history. |
@@ -1037,6 +1041,19 @@ deleting its retained draft history.
 - **JSON boundary:** None. Canonical original intent, complete refs and outcome documents remain with their established owners; the link contains bounded scalar commitments only.
 - **Sensitive material:** Invocation and workspace identities are protected operational context. No configuration material, secrets, credentials, addresses or provider response bodies are copied.
 - **Future impact:** D2 must combine completion with all other cleanup requirements under lifecycle L. Parent D still requires incremental accepted-current transfer and bounded-growth evidence; D1 alone cannot release I177.
+
+### `cpk_current_health_observations`
+- **Durable meaning and owner:** Operations records one requested health observation against Current.
+- **Identity and cardinality:** One observation per workspace, verified actor and caller request key.
+- **Outgoing foreign keys:** The authored graph and realized projection each belong to the same workspace.
+- **Inbound dependents:** No table currently requires an observation.
+- **Writers and transactions:** The observation command commits intent, each admission and the correlated result separately.
+- **Readers and projections:** The same operator can retrieve its bounded receipt through the workspace API.
+- **Mutation, locks, retries, and idempotency:** Each stage advances once under a row lock. Replays read the existing receipt.
+- **Lifecycle, retention, deletion, and restore:** The receipt survives service restart. Restore the pinned graphs first.
+- **JSON boundary:** The bounded intent retains the unsigned canonical request, its digest, the pinned revision, and a fingerprint of the selected authority. Completion times respect causal order if the clock steps backward.
+- **Sensitive material:** Secret values, credentials, addresses and signed request bytes are excluded.
+- **Future impact:** Provides a historical observation for #2084 and #163.
 
 ### `cpk_delegation_key_generation_attempts`
 

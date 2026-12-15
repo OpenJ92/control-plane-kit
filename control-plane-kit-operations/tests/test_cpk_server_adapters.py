@@ -4053,3 +4053,41 @@ class WorkspaceLeaseRenewalRouteTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class CurrentHealthRouteTests(unittest.IsolatedAsyncioTestCase):
+    def setUp(self):
+        class ObservationService:
+            async def observe(self, context, **arguments):
+                return {"workspace": context.workspace_id, **arguments}
+
+            def receipt(self, context, *, observation_id):
+                return {"workspace": context.workspace_id, "observation_id": observation_id}
+
+        self.app = CpkServerOperationsApplication(cpk_server_services(
+            unit_of_work_factory=lambda: self.fail("unexpected database access"),
+            planning=None, approval=None, admission=None, lifecycle=None, execution=None,
+            current_health_observations=ObservationService(),
+        ))
+        self.body = {"node_id": "hello", "provider_socket_name": "management",
+                     "health_kind": "readiness", "idempotency_key": "test-1"}
+        self.command = RouteRequest("http", "command.current-health.observe",
+            ControlPlaneServiceRole.OBSERVATION, {"workspace_id": "workspace-a"}, self.body)
+        self.read = RouteRequest("mcp", "read.current-health-observation",
+            ControlPlaneServiceRole.READS, {}, {"workspace_id": "workspace-a", "observation_id": "obs-1"})
+
+    async def test_command_and_receipt_go_to_separate_owner_methods(self):
+        self.assertEqual(await self.app.handle_async(self.command), {"workspace": "workspace-a", **self.body})
+        self.assertEqual(await self.app.handle_async(self.read), {"workspace": "workspace-a", "observation_id": "obs-1"})
+
+    async def test_rejects_untrusted_endpoints_duplicate_coordinates_and_missing_grants(self):
+        for request, status in (
+            (replace(self.command, payload={**self.body, "url": "https://elsewhere.invalid/"}), 400),
+            (replace(self.command, payload={**self.body, "workspace_id": "workspace-b"}), 400),
+            (replace(self.command, principal=operator_principal(scopes=(PolicyScope.NODE_CONTROL_READ,))), 403),
+            (replace(self.read, principal=operator_principal(workspace_ids=("other",))), 403),
+        ):
+            with self.subTest(status=status, route=request.route_id):
+                with self.assertRaises(CpkServerApplicationError) as error:
+                    await self.app.handle_async(request)
+                self.assertEqual(error.exception.status, status)

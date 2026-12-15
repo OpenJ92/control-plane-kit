@@ -178,6 +178,11 @@ class ReadProjectionContractTests(unittest.TestCase):
                     False,
                 ),
                 (
+                    "read.current-health-observation", ReadProjectionKind.CURRENT_HEALTH_OBSERVATION,
+                    "CurrentHealthObservationReceipt", ReadProjectionPolicy.REDACTED_CURRENT_HEALTH_RECEIPT,
+                    True, False,
+                ),
+                (
                     "read.delegation-key-generation", ReadProjectionKind.DELEGATION_KEY_GENERATION,
                     "GeneratedDelegationKeyReceipt", ReadProjectionPolicy.AUTHORIZED_GENERATION_RECEIPT,
                     True, False,

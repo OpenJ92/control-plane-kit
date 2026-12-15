@@ -126,6 +126,8 @@ def _current_schema_is_exact(connection: PostgresConnection) -> bool:
         validate_ingress_invocation_rows(connection)
         from .provider_policy_command_store import validate_provider_policy_command_rows
         validate_provider_policy_command_rows(connection)
+        from .current_health_observation_store import validate_current_health_observations
+        validate_current_health_observations(connection)
     except (CurrentRowDrift, WorkspacePermissionError):
         return False
     return True

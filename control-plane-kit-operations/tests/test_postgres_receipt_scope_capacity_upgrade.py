@@ -51,7 +51,9 @@ class PostgresReceiptScopeCapacityUpgradeTests(_PreparedRuntimeInvocationFixture
         objects, after, sha = namespace_state(self.connection)
         self.assertEqual((objects, after), (before_objects, before))
         self.assertEqual(sha, self.plan.target_contract_sha256)
-        postgres.install_schema(self.connection)
+        # This historic upgrade still ends at its frozen 39-scope catalog.
+        with self.assertRaises(postgres.SchemaInstallationError):
+            postgres.install_schema(self.connection)
 
     def test_39_distinct_scope_values_fit_and_40_are_rejected(self):
         scopes = sorted({s.value for s in PolicyScope} | {"recovery:renew-claim"})

@@ -34,6 +34,7 @@ class OperatorCommandFamily(StrEnum):
     INGRESS_AUTHORITY = "ingress-authority"
     SECRET_PROVIDER = "secret-provider"
     DELEGATION_KEY = "delegation-key"
+    CURRENT_HEALTH = "current-health"
     GATEWAY_PROBE = "gateway-probe"
 
 
@@ -73,6 +74,7 @@ class OperatorCommandKind(StrEnum):
     REQUEST_ACTIVITY_PLAN = "request-activity-plan"
     REQUEST_APPROVAL = "request-approval"
     DECIDE_APPROVAL = "decide-approval"
+    OBSERVE_CURRENT_HEALTH = "observe-current-health"
     REQUEST_GATEWAY_PROBE = "request-gateway-probe"
 
 
@@ -93,6 +95,7 @@ class CommandPayloadPolicy(StrEnum):
     SECRET_REFERENCE = "secret-reference"
     CONFIDENTIAL_EPHEMERAL = "confidential-ephemeral"
     DELEGATION_KEY_REFERENCE = "delegation-key-reference"
+    CURRENT_HEALTH_RECEIVER = "current-health-receiver"
     GATEWAY_PROBE_REFERENCE = "gateway-probe-reference"
 
 
@@ -154,6 +157,7 @@ _KIND_FAMILY = {
     OperatorCommandKind.REQUEST_ACTIVITY_PLAN: OperatorCommandFamily.ACTIVITY_PLANNING,
     OperatorCommandKind.REQUEST_APPROVAL: OperatorCommandFamily.APPROVAL,
     OperatorCommandKind.DECIDE_APPROVAL: OperatorCommandFamily.APPROVAL,
+    OperatorCommandKind.OBSERVE_CURRENT_HEALTH: OperatorCommandFamily.CURRENT_HEALTH,
     OperatorCommandKind.REQUEST_GATEWAY_PROBE: OperatorCommandFamily.GATEWAY_PROBE,
 }
 
@@ -507,6 +511,18 @@ _CANONICAL_COMMANDS = (
         "RegisteredDelegationSigningKeyResponse",
         ApprovalPolicy.NOT_REQUIRED,
         CommandPayloadPolicy.DELEGATION_KEY_REFERENCE,
+        requires_open_session=False,
+    ),
+    _CommandDefinition(
+        "current-health.observe",
+        OperatorCommandKind.OBSERVE_CURRENT_HEALTH,
+        OperatorCommandFamily.CURRENT_HEALTH,
+        DeploymentProgramStage.EXECUTE,
+        ControlPlaneServiceRole.OBSERVATION,
+        "CurrentHealthObservationRequest",
+        "CurrentHealthObservationReceipt",
+        ApprovalPolicy.NOT_REQUIRED,
+        CommandPayloadPolicy.CURRENT_HEALTH_RECEIVER,
         requires_open_session=False,
     ),
     _CommandDefinition(

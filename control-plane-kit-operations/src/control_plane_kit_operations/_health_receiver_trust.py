@@ -6,13 +6,13 @@ from control_plane_kit_core.node_control_surface_reads import WorkloadNodeContro
 from control_plane_kit_core.planning import PlanGraphSide
 from control_plane_kit_core.products import ProductReference, product_configuration_slots
 from control_plane_kit_core.receiver_configuration import (
-    ReceiverNodeControlConfigurationCodec, select_receiver_node_control_configuration_artifact,
+    select_receiver_node_control_configuration_artifact,
     select_receiver_node_control_configuration_slot,
 )
 from control_plane_kit_core.receiver_identity import NodeControlAuthorityContext
 from control_plane_kit_operations.graph_authoring import product_reference_in_node
 from control_plane_kit_operations.health_receiver_trust import (
-    GatewayHealthReceiverTrust, HealthReceiverDecoders, HealthReceiverSelection, HealthReceiverTrustError,
+    configured_health_receiver, GatewayHealthReceiverTrust, HealthReceiverDecoders, HealthReceiverSelection, HealthReceiverTrustError,
     _INPUT_ERRORS, _PURPOSES, _require, _same,
 )
 from control_plane_kit_operations.products import RegisteredProduct
@@ -44,22 +44,9 @@ def _context(plan, graphs, selected, workspace):
 
 def original_receiver_health_configurations(graph, selected, workspace):
     """Pure original-byte composition; no current membership, keys or registry."""
-    configurations = []
-    for node_id in (selected.target_node_id, selected.gateway_node_id):
-        node = graph.node(node_id)
-        artifact = select_receiver_node_control_configuration_artifact(
-            artifacts=node.configuration_artifacts,
-            environment=node.public_environment + node.socket_environment,
-            control_surfaces=node.block_spec.control_surfaces)
-        configured = ReceiverNodeControlConfigurationCodec().decode_bytes(artifact.content.encode("utf-8"))
-        target = configured.target
-        _require((target.workspace_id.value, target.runtime_id.value, target.node_id.value) ==
-            (workspace, selected.operation.target.runtime_id, node_id))
-        _require(node.runtime_id == target.runtime_id.value
-            and target.provider_socket_name == configured.declaration.surface.provider_socket_name
-            and any(socket.name == target.provider_socket_name.value for socket in node.sockets.providers))
-        configurations.append(configured)
-    workload, gateway = configurations
+    runtime_id = selected.operation.target.runtime_id
+    workload = configured_health_receiver(graph.node(selected.target_node_id), workspace, runtime_id)
+    gateway = configured_health_receiver(graph.node(selected.gateway_node_id), workspace, runtime_id)
     _require(workload.target.provider_socket_name.value == selected.target_provider_socket_name
         and workload.declaration == WorkloadNodeControlSurfaceDeclaration(selected.target_surface,
             WorkloadNodeControlSurfaceDeclarationProfile.V2))
@@ -132,6 +119,17 @@ def require_health_receiver_coverage(stores, registry, *, plan, graphs, selected
     graph, authored, projection, side, runtime, declaration = _checked(
         lambda: _context(plan, graphs, selected, workspace), refuse)
     workload, gateway = _checked(lambda: original_receiver_health_configurations(graph, selected, workspace), refuse)
+    require_pinned_health_coverage(stores, registry, graph=graph, authored=authored, projection=projection,
+        side=side, workload=workload, gateway=gateway, transit_socket=selected.gateway_transit_provider_socket_name,
+        keys=keys, refuse=refuse)
+    return workload.target, gateway.target, NodeControlAuthorityContext(authored, projection)
+
+
+def require_pinned_health_coverage(stores, registry, *, graph, authored, projection, side,
+        workload, gateway, transit_socket, keys, refuse):
+    """Confirm exact descriptor slots and the two selected verifier keys on the installed receivers."""
+    workspace = workload.target.workspace_id.value
+    runtime = workload.target.runtime_id
     # Both own-control identities have independent declared/selected slots.
     # Gateway transit retains its separate product-specific slot below.
     for configured in (workload, gateway):
@@ -142,8 +140,8 @@ def require_health_receiver_coverage(stores, registry, *, plan, graphs, selected
         _checked(lambda: _selection(registry, product, node, reference, _PURPOSES[1],
             workspace, authored, projection, side, target.provider_socket_name.value), refuse)
     for purpose, node_id, socket, key in (
-            (_PURPOSES[0], selected.gateway_node_id, selected.gateway_transit_provider_socket_name, keys[0]),
-            (_PURPOSES[1], selected.target_node_id, selected.target_provider_socket_name, keys[1])):
+            (_PURPOSES[0], gateway.target.node_id.value, transit_socket, keys[0]),
+            (_PURPOSES[1], workload.target.node_id.value, workload.target.provider_socket_name.value, keys[1])):
         node, reference = _checked(lambda: _node_reference(graph, node_id, runtime.value, socket), refuse)
         # Owner exceptions retain identity even if named like our contract refusal.
         product = stores.registered_products.get(workspace, reference)
@@ -155,4 +153,3 @@ def require_health_receiver_coverage(stores, registry, *, plan, graphs, selected
             # Unexpected transit adapter bugs are not display-safe contract refusals.
             decoded = _checked(lambda: binding.decoder.decode(selection), refuse, (HealthReceiverTrustError,))
             _checked(lambda: _transit_coverage(decoded, key, gateway.target), refuse)
-    return workload.target, gateway.target, NodeControlAuthorityContext(authored, projection)
