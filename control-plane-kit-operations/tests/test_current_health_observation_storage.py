@@ -1,7 +1,7 @@
 """The standalone observation owns one durable identity across retries and restarts."""
 import unittest
 
-from tests.test_current_schema_installation import current_schema_contract as schema
+from control_plane_kit_operations.postgres import current_schema_contract as schema
 
 
 TABLE = 'cpk_current_health_observations'
