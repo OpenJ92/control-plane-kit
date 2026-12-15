@@ -1,6 +1,17 @@
 Source: [test_managed_declaration_update_admission.py](../../../../control-plane-kit-operations/tests/test_managed_declaration_update_admission.py).
 Maintain this companion with its source.
 
+## First receiver on a retained workload (#2184)
+
+The first-receiver cases compile two registered products with one authored
+greeting. They check exact plan replay, material preparation, invalid ports,
+missing and revoked registrations, and the next image-only update. PostgreSQL
+tests read both draft revisions from a fresh transaction, verify unchanged
+workspace selections and exercise the queue admission check with each product
+revoked separately. They issue no deployment or signed observation.
+
+## Existing profiles
+
 #1979 tests-first specification consumes the actual C5 Core compiler and existing
 Operations profile/admission/lowering surfaces. Three methods cover changed and
 unchanged registered defaults, reverse declaration transition, exact active

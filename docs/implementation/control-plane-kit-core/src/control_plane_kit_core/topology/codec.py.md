@@ -1,6 +1,10 @@
 Source: [codec.py](../../../../../../control-plane-kit-core/src/control_plane_kit_core/topology/codec.py).
 Maintain this companion with source and imported contract changes.
 
+## First receiver on a retained workload (#2184)
+
+Encode `management_edges` as an ID-keyed object only when present. On read, validate each selected gateway and compare its saved route artifact with the independently rendered routes. Old graphs retain their original representation. The new field requires an upgraded reader.
+
 The canonical graph codec preserves optional runtime management and block transit
 declarations by delegating nested representation to their value owner. Absent
 fields are omitted; explicit null, unknown fields and unknown profiles cannot

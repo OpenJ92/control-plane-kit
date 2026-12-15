@@ -1,6 +1,18 @@
 Source: [runtime_management_admission.py](../../../../../control-plane-kit-operations/src/control_plane_kit_operations/runtime_management_admission.py).
 Maintain this companion alongside its source.
 
+## First receiver on a retained workload (#2184)
+
+For the first receiver on a retained workload, Core qualifies the route and
+dependency change. Operations binds the old and new active registrations to
+their respective images and checks the receiver slot, ports and registered
+defaults. The affected instance may retain its authored environment values.
+The wrapper configuration path must match the contract. A later image-only
+successor can retain those values with the same callable edge and environment.
+Replay compares the complete plan, including the gateway prerequisite.
+
+## Existing profiles
+
 The SQL/HTTP profile shares the canonical fresh-owned shape classifier, while
 admission/coordinator separately require full registered native support. The
 classifier alone grants no execution or successful check evidence.
