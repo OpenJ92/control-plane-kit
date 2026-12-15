@@ -405,50 +405,8 @@ class ExecutionAdmissionCommandService:
             )
             _require_receiver_execution_provenance(stores, workspace,
                 plan.base_graph_id, base_projection_id, plan.desired_graph_id, desired_projection_id)
-            if plan.derivation_profile in (PlanDerivationProfile.MANAGED_HTTP_SAMPLE_BOOTSTRAP_V1,
-                    PlanDerivationProfile.MANAGED_SQL_HTTP_BOOTSTRAP_V1,
-                    PlanDerivationProfile.RETAINED_IMAGE_DECLARED_CHECKS_V1,
-                    PlanDerivationProfile.RETAINED_CONFIGURATION_DECLARED_CHECKS_V1):
-                from control_plane_kit_operations.http_sample_execution import require_http_sample_plan_support
-                from control_plane_kit_operations.managed_verification_execution import require_managed_verification_plan_support
-                from control_plane_kit_operations.runtime_management_admission import (
-                    retained_image_has_pull_authority, runtime_management_execution_is_unsupported,
-                )
-                try:
-                    from control_plane_kit_operations.graph_authoring import product_references_in_graph
-                    references = sorted(set(product_references_in_graph(current)) | set(product_references_in_graph(desired)),
-                        key=lambda reference: reference.descriptor_sha256.value)
-                    products = tuple(stores.registered_products.get_for_update(command.workspace_id, reference)
-                        for reference in references)
-                    if any(product.status.value != "active" for product in products):
-                        raise ValueError
-                    runtime_refs = sorted({runtime.authority_ref for runtime in desired.runtimes.values()
-                        if runtime.authority_ref is not None}, key=lambda reference: reference.reference_id)
-                    authorities = tuple(stores.runtime_authorities.get_active_for_update(command.workspace_id, reference)
-                        for reference in runtime_refs)
-                    if runtime_management_execution_is_unsupported(current, desired, plan.plan,
-                            registered_products=products, derivation_profile=plan.derivation_profile):
-                        raise ValueError
-                    if (plan.derivation_profile in (PlanDerivationProfile.RETAINED_IMAGE_DECLARED_CHECKS_V1,
-                            PlanDerivationProfile.RETAINED_CONFIGURATION_DECLARED_CHECKS_V1)
-                            and retained_image_has_pull_authority(stores.image_pull_authorities,
-                                command.workspace_id, plan.plan, desired, products)):
-                        raise ExecutionAdmissionDenied("retained image replacement requires no image pull authority")
-                    mixed = plan.derivation_profile is PlanDerivationProfile.MANAGED_SQL_HTTP_BOOTSTRAP_V1
-                    if mixed or requires_http_sample_execution(plan):
-                        require_support = require_managed_verification_plan_support if mixed else require_http_sample_plan_support
-                        require_support(workspace_id=command.workspace_id, plan=plan,
-                            current=stores.realized_graphs.get(base_projection_id),
-                            desired=stores.realized_graphs.get(desired_projection_id), products=products,
-                            runtime_authorities=authorities,
-                            support=self._managed_verification_support if mixed else self._http_sample_support)
-                except ExecutionAdmissionDenied:
-                    raise
-                except Exception:
-                    message = ("managed verification execution admission is unavailable" if
-                        plan.derivation_profile is PlanDerivationProfile.MANAGED_SQL_HTTP_BOOTSTRAP_V1
-                        else "HTTP sample execution admission is unavailable")
-                    raise ExecutionAdmissionDenied(message) from None
+            self._require_registered_plan_support(stores, command.workspace_id, plan, current, desired,
+                base_projection_id, desired_projection_id)
             if cleanup:
                 from control_plane_kit_operations.configuration_cleanup_planning import revalidate_cleanup_proposal
                 try:
@@ -560,6 +518,57 @@ class ExecutionAdmissionCommandService:
                 plan.base_graph_id, base_projection_id, plan.desired_graph_id, desired_projection_id)
             unit_of_work.commit()
             return ExecutionAdmissionResult(request, action)
+
+    def _require_registered_plan_support(self, stores, workspace_id, plan, current, desired,
+                                         base_projection_id, desired_projection_id):
+        """Fence selected registrations in the same transaction as request creation."""
+        from control_plane_kit_operations.http_sample_execution import requires_http_sample_execution
+        from control_plane_kit_operations.plan_derivation import PlanDerivationProfile
+
+        if plan.derivation_profile in (PlanDerivationProfile.MANAGED_HTTP_SAMPLE_BOOTSTRAP_V1,
+                PlanDerivationProfile.MANAGED_SQL_HTTP_BOOTSTRAP_V1,
+                PlanDerivationProfile.RETAINED_IMAGE_DECLARED_CHECKS_V1,
+                PlanDerivationProfile.RETAINED_CONFIGURATION_DECLARED_CHECKS_V1):
+            from control_plane_kit_operations.http_sample_execution import require_http_sample_plan_support
+            from control_plane_kit_operations.managed_verification_execution import require_managed_verification_plan_support
+            from control_plane_kit_operations.runtime_management_admission import (
+                retained_image_has_pull_authority, runtime_management_execution_is_unsupported,
+            )
+            try:
+                from control_plane_kit_operations.graph_authoring import product_references_in_graph
+                references = sorted(set(product_references_in_graph(current)) | set(product_references_in_graph(desired)),
+                    key=lambda reference: reference.descriptor_sha256.value)
+                products = tuple(stores.registered_products.get_for_update(workspace_id, reference)
+                    for reference in references)
+                if any(product.status.value != "active" for product in products):
+                    raise ValueError
+                runtime_refs = sorted({runtime.authority_ref for runtime in desired.runtimes.values()
+                    if runtime.authority_ref is not None}, key=lambda reference: reference.reference_id)
+                authorities = tuple(stores.runtime_authorities.get_active_for_update(workspace_id, reference)
+                    for reference in runtime_refs)
+                if runtime_management_execution_is_unsupported(current, desired, plan.plan,
+                        registered_products=products, derivation_profile=plan.derivation_profile):
+                    raise ValueError
+                if (plan.derivation_profile in (PlanDerivationProfile.RETAINED_IMAGE_DECLARED_CHECKS_V1,
+                        PlanDerivationProfile.RETAINED_CONFIGURATION_DECLARED_CHECKS_V1)
+                        and retained_image_has_pull_authority(stores.image_pull_authorities,
+                            workspace_id, plan.plan, desired, products)):
+                    raise ExecutionAdmissionDenied("retained image replacement requires no image pull authority")
+                mixed = plan.derivation_profile is PlanDerivationProfile.MANAGED_SQL_HTTP_BOOTSTRAP_V1
+                if mixed or requires_http_sample_execution(plan):
+                    require_support = require_managed_verification_plan_support if mixed else require_http_sample_plan_support
+                    require_support(workspace_id=workspace_id, plan=plan,
+                        current=stores.realized_graphs.get(base_projection_id),
+                        desired=stores.realized_graphs.get(desired_projection_id), products=products,
+                        runtime_authorities=authorities,
+                        support=self._managed_verification_support if mixed else self._http_sample_support)
+            except ExecutionAdmissionDenied:
+                raise
+            except Exception:
+                message = ("managed verification execution admission is unavailable" if
+                    plan.derivation_profile is PlanDerivationProfile.MANAGED_SQL_HTTP_BOOTSTRAP_V1
+                    else "HTTP sample execution admission is unavailable")
+                raise ExecutionAdmissionDenied(message) from None
 
 
 def _require_receiver_execution_provenance(stores, workspace, base_id, base_projection,

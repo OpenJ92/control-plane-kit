@@ -352,6 +352,27 @@ class FirstReceiverAdmissionTests(unittest.TestCase):
             self.assertEqual(material.public_environment, node.public_environment)
             self.assertEqual(material.product.runtime_contract.configuration_artifacts, node.configuration_artifacts)
 
+    def test_next_image_keeps_the_authored_value_and_binding(self):
+        _, current, products = self.pair()
+        product = products[-1].descriptor_document.product
+        successor = self.registered(ProductDescriptorCodec().encode_document(replace(product,
+            identity=replace(product.identity, contract_revision=3),
+            image=replace(product.image, digest="sha256:" + "c" * 64))))
+        node = current.node("api")
+        desired = current.update_node(replace(node, metadata={**node.metadata, **selected_metadata(successor)}))
+        selected = (*products, successor)
+        transition = self.transition(current, desired)
+        profile = PlanDerivationProfile.RETAINED_IMAGE_INGRESS_V1
+        plan = derive_activity_plan(transition, profile=profile)
+        self.assertTrue(plan.ready_for_execution)
+        self.assertIs(runtime_management_plan_profile(transition, registered_products=selected), profile)
+        self.assertFalse(runtime_management_execution_is_unsupported(current, desired, plan,
+            registered_products=selected, derivation_profile=profile))
+        self.assertEqual([item.operation.target.node_id for item in plan.activities
+            if type(item.operation) is ReconcileNode], ["api"])
+        self.assertTrue(runtime_management_execution_is_unsupported(current, desired, plan,
+            registered_products=products, derivation_profile=profile))
+
     def test_first_receiver_requires_both_products_registered_and_the_same_port(self):
         from tests.required_configuration_fixture import bind_document, required_registration
         current, desired, products = self.pair()
@@ -384,15 +405,44 @@ class FirstReceiverAdmissionTests(unittest.TestCase):
 
 
 class FirstReceiverDraftTests(ReceiverAdmissionFixture, unittest.TestCase):
-    def test_first_receiver_survives_postgres_draft_revision_and_preserves_workspace(self):
-        current, desired, products = FirstReceiverAdmissionTests().pair()
-        original = self.pins()
+    def register_products(self, products):
         with self.unit_of_work() as uow:
             for item in products:
                 uow.stores.registered_products.register(workspace_id=item.workspace_id,
                     descriptor_document=item.descriptor_document, source=InlineDescriptorSource(),
                     imported_by="operator-a", imported_at=item.imported_at)
             uow.commit()
+
+    def test_queue_gate_rechecks_both_products_after_preparation(self):
+        from control_plane_kit_operations.admission import ExecutionAdmissionCommandService, ExecutionAdmissionDenied
+        from control_plane_kit_operations.runtime_authorities import LocalDockerSocketAuthority
+        case = FirstReceiverAdmissionTests()
+        current, desired, products = case.pair()
+        self.register_products(products)
+        runtime = desired.runtimes["docker"]
+        with self.unit_of_work() as uow:
+            uow.stores.runtime_authorities.register(workspace_id="workspace-a",
+                authority_ref=runtime.authority_ref, runtime_kind=runtime.kind,
+                authority=LocalDockerSocketAuthority(), admitted_by="operator-a", admitted_at=products[-1].imported_at)
+            uow.commit()
+        plan = derive_activity_plan(case.transition(current, desired), profile=PROFILE)
+        record = replace(_context().plan_record, plan=plan, derivation_profile=PROFILE)
+        service = ExecutionAdmissionCommandService(self.unit_of_work, clock=self.fail, id_factory=self.fail)
+        for product in products[-2:]:
+            with self.subTest(revision=product.reference.identity.contract_revision), self.unit_of_work() as uow:
+                def check():
+                    service._require_registered_plan_support(uow.stores, "workspace-a", record,
+                        current, desired, record.base_realized_projection_id, record.desired_realized_projection_id)
+                check()
+                uow.stores.registered_products.revoke("workspace-a", product.reference)
+                with self.assertRaises(ExecutionAdmissionDenied):
+                    check()
+                # Roll back this revocation before checking the other revision.
+
+    def test_first_receiver_survives_postgres_draft_revision_and_preserves_workspace(self):
+        current, desired, products = FirstReceiverAdmissionTests().pair()
+        original = self.pins()
+        self.register_products(products)
         draft = self.catalogue().execute(self.receiver_create(graph=current))
         revised = self.catalogue().execute(self.receiver_revise(draft, graph=desired))
         self.assertEqual(revised.revision, draft.revision + 1)
