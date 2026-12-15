@@ -594,6 +594,13 @@ def _first_receiver_shape(current, desired):
             or replace(changed_file, content=original_file.content, source_digest=original_file.source_digest)
                 != original_file):
         return None
+    # A legacy route stores the complete surface, not the health kind that
+    # planning selected. Preserve that choice when making the edge explicit.
+    if not any(edge.gateway == gateway_id for edge in old.management_edges):
+        selected = {item.edge_id: item.check for item in added}
+        if any(selected.get(target.target_id) is not _health_kind(target.declaration.surface)
+               for target in original.targets):
+            return None
     route, = extra
     node_id = route.target.node_id.value
     edge = next((item for item in added if item.edge_id == route.target_id), None)
