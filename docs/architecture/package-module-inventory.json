@@ -13622,7 +13622,9 @@
         "read-projection"
       ],
       "canonical_public_exports": [
-        "RevisionHistoryStore"
+        "RevisionHistoryStore",
+        "WorkspaceHistoryCursor",
+        "WorkspaceHistoryPage"
       ],
       "known_package_consumers": [
         "control_plane_kit_operations.postgres.revision_history_store",
@@ -13635,7 +13637,8 @@
       "protecting_tests": [
         "control-plane-kit-operations/tests/test_revision_history.py",
         "control-plane-kit-operations/tests/test_revision_history_pages.py",
-        "control-plane-kit-operations/tests/test_revision_history_advancement.py"
+        "control-plane-kit-operations/tests/test_revision_history_advancement.py",
+        "control-plane-kit-operations/tests/test_workspace_history.py"
       ]
     },
     {
@@ -13670,7 +13673,8 @@
       "protecting_tests": [
         "control-plane-kit-operations/tests/test_revision_history.py",
         "control-plane-kit-operations/tests/test_revision_history_pages.py",
-        "control-plane-kit-operations/tests/test_revision_history_advancement.py"
+        "control-plane-kit-operations/tests/test_revision_history_advancement.py",
+        "control-plane-kit-operations/tests/test_workspace_history.py"
       ]
     },
     {
@@ -13681,6 +13685,9 @@
       "role": "read-projection",
       "motivation": "Compose the revision history owner through the read service boundary and bounded missing-parent errors.",
       "internal_dependencies": [
+        "control_plane_kit_core.identity",
+        "control_plane_kit_core.policies",
+        "control_plane_kit_operations.read_pages",
         "control_plane_kit_operations.revision_history",
         "control_plane_kit_operations.read_services.errors"
       ],
@@ -13688,7 +13695,10 @@
       "semantic_roles": [
         "read-projection"
       ],
-      "canonical_public_exports": [],
+      "canonical_public_exports": [
+        "WorkspaceHistoryReadError",
+        "WorkspaceHistoryReadService"
+      ],
       "known_package_consumers": [
         "control_plane_kit_operations.read_services.instance",
         "control_plane_kit_operations.read_services.desired_topology_drafts"
@@ -13698,7 +13708,8 @@
       "protecting_tests": [
         "control-plane-kit-operations/tests/test_revision_history.py",
         "control-plane-kit-operations/tests/test_revision_history_pages.py",
-        "control-plane-kit-operations/tests/test_revision_history_advancement.py"
+        "control-plane-kit-operations/tests/test_revision_history_advancement.py",
+        "control-plane-kit-operations/tests/test_workspace_history.py"
       ]
     },
     {

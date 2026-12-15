@@ -1,0 +1,3 @@
+[Source](../../../../../../control-plane-kit-operations/src/control_plane_kit_operations/read_services/revision_history.py). Maintain this note with the source and its selected dependencies.
+
+The service checks the operator context and workspace read grant on each call before validating the seek position or opening a snapshot. The caller supplies a freshly authorized context each time. The [workspace tests](../../../../../../control-plane-kit-operations/tests/test_workspace_history.py) also apply the separate Run Graph authorization check on detail reads. This module does not add a route, perform an effect or select a revision.

@@ -13,3 +13,6 @@ I/O. A later mutation must independently revalidate its captured expectations.
 
 Ingress-extension preview supplies the receiver projection with the same read-only
 repeatable-read snapshot as its graph, product, authority and verifier reads.
+
+The workspace history snapshot exposes only the revision history store, sharing
+the same fresh, read-only transaction policy. A continuation opens a new snapshot.

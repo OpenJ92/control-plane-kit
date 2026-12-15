@@ -99,6 +99,14 @@ consumer_kind = "production"
 consumer = "InstanceReadService revision preparation and attempt history pages"
 
 [[read]]
+module = "control_plane_kit_operations.postgres.revision_history_store"
+selector = "PostgresRevisionHistoryStore.workspace_page"
+category = "public-paged"
+sql = "workspace revision and run keyset, LIMIT plus one at most eleven markers before bounded source and receipt decoding. PostgreSQL scan and sort work may grow with history"
+consumer_kind = "production"
+consumer = "WorkspaceHistoryReadService paged workspace chronology"
+
+[[read]]
 module = "control_plane_kit_operations.postgres.activity_history"
 selector = "PostgresActivityHistoryStore._projection_publication_actions"
 category = "fixed-cardinality"

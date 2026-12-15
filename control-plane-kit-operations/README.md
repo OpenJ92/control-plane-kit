@@ -608,6 +608,32 @@ provider-mutating acceptance remain separate evidence classes.
 - [Postgres Unit Of Work](../docs/POSTGRES_UNIT_OF_WORK.md)
 - [Test Evidence And Acceptance](../docs/TESTING.md)
 
+## Browse a workspace’s revisions and deployments
+
+Use `WorkspaceHistoryReadService` from
+`control_plane_kit_operations.read_services.revision_history` with a fresh
+trusted operator context for each request.
+
+```python
+history = WorkspaceHistoryReadService(snapshot_factory)
+page = history.read(workspace_id, context=reader, limit=5)
+for item in page.items:
+    if item["kind"] == "run":
+        print(item["run_id"], item["source"]["state"], item["advancement"]["state"])
+```
+
+Each saved revision appears once, including drafts that never ran. A run
+records its own identity even when its saved origin is unavailable. Use its
+`run_id` with the Run Graph reader below. Only a verified advancement receipt
+establishes that a run advanced Current.
+
+Each page uses one read-only snapshot. Continue with `cursor=page.next_cursor`
+when present. At equal creation times revisions precede runs, with bytewise
+IDs and numeric revision numbers breaking ties. New records after the cursor
+can appear on the next page. Refresh from the beginning to see insertions at
+earlier positions. The database returns up to ten markers and one lookahead
+with bounded evidence. Its scan and sort work may still grow with history.
+
 ## Inspect one run
 
 `RunGraphReadService(snapshot_factory).read(workspace_id, run_id, context=reader)`
