@@ -207,8 +207,9 @@ def management_ingress_for_health_read(
         raise RuntimeManagementError("health kind is not declared on the selected workload socket")
     ingress = _management_ingress(topology, node.runtime_id)
     bindings = tuple(edge for edge in topology.management_edges if edge.gateway == ingress.target.node_id)
-    if bindings and not any(edge.member == node_id and edge.socket == provider_socket_name for edge in bindings):
-        raise RuntimeManagementError("no authored management binding for this socket")
+    if bindings and not any(edge.member == node_id and edge.socket == provider_socket_name
+                            and edge.check is kind for edge in bindings):
+        raise RuntimeManagementError("no authored management binding for this socket and check")
     return ingress
 
 

@@ -8,7 +8,7 @@ from enum import Enum
 import hashlib
 import re
 
-from control_plane_kit_core.capabilities import CapabilityName
+from control_plane_kit_core.capabilities import CapabilityName, capability_named
 from control_plane_kit_core.configuration import ConfigurationMediaType, ConfigurationFileMode, single_file_content_edit
 from control_plane_kit_core.environment import PublicStaticEnvironmentBinding
 from control_plane_kit_core.http_verification_sample_installation import (
@@ -571,13 +571,13 @@ def _first_receiver_shape(current, desired):
     old, new = current.graph, desired.graph
     if not new.management_edges or not set(old.management_edges) < set(new.management_edges):
         return None
-    if old.management_edges and len(new.management_edges) != len(old.management_edges) + 1:
-        return None
     added = [edge for edge in new.management_edges if edge not in old.management_edges]
     gateways = {edge.gateway for edge in added}
     if len(gateways) != 1 or any(edge.socket is None for edge in added):
         return None
     gateway_id, = gateways
+    if any(edge.gateway == gateway_id for edge in old.management_edges) and len(added) != 1:
+        return None
     if gateway_id not in old.nodes:
         return None
     left, right = old.nodes[gateway_id], new.nodes[gateway_id]
@@ -609,8 +609,9 @@ def _first_receiver_shape(current, desired):
             or before.block_spec.control_surfaces or before.configuration_artifacts
             or before.block_spec.gateway_transit or after.block_spec.gateway_transit
             or before.block_spec.health_path or _independent_verification(after)
-            or not before.block_spec.verification.checks
-            or any(type(check) is not HttpCheck for check in before.block_spec.verification.checks)
+            or not _ordinary_health_pair(before, edge.socket)
+            or route.declaration.surface.variables
+            or set(route.declaration.surface.health_reads) != {NodeHealthReadKind.LIVENESS, NodeHealthReadKind.READINESS}
             or len(after.configuration_artifacts) != 1
             or after.block_spec.control_surfaces != (route.declaration.surface,)):
         return None
@@ -623,7 +624,11 @@ def _first_receiver_shape(current, desired):
             or following.contract_revision <= previous.contract_revision
             or any(before.metadata[k] == after.metadata[k] for k in pins)
             or before.metadata["oci_image"].partition("@")[0] != after.metadata["oci_image"].partition("@")[0]
-            or {**after.metadata, **{k: before.metadata[k] for k in pins}} != before.metadata):
+            or not _matches_capability_metadata(before) or not _matches_capability_metadata(after)):
+        return None
+    derived = {*pins, "capabilities"}
+    if ({k: v for k, v in before.metadata.items() if k not in derived}
+            != {k: v for k, v in after.metadata.items() if k not in derived}):
         return None
     health = {CapabilityName.HEALTH_CHECKABLE, CapabilityName.NODE_CONTROLLABLE}
     if (set(after.block_spec.capabilities) != set(before.block_spec.capabilities) | health
@@ -642,6 +647,27 @@ def _first_receiver_shape(current, desired):
     if replace(restored, management_edges=old.management_edges) != old:
         return None
     return node_id, gateway_id, runtime_id
+
+
+def _ordinary_health_pair(node, socket):
+    """Only the conventional status probes may transition to a signed receiver."""
+    checks = node.block_spec.verification.checks
+    return (len(checks) == 2 and all(
+        type(item) is HttpCheck and item.provider_socket == socket
+        and item.expected_statuses == (200,) and item.expected_body_sha256 is None
+        for item in checks
+    ) and {(item.check_id, item.path) for item in checks} == {
+        ("live", "/health/live"), ("ready", "/health/ready")
+    })
+
+
+def _matches_capability_metadata(node):
+    """The public capability list must agree with this revision's declaration."""
+    if not node.block_spec.capabilities:
+        return "capabilities" not in node.metadata
+    return node.metadata.get("capabilities") == [
+        capability_named(value).as_descriptor() for value in node.block_spec.capabilities
+    ]
 
 
 def _managed_declaration_update_shape(current, desired, diff):
@@ -1256,7 +1282,13 @@ def _compile_graph_activity_plan(current, desired, *, http_samples=False, postgr
                 if selected is None:
                     refuse(NodeSubject(node_id), reason)
                 else:
-                    sdk[node_id] = selected
+                    try:
+                        management_ingress_for_health_read(desired, node_id,
+                            selected.provider_socket_name.value, _health_kind(selected))
+                    except ValueError:
+                        refuse(NodeSubject(node_id))
+                    else:
+                        sdk[node_id] = selected
             elif node_id != connector_id:
                 # Keep the ordinary obligation, but do not let empty checks or an
                 # unimplemented private verification route imply managed success.

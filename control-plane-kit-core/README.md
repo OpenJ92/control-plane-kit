@@ -28,6 +28,22 @@ execution belongs to `control-plane-kit-operations`; concrete effects belong to
 `control-plane-kit-interpreters`; process and OCI packaging belong to
 `control-plane-kit-servers`.
 
+An explicit management edge belongs to the deployment graph. For example,
+`ManagementEdge("api-check", "gateway", "api", "control", NodeHealthReadKind.READINESS)`
+selects a check advertised by the API receiver. The edge ID is the route alias.
+A gateway-to-member relationship with neither socket nor check is membership
+only. It creates no call or startup prerequisite.
+
+`render_management_routes(graph, "gateway")` derives targets from the edges,
+private endpoints and receiver declarations. The graph codec checks the
+materialized route document against that result. A revision without edges
+keeps its historical encoding. When the first explicit set replaces legacy
+routing, every retained target must still match. A new receiver and its gateway
+route can then be planned together. The receiver must be installed before the
+route, and the signed observation must wait for the verified management path.
+Changing the selected check on the same socket is a distinct graph change
+that requires review. Edges confer no execution authority.
+
 An instance can explicitly request process authority through
 `ProductInstanceConfiguration.runtime_authority_deliveries`. The tuple defaults
 to empty and compiles into the same named node; sibling nodes sharing its runtime
