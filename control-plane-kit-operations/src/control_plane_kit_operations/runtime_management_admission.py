@@ -398,7 +398,7 @@ def _managed_update_shape(
                 # plan. Core owns the first-binding delta and its ordering.
                 return (_registered_first_receiver(old_product, new_product)
                     and _managed_retained_participants_are_exact(current, desired,
-                        after.runtime_id, registered_products, first_receiver=after.node_id))
+                        after.runtime_id, registered_products, instance_node=after.node_id))
             if (old_product.runtime_contract != new_product.runtime_contract
                     and not _registered_declaration_successor(old_product, new_product)):
                 return False
@@ -624,8 +624,13 @@ def _registered_retained_image_shape(current, desired, registered_products, *, d
                 or before.metadata["oci_image"] != old_product.image.execution_reference
                 or after.metadata["oci_image"] != new_product.image.execution_reference):
             return False
+        retained_receiver = (current.management_edges == desired.management_edges
+            and before.public_environment == after.public_environment
+            and any(edge.member == after.node_id and edge.gateway != edge.member and edge.socket is not None
+                    for edge in desired.management_edges))
         return _managed_retained_participants_are_exact(
-            current, desired, after.runtime_id, registered_products, declared_checks=declared_checks)
+            current, desired, after.runtime_id, registered_products, declared_checks=declared_checks,
+            instance_node=after.node_id if retained_receiver else None)
     except (TypeError, ValueError, KeyError, AttributeError, RecursionError):
         return False
 
@@ -679,7 +684,7 @@ def _registered_first_receiver(previous, successor):
 
 
 def _managed_retained_participants_are_exact(current, desired, runtime_id, registered_products, *,
-                                              declared_checks=False, first_receiver=None):
+                                              declared_checks=False, instance_node=None):
     """Bind every participant and the complete routes of the affected runtime."""
     try:
         runtime = desired.runtimes[runtime_id]
@@ -695,11 +700,11 @@ def _managed_retained_participants_are_exact(current, desired, runtime_id, regis
                 product = _selected_product(node, registered_products)
                 if product is None or (node.runtime_authority_deliveries and not declared_checks):
                     return False
-                if first_receiver is not None:
+                if instance_node is not None:
                     workspace = workspace or product.workspace_id
                     if product.workspace_id != workspace:
                         return False
-                if not _node_matches_product(node, product, instance_override=node.node_id == first_receiver):
+                if not _node_matches_product(node, product, instance_override=node.node_id == instance_node):
                     return False
                 products[node.node_id] = product
             if not _management_routes_are_exact(

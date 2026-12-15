@@ -525,7 +525,9 @@ class ExecutionAdmissionCommandService:
         from control_plane_kit_operations.http_sample_execution import requires_http_sample_execution
         from control_plane_kit_operations.plan_derivation import PlanDerivationProfile
 
-        if plan.derivation_profile in (PlanDerivationProfile.MANAGED_HTTP_SAMPLE_BOOTSTRAP_V1,
+        edge_update = bool(current.management_edges or desired.management_edges) and plan.derivation_profile in (
+            PlanDerivationProfile.MANAGED_UPDATE_V1, PlanDerivationProfile.RETAINED_IMAGE_INGRESS_V1)
+        if edge_update or plan.derivation_profile in (PlanDerivationProfile.MANAGED_HTTP_SAMPLE_BOOTSTRAP_V1,
                 PlanDerivationProfile.MANAGED_SQL_HTTP_BOOTSTRAP_V1,
                 PlanDerivationProfile.RETAINED_IMAGE_DECLARED_CHECKS_V1,
                 PlanDerivationProfile.RETAINED_CONFIGURATION_DECLARED_CHECKS_V1):
@@ -565,6 +567,8 @@ class ExecutionAdmissionCommandService:
             except ExecutionAdmissionDenied:
                 raise
             except Exception:
+                if edge_update:
+                    raise ExecutionAdmissionDenied("management edge execution admission is unavailable") from None
                 message = ("managed verification execution admission is unavailable" if
                     plan.derivation_profile is PlanDerivationProfile.MANAGED_SQL_HTTP_BOOTSTRAP_V1
                     else "HTTP sample execution admission is unavailable")
