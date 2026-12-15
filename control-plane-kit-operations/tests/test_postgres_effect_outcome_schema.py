@@ -122,7 +122,7 @@ class PostgresEffectOutcomeSchemaTests(
 ):
     def test_exact_current_contract_adds_two_relations_and_closed_columns(self) -> None:
         relations = tuple(value.name for value in CURRENT_POSTGRES_SCHEMA_CONTRACT.relations)
-        self.assertEqual(len(relations), 70)
+        self.assertEqual(len(relations), 71)
         self.assertIn(OUTCOME, relations)
         self.assertIn(MEMBERSHIP, relations)
         columns = {}

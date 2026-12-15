@@ -129,7 +129,7 @@ def _target(connection, plan, recipe):
         "SELECT 1 FROM pg_catalog.pg_class t WHERE t.relnamespace=pg_catalog.pg_my_temp_schema() "
         "AND (t.relname=ANY(%s) OR EXISTS (SELECT 1 FROM pg_catalog.pg_class c "
         "WHERE c.relnamespace='pg_catalog'::pg_catalog.regnamespace AND c.relname=t.relname)))",
-        ([r.name for r in recipe.source.relations],),
+        (sorted({r.name for r in (*recipe.source.relations, *recipe.target.relations)}),),
     ).fetchone()
     if shadowed or (database, schema) != (plan.database_name, plan.schema_name):
         raise recipe.error_type("target-mismatch")
@@ -198,7 +198,7 @@ def apply_transition(connection, plan, principal, administration_policy, recipe)
                     raise recipe.error_type("transaction-unavailable")
                 connection.execute(_ADVISORY_LOCK_SQL)
                 state = _recognized(connection, recipe)
-                for relation in recipe.source.relations:
+                for relation in (recipe.source if state == "source" else recipe.target).relations:
                     mode = "ACCESS EXCLUSIVE" if relation.name == "cpk_execution_command_receipts" else "SHARE"
                     connection.execute(f'LOCK TABLE ONLY "{relation.name}" IN {mode} MODE')
                 # Recognition is repeated under all locks; the earlier read confers no authority.

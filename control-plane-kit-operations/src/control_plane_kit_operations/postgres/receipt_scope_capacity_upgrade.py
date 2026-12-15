@@ -54,6 +54,10 @@ def _validate(connection, state, plan):
     if row is not None and row[0] != plan.installation_id:
         raise ReceiptScopeCapacityUpgradeError("target-mismatch")
     validate_receipt_rows(connection)
+    validate_all_command_receipts(connection)
+
+
+def validate_all_command_receipts(connection):
     # The predecessor permits commands with neither invocations nor diagnostics.
     # Decode every receipt itself to check the scope vocabulary and recorded intent fingerprint.
     after = ("", "")

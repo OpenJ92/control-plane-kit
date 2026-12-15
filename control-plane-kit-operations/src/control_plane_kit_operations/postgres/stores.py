@@ -4,6 +4,8 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 
+from .current_health_observation_store import CurrentHealthObservationStore
+
 from control_plane_kit_operations.postgres.activity_history import (
     PostgresActivityHistoryStore,
 )
@@ -135,6 +137,7 @@ class PostgresStoreBundle:
         init=False
     )
     observed_state: PostgresObservedStateStore = field(init=False)
+    current_health_observations: CurrentHealthObservationStore = field(init=False)
     gateway_probes: GatewayProbeStore = field(init=False)
     node_control_attempts: NodeControlAttemptStore = field(init=False)
     node_control_signing_authority: _NodeControlSigningAuthorityStore = field(
@@ -147,6 +150,7 @@ class PostgresStoreBundle:
     provider_policy_commands: ProviderPolicyCommandStore = field(init=False)
 
     def __post_init__(self) -> None:
+        object.__setattr__(self, "current_health_observations", CurrentHealthObservationStore(self.connection))
         object.__setattr__(self, "provider_policy_commands", ProviderPolicyCommandStore(self.connection))
         object.__setattr__(self, "ingress_invocations", IngressInvocationStore(self.connection))
         object.__setattr__(self, "runtime_effect_origins", RuntimeEffectOriginStore(self.connection))

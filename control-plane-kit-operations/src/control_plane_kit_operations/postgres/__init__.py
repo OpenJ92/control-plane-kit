@@ -5,6 +5,11 @@ from .command_diagnostic_upgrade import (
     CommandDiagnosticUpgradeInspection, CommandDiagnosticUpgradeError, CommandDiagnosticUpgradeUncertain,
     upgrade_command_diagnostics, inspect_command_diagnostic_upgrade,
 )
+from .current_health_observation_upgrade import (
+    CurrentHealthObservationUpgradePolicy, CurrentHealthObservationUpgradePlan, CurrentHealthObservationUpgradeResult,
+    CurrentHealthObservationUpgradeInspection, CurrentHealthObservationUpgradeError, CurrentHealthObservationUpgradeUncertain,
+    upgrade_current_health_observations, inspect_current_health_observation_upgrade,
+)
 from .receipt_scope_capacity_upgrade import (
     ReceiptScopeCapacityUpgradePolicy, ReceiptScopeCapacityUpgradePlan, ReceiptScopeCapacityUpgradeResult,
     ReceiptScopeCapacityUpgradeInspection, ReceiptScopeCapacityUpgradeError, ReceiptScopeCapacityUpgradeUncertain,
@@ -84,6 +89,9 @@ from control_plane_kit_operations.postgres.unit_of_work import (
 )
 
 __all__ = [
+    "CurrentHealthObservationUpgradePolicy", "CurrentHealthObservationUpgradePlan", "CurrentHealthObservationUpgradeResult",
+    "CurrentHealthObservationUpgradeInspection", "CurrentHealthObservationUpgradeError", "CurrentHealthObservationUpgradeUncertain",
+    "upgrade_current_health_observations", "inspect_current_health_observation_upgrade",
     "CommandDiagnosticUpgradePolicy", "CommandDiagnosticUpgradePlan", "CommandDiagnosticUpgradeResult",
     "CommandDiagnosticUpgradeInspection", "CommandDiagnosticUpgradeError", "CommandDiagnosticUpgradeUncertain",
     "ReceiptScopeCapacityUpgradePolicy", "ReceiptScopeCapacityUpgradePlan", "ReceiptScopeCapacityUpgradeResult",

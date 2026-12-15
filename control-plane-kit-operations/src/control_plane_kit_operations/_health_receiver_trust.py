@@ -119,6 +119,17 @@ def require_health_receiver_coverage(stores, registry, *, plan, graphs, selected
     graph, authored, projection, side, runtime, declaration = _checked(
         lambda: _context(plan, graphs, selected, workspace), refuse)
     workload, gateway = _checked(lambda: original_receiver_health_configurations(graph, selected, workspace), refuse)
+    require_pinned_health_coverage(stores, registry, graph=graph, authored=authored, projection=projection,
+        side=side, workload=workload, gateway=gateway, transit_socket=selected.gateway_transit_provider_socket_name,
+        keys=keys, refuse=refuse)
+    return workload.target, gateway.target, NodeControlAuthorityContext(authored, projection)
+
+
+def require_pinned_health_coverage(stores, registry, *, graph, authored, projection, side,
+        workload, gateway, transit_socket, keys, refuse):
+    """Confirm exact descriptor slots and the two selected verifier keys on the installed receivers."""
+    workspace = workload.target.workspace_id.value
+    runtime = workload.target.runtime_id
     # Both own-control identities have independent declared/selected slots.
     # Gateway transit retains its separate product-specific slot below.
     for configured in (workload, gateway):
@@ -129,8 +140,8 @@ def require_health_receiver_coverage(stores, registry, *, plan, graphs, selected
         _checked(lambda: _selection(registry, product, node, reference, _PURPOSES[1],
             workspace, authored, projection, side, target.provider_socket_name.value), refuse)
     for purpose, node_id, socket, key in (
-            (_PURPOSES[0], selected.gateway_node_id, selected.gateway_transit_provider_socket_name, keys[0]),
-            (_PURPOSES[1], selected.target_node_id, selected.target_provider_socket_name, keys[1])):
+            (_PURPOSES[0], gateway.target.node_id.value, transit_socket, keys[0]),
+            (_PURPOSES[1], workload.target.node_id.value, workload.target.provider_socket_name.value, keys[1])):
         node, reference = _checked(lambda: _node_reference(graph, node_id, runtime.value, socket), refuse)
         # Owner exceptions retain identity even if named like our contract refusal.
         product = stores.registered_products.get(workspace, reference)
@@ -142,4 +153,3 @@ def require_health_receiver_coverage(stores, registry, *, plan, graphs, selected
             # Unexpected transit adapter bugs are not display-safe contract refusals.
             decoded = _checked(lambda: binding.decoder.decode(selection), refuse, (HealthReceiverTrustError,))
             _checked(lambda: _transit_coverage(decoded, key, gateway.target), refuse)
-    return workload.target, gateway.target, NodeControlAuthorityContext(authored, projection)

@@ -65,13 +65,63 @@ class CurrentHealthObservationExecutionTests(CurrentHealthObservationFixture, un
             AuthenticatedPrincipal(self.admin), 'workspace-a')
         with self.assertRaises(api.CurrentHealthObservationNotFound):
             service.receipt(other, observation_id=original['observation_id'])
+        self.permissions.grant(GrantWorkspacePermissions(self.admin_context, 'workspace-b', self.member,
+            (PolicyScope.INSTANCE_WORKSPACE_READ,), 0, IdempotencyKey('other-read')))
+        other_workspace = WorkspaceContextResolver(self.unit_of_work, installation_id='installation-a').resolve(
+            AuthenticatedPrincipal(self.member), 'workspace-b')
+        with self.assertRaises(api.CurrentHealthObservationNotFound):
+            service.receipt(other_workspace, observation_id=original['observation_id'])
         self.assertEqual(self.calls, [original['observation_id']])
 
-    def service(self, *, offline=False):
+    def test_concurrent_duplicates_admit_at_most_one_request(self):
+        from concurrent.futures import ThreadPoolExecutor
+        from threading import Barrier
+        gate = Barrier(2, timeout=15)
+        self.calls = []
+        def request():
+            gate.wait()
+            return asyncio.run(self.service().observe(self.actor, node_id='api', provider_socket_name='http',
+                health_kind='liveness', idempotency_key='concurrent'))
+        with ThreadPoolExecutor(2) as pool:
+            futures = [pool.submit(request) for _ in range(2)]
+            results = [future.result(timeout=30) for future in futures]
+        self.assertEqual(results[0]['observation_id'], results[1]['observation_id'])
+        self.assertEqual(self.calls, [results[0]['observation_id']])
+        fresh = self.service(offline=True).receipt(self.actor, observation_id=self.calls[0])
+        self.assertEqual((fresh['status'], fresh['outcome']), ('observed', 'healthy'))
+
+    def test_changed_current_blocks_dispatch_after_first_lookup(self):
+        self.calls = []
+        self.change_current_after_first = True
+        receipt = asyncio.run(self.service().observe(self.actor, node_id='api', provider_socket_name='http',
+            health_kind='liveness', idempotency_key='current-moved'))
+        self.assertEqual((receipt['status'], receipt['reason']), ('failed', 'current-changed'))
+        self.assertEqual(self.calls, [])
+
+    def test_negative_and_unknown_verdicts_are_observed_results(self):
+        self.calls = []
+        for verdict in (NodeHealthReadOutcome.UNHEALTHY, NodeHealthReadOutcome.UNKNOWN):
+            self.verdict = verdict
+            receipt = asyncio.run(self.service().observe(self.actor, node_id='api', provider_socket_name='http',
+                health_kind='liveness', idempotency_key=verdict.value))
+            self.assertEqual((receipt['status'], receipt['outcome'], receipt['reason']),
+                ('observed', verdict.value, None))
+        self.assertEqual(len(self.calls), 2)
+
+    def test_clock_regression_refuses_first_effect_and_retains_receipt(self):
+        self.calls = []
+        stamps = iter(('2026-12-15T01:40:00Z', '2026-12-15T01:39:59Z', '2026-12-15T01:39:58Z'))
+        result = asyncio.run(self.service(clock=lambda: next(stamps)).observe(self.actor, node_id='api',
+            provider_socket_name='http', health_kind='liveness', idempotency_key='clock-regression'))
+        self.assertEqual((result['status'], result['reason']), ('failed', 'clock-regressed'))
+        self.assertEqual(result['completed_at'], result['requested_at'])
+        self.assertEqual(self.calls, [])
+
+    def service(self, *, offline=False, **options):
         service_type = getattr(importlib.import_module('control_plane_kit_operations'), 'CurrentHealthObservationService', None)
         self.assertIsNotNone(service_type, 'missing one-shot Current observation command')
         return service_type(self.unit_of_work, effect_policy=self.effect_policy,
-            health_receiver_decoders=self.decoders, dispatcher=None if offline else self)
+            health_receiver_decoders=self.decoders, dispatcher=None if offline else self, **options)
 
     async def dispatch(self, item, *, invocations):
         for family in (item.transit_authority, item.workload_authority):
@@ -79,11 +129,14 @@ class CurrentHealthObservationExecutionTests(CurrentHealthObservationFixture, un
             invocations.record_outcome(permit, 'returned')
             if family is item.transit_authority and getattr(self, 'revoke_after_first', False):
                 self.revoke_signing()
+            if family is item.transit_authority and getattr(self, 'change_current_after_first', False):
+                self.connection.execute('UPDATE cpk_workspaces SET current_graph_id=%s, current_realized_projection_id=%s '
+                    'WHERE workspace_id=%s', (*self.initial_current, 'workspace-a'))
         permit = invocations.admit('signed-health-transport')
         self.calls.append(item.observation_id)
         if getattr(self, 'lose_reply', False):
             invocations.record_outcome(permit, 'unknown')
             raise RuntimeError('private receiver exception')
-        result = ReceiverHealthReadResult(item.request, item.declaration, NodeHealthReadOutcome.HEALTHY)
+        result = ReceiverHealthReadResult(item.request, item.declaration, getattr(self, 'verdict', NodeHealthReadOutcome.HEALTHY))
         invocations.record_outcome(permit, 'returned')
         return result

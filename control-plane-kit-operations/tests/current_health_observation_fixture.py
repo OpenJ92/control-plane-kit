@@ -73,6 +73,7 @@ def prepare_current_health_graph(fixture, *, graph, documents, public_keys, deco
     trust.register_products(f, documents)
     with f.unit_of_work() as uow:
         workspace = uow.stores.workspaces.get('workspace-a')
+        f.initial_current = (workspace.current_graph_id, workspace.current_realized_projection_id)
         uow.stores.activity_history.add_session(OperationSessionRecord('observation-setup', 'workspace-a',
             f.admin.subject_id,'Observation Current fixture',OperationSessionStatus.OPEN, f.clock()))
         uow.commit()

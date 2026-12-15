@@ -14,7 +14,7 @@ WORKSPACE_SOURCE_SHA256 = "c8cc42059c06c898275ba19aa2a6bf8df3d0e93474bb23340bab7
 PROVIDER_SOURCE_SHA256 = "7505500ae7c663a3cc1265a16fc19abc103c45284e38a2ab297a13cdf276e061"
 HISTORICAL_TARGET_SHA256 = "7288fee837b51ffd6e470ed33395159aa143804665e7e9aac0f219cc57fb43de"
 PRE_COMMAND_DIAGNOSTIC_SHA256 = "75b6b900f70a170376c1133af7a066df11b27a147c29075230c26a94ab219d25"
-FRESH_CURRENT_SHA256 = "1167ec9aa458f205b3eec2397bab1a1fccfceb1173a5836c4dc61c8677bc9031"
+FRESH_CURRENT_SHA256 = "c2a91ad283d9795845e35ac5ab08b36c9a24d6f7ff5d379278aebed2d10da36a"
 
 
 def historical_sql(name):
@@ -66,6 +66,7 @@ def namespace_state(connection):
 
 
 def restore_scope_capacity_predecessor(connection):
+    connection.execute("DROP TABLE IF EXISTS cpk_current_health_observations")
     # The legacy limit is independently pinned by its complete catalog fingerprint.
     connection.execute("ALTER TABLE cpk_execution_command_receipts "
         "DROP CONSTRAINT cpk_execution_command_receipts_authority_scopes_check, "

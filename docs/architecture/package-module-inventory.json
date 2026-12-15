@@ -2,6 +2,142 @@
   "generated_from": "historical pre-extraction aggregate source snapshot; retained as architecture evidence and not current package ownership guidance",
   "modules": [
     {
+      "module": "control_plane_kit_operations.current_health_observations",
+      "destination": "control_plane_kit_operations.current_health_observations",
+      "source": "control-plane-kit-operations/src/control_plane_kit_operations/current_health_observations.py",
+      "owner": "operation",
+      "role": "durable-control-plane-operation",
+      "semantic_roles": [
+        "values",
+        "authorization",
+        "effects",
+        "validation"
+      ],
+      "movement": "remain",
+      "migration_prerequisites": [],
+      "canonical_public_exports": [
+        "CurrentHealthObservationService",
+        "CurrentHealthObservationDispatch",
+        "CurrentHealthObservationDenied",
+        "CurrentHealthObservationNotFound",
+        "CurrentHealthObservationConflict",
+        "CurrentHealthObservationInvalid",
+        "CurrentHealthObservationUnavailable",
+        "CurrentHealthObservationTransportError"
+      ],
+      "internal_dependencies": [
+        "control_plane_kit_core.delegation_keys",
+        "control_plane_kit_core.identity",
+        "control_plane_kit_core.node_control",
+        "control_plane_kit_core.node_control_surface_reads",
+        "control_plane_kit_core.policies",
+        "control_plane_kit_core.public_ingress",
+        "control_plane_kit_core.receiver_configuration",
+        "control_plane_kit_core.receiver_health_read_results",
+        "control_plane_kit_core.receiver_health_reads",
+        "control_plane_kit_core.receiver_health_transit",
+        "control_plane_kit_core.receiver_identity",
+        "control_plane_kit_core.secrets",
+        "control_plane_kit_core.topology",
+        "control_plane_kit_operations._health_receiver_trust",
+        "control_plane_kit_operations.delegation_signing_keys",
+        "control_plane_kit_operations.effect_permissions",
+        "control_plane_kit_operations.graph_authoring",
+        "control_plane_kit_operations.health_receiver_trust",
+        "control_plane_kit_operations.health_signing_authority",
+        "control_plane_kit_operations.postgres.current_health_observation_store",
+        "control_plane_kit_operations.products",
+        "control_plane_kit_operations.runtime_authorities",
+        "control_plane_kit_operations.runtime_management_targets",
+        "control_plane_kit_operations.secret_providers",
+        "control_plane_kit_operations.workspace_permissions"
+      ],
+      "known_package_consumers": [
+        "control_plane_kit_operations.cpk_server"
+      ],
+      "optional_external_dependencies": [],
+      "protecting_tests": [
+        "tests/test_current_health_observation_service.py"
+      ],
+      "motivation": "Record each Current health inspection before admitting two signing lookups and a single correlated transport."
+    },
+    {
+      "module": "control_plane_kit_operations.postgres.current_health_observation_store",
+      "destination": "control_plane_kit_operations.postgres.current_health_observation_store",
+      "source": "control-plane-kit-operations/src/control_plane_kit_operations/postgres/current_health_observation_store.py",
+      "owner": "operation",
+      "role": "durable-control-plane-operation",
+      "semantic_roles": [
+        "values",
+        "persistence",
+        "validation"
+      ],
+      "movement": "remain",
+      "migration_prerequisites": [],
+      "canonical_public_exports": [
+        "CurrentHealthObservation",
+        "CurrentHealthObservationStore",
+        "validate_current_health_observations"
+      ],
+      "internal_dependencies": [
+        "control_plane_kit_core.identity",
+        "control_plane_kit_core.node_control",
+        "control_plane_kit_core.node_health_read_results",
+        "control_plane_kit_operations.postgres.current_data_validation",
+        "control_plane_kit_operations.postgres.temporal"
+      ],
+      "known_package_consumers": [
+        "control_plane_kit_operations.postgres.stores",
+        "control_plane_kit_operations.postgres.schema",
+        "control_plane_kit_operations.current_health_observations"
+      ],
+      "optional_external_dependencies": [],
+      "protecting_tests": [
+        "tests/test_current_health_observation_storage.py",
+        "tests/test_current_health_observation_service.py"
+      ],
+      "motivation": "Retain bounded workspace- and operator-scoped observation receipts and one-way invocation progress."
+    },
+    {
+      "module": "control_plane_kit_operations.postgres.current_health_observation_upgrade",
+      "destination": "control_plane_kit_operations.postgres.current_health_observation_upgrade",
+      "source": "control-plane-kit-operations/src/control_plane_kit_operations/postgres/current_health_observation_upgrade.py",
+      "owner": "operation",
+      "role": "durable-control-plane-operation",
+      "semantic_roles": [
+        "values",
+        "persistence",
+        "validation",
+        "authorization"
+      ],
+      "movement": "remain",
+      "migration_prerequisites": [],
+      "canonical_public_exports": [
+        "CurrentHealthObservationUpgradeError",
+        "CurrentHealthObservationUpgradeUncertain",
+        "CurrentHealthObservationUpgradePlan",
+        "CurrentHealthObservationUpgradePolicy",
+        "CurrentHealthObservationUpgradeResult",
+        "CurrentHealthObservationUpgradeInspection",
+        "upgrade_current_health_observations",
+        "inspect_current_health_observation_upgrade"
+      ],
+      "internal_dependencies": [
+        "control_plane_kit_operations.postgres._receipt_schema_transition",
+        "control_plane_kit_operations.postgres.current_health_observation_store",
+        "control_plane_kit_operations.postgres.current_schema_contract",
+        "control_plane_kit_operations.postgres.receipt_scope_capacity_upgrade"
+      ],
+      "known_package_consumers": [
+        "control_plane_kit_operations.postgres"
+      ],
+      "optional_external_dependencies": [],
+      "protecting_tests": [
+        "tests/test_current_health_observation_storage.py"
+      ],
+      "motivation": "Explicitly install standalone observation storage on the exact authorized PostgreSQL predecessor."
+    },
+    {
       "module": "control_plane_kit_operations.postgres.competing_execution",
       "destination": "control_plane_kit_operations.postgres.competing_execution",
       "source": "control-plane-kit-operations/src/control_plane_kit_operations/postgres/competing_execution.py",

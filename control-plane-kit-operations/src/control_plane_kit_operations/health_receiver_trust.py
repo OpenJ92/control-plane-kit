@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from collections.abc import Mapping
+from enum import StrEnum
 from dataclasses import dataclass, field, fields, is_dataclass, replace
 from types import MappingProxyType
 from typing import Protocol
@@ -132,6 +133,10 @@ class WorkloadHealthReceiverTrust:
         raise failure
 
 
+class CurrentReceiverSource(StrEnum):
+    CURRENT = "current"
+
+
 @dataclass(frozen=True, slots=True, repr=False)
 class HealthReceiverSelection:
     """Original approved pins, canonical product provenance and selected bytes."""
@@ -139,7 +144,7 @@ class HealthReceiverSelection:
     workspace_id: str
     authored_graph_id: str
     realized_projection_id: str
-    graph_side: PlanGraphSide
+    graph_side: PlanGraphSide | CurrentReceiverSource
     receiver_node_id: str
     runtime_id: str
     provider_socket_name: str
@@ -149,7 +154,7 @@ class HealthReceiverSelection:
 
     def __post_init__(self) -> None:
         try:
-            _require(type(self) is HealthReceiverSelection and type(self.graph_side) is PlanGraphSide)
+            _require(type(self) is HealthReceiverSelection and type(self.graph_side) in (PlanGraphSide, CurrentReceiverSource))
             for name in ("workspace_id", "authored_graph_id", "realized_projection_id",
                          "receiver_node_id", "runtime_id", "provider_socket_name"):
                 value = getattr(self, name)
