@@ -53,8 +53,8 @@ class WorkspaceHistoryReadService:
                 if type(page) is WorkspaceHistoryPage and page.workspace_id == workspace_id:
                     return page
         except Exception:
-            # Database and retained input errors must not escape the read boundary.
-            raise WorkspaceHistoryReadError(409) from None
+            # Raise outside the handler so no database error is retained as context.
+            pass
         raise WorkspaceHistoryReadError(409)
 
 

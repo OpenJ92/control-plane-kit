@@ -130,7 +130,14 @@ class WorkspaceHistoryTests(RevisionHistoryFixture, unittest.TestCase):
 
         def run_marker():
             page = service.read("workspace-a", context=reader())
-            run, = [item for item in page.items if item["kind"] == "run"]
+            # The workspace includes the deployment that established the old
+            # Current, even though that deployment targeted another graph.
+            original, run = [item for item in page.items if item["kind"] == "run"]
+            origin = fixture.fixture.origin_acceptance
+            self.assertEqual(original["run_id"], origin.run_id)
+            self.assertEqual(original["advancement"]["state"], "accepted")
+            self.assertEqual(original["advancement"]["receipt"]["event_id"], origin.event.event_id)
+            self.assertEqual(run["run_id"], fixture.fixture.command().run_id)
             return run
 
         before = run_marker()
@@ -141,3 +148,14 @@ class WorkspaceHistoryTests(RevisionHistoryFixture, unittest.TestCase):
         self.assertEqual(before["run_id"], after["run_id"])
         self.assertEqual(after["advancement"]["state"], "accepted")
         self.assertEqual(after["advancement"]["receipt"]["event_id"], accepted.event.event_id)
+
+    def test_snapshot_failure_does_not_disclose_private_input(self):
+        def unavailable():
+            raise RuntimeError("private-marker")
+
+        with self.assertRaises(revision_history.WorkspaceHistoryReadError) as error:
+            self.service(unavailable).read("workspace-a", context=reader())
+        self.assertEqual(error.exception.status, 409)
+        self.assertNotIn("private-marker", str(error.exception))
+        self.assertIsNone(error.exception.__cause__)
+        self.assertIsNone(error.exception.__context__)
