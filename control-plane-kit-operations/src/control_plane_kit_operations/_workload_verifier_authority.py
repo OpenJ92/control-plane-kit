@@ -75,21 +75,31 @@ def require_verifier_refresh_authority(stores, workspace_id, current, desired, p
             continue
         if nodes[0].configuration_artifacts == nodes[1].configuration_artifacts:
             continue
+        # A runnable managed edge delta already passed Core's first-binding
+        # law and registered-product admission. Only that new target lacks a
+        # prior wrapper. Never infer this exception from a decoder failure.
+        first_binding = (
+            not nodes[0].configuration_artifacts and not nodes[0].block_spec.control_surfaces
+            and any(edge.member == node_id and edge.gateway == runtime.management.gateway_node_id
+                    and edge.socket is not None and edge not in current.management_edges
+                    for edge in desired.management_edges)
+        )
         configured = []
-        for node in nodes:
+        for node in (nodes[1:] if first_binding else nodes):
             artifact = select_receiver_node_control_configuration_artifact(
                 artifacts=node.configuration_artifacts,
                 environment=node.public_environment + node.socket_environment,
                 control_surfaces=node.block_spec.control_surfaces)
             configured.append(ReceiverNodeControlConfigurationCodec().decode_bytes(artifact.content.encode("utf-8")))
-        before, after = configured
-        declaration_changed = before.declaration != after.declaration
+        after = configured[-1]
+        before = None if first_binding else configured[0]
+        declaration_changed = before is None or before.declaration != after.declaration
         if activity is not None and selected != activity:
             # Core's admitted coupled pair installs this declaration at X and G.
             if (not declaration_changed or type(activity.operation) is not ReconcileNode
                     or activity.operation.target.node_id != runtime.management.gateway_node_id):
                 continue
-        if before.verifiers == after.verifiers and not declaration_changed:
+        if not declaration_changed and before.verifiers == after.verifiers:
             continue
         if after.target.workspace_id.value != workspace_id:
             raise WorkloadVerifierAuthorityUnavailable(_UNAVAILABLE)
