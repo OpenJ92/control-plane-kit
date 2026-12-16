@@ -352,6 +352,55 @@ class FirstReceiverAdmissionTests(unittest.TestCase):
             self.assertEqual(material.public_environment, node.public_environment)
             self.assertEqual(material.product.runtime_contract.configuration_artifacts, node.configuration_artifacts)
 
+    def test_first_binding_rejects_wrong_incarnation_on_either_replacement(self):
+        from control_plane_kit_core.configuration_installation import (
+            ConfigurationInstallationDisposition, ConfigurationInstallationReceipt,
+        )
+        from control_plane_kit_core.configuration_instances import ConfigurationInstanceRef, ConfigurationInstanceSelection
+        from control_plane_kit_core.runtime_effects import FirstBindingPredecessor, RuntimeEffectKind
+        from control_plane_kit_core.runtime_effect_observation import runtime_effect_intent_for_request
+        from control_plane_kit_operations.effect_outcome_evidence import _require_replaced_installation
+        from control_plane_kit_operations.runtime_effects import _products_for_context
+
+        current, desired, products = self.pair()
+        plan = derive_activity_plan(self.transition(current, desired), profile=PROFILE)
+        checked = []
+        for item in plan.activities:
+            if type(item.operation) is not ReconcileNode:
+                continue
+            context = _context(activity=replace(item, dependencies=()), base_graph=current,
+                desired_graph=desired, registered_products=products)
+            context = replace(context, activity=item, plan_record=replace(context.plan_record,
+                plan=plan, derivation_profile=PROFILE))
+            request = runtime_effect_request_for_context(context)
+            new, = request.products
+            old, = _products_for_context(context, current, new.runtime_id, item)
+            def instances(product, prefix):
+                files = product.product.runtime_contract.configuration_artifacts
+                if not files:
+                    return None
+                return ConfigurationInstanceSelection(tuple(ConfigurationInstanceRef(
+                    (prefix if f.artifact_id == "gateway-health-targets" else "initial") + "-" + f.artifact_id,
+                    request.source.workspace_id, new.runtime_id, new.node_id, f.artifact_id, f.target_path,
+                    f.media_type, f.file_mode, f.content_digest) for f in files))
+            proposed = instances(new, "next")
+            binding = FirstBindingPredecessor.for_materials(workspace_id=request.source.workspace_id,
+                plan_id=request.source.plan_id, base_graph_id=request.source.base_graph_id,
+                desired_graph_id=request.source.desired_graph_id, authority_ref=request.authority_ref,
+                previous=old, desired=new, previous_instances=instances(old, "prior"), desired_instances=proposed,
+                prior_request_fingerprint="1"*64, current_realization_fingerprint="2"*64)
+            request = replace(request, kind=RuntimeEffectKind.CONFIGURATION_ACTIVITY_V1,
+                configuration_instances=proposed, configuration_predecessor=binding)
+            receipt = ConfigurationInstallationReceipt("a"*64, "b"*64,
+                ConfigurationInstallationDisposition.REPLACED, "2"*64, "3"*64)
+            for evidence in (request, runtime_effect_intent_for_request(request)):
+                _require_replaced_installation(context.plan_record, evidence, receipt)
+                with self.subTest(node=new.node_id, kind=type(evidence).__name__), self.assertRaises(ValueError):
+                    _require_replaced_installation(context.plan_record, evidence,
+                        replace(receipt, prior_realization_fingerprint="4"*64))
+            checked.append(new.node_id)
+        self.assertCountEqual(checked, ("api", "gateway"))
+
     def test_next_image_keeps_the_authored_value_and_binding(self):
         _, current, products = self.pair()
         product = products[-1].descriptor_document.product
@@ -476,6 +525,18 @@ class FirstReceiverDraftTests(ReceiverAdmissionFixture, unittest.TestCase):
                 with self.assertRaises(ExecutionAdmissionDenied):
                     check()
                 # Roll back this revocation before checking the other revision.
+        from control_plane_kit_core.runtime_effects import ImagePullAuthority
+        for name in ("api", "gateway"):
+            node = desired.node(name)
+            product, = (p for p in products if p.reference.identity.key == node.metadata["product_identity"])
+            image = product.descriptor_document.product.image
+            with self.subTest(pull_target=name), self.unit_of_work() as uow:
+                uow.stores.image_pull_authorities.register(workspace_id="workspace-a",
+                    authority=ImagePullAuthority(image.registry, image.repository, "secret://local/workspace-a/pull"),
+                    admitted_by="operator-a", admitted_at=product.imported_at)
+                with self.assertRaises(ExecutionAdmissionDenied):
+                    service._require_registered_plan_support(uow.stores, "workspace-a", record,
+                        current, desired, record.base_realized_projection_id, record.desired_realized_projection_id)
 
     def test_first_receiver_survives_postgres_draft_revision_and_preserves_workspace(self):
         current, desired, products = FirstReceiverAdmissionTests().pair()

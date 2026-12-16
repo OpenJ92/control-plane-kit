@@ -259,8 +259,11 @@ class RuntimeEffectContractTests(unittest.TestCase):
         self.assertIsNone(read(request, RuntimeEffectResult.succeeded(request.effect_id)))
         receipt = {"profile": "node-installation-receipt.v1", "request_fingerprint": fingerprint,
                    "current_realization_fingerprint": "c" * 64}
-        def result(value, effect_id=request.effect_id):
-            return RuntimeEffectResult.succeeded(effect_id, evidence={"node_installation_receipt": value})
+        def result(value, effect_id=request.effect_id, action="created"):
+            return RuntimeEffectResult.succeeded(effect_id, evidence={"node_installation_receipt": value, "action": action})
+        for action in ("started", "reused", None):
+            with self.assertRaises(RuntimeEffectContractError):
+                read(request, result(receipt, action=action))
         self.assertEqual(read(request, result(receipt)).descriptor(), receipt)
         for malformed in (None, {**receipt, "extra": "untrusted"}, {**receipt, "profile": "v2"},
                           {**receipt, "current_realization_fingerprint": "container-name"},

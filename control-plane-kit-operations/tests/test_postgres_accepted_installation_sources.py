@@ -689,6 +689,7 @@ class PostgresTwoIngressAcceptanceTests(ManagedApplicationFixture):
             if type(request.operation) is StartNode:
                 self.assertIsNone(request.configuration_instances)
                 fingerprint = runtime_effect_intent_fingerprint(runtime_effect_intent_for_request(request))
+                evidence["action"] = "created"
                 evidence["node_installation_receipt"] = {
                     "profile": "node-installation-receipt.v1", "request_fingerprint": fingerprint,
                     "current_realization_fingerprint": "c" * 64}

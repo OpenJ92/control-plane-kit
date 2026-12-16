@@ -125,6 +125,43 @@ class FirstManagementBindingTests(unittest.TestCase):
         with self.assertRaises(effects.RuntimeEffectContractError):
             replace(bound, source=replace(source, plan_id="another-plan"))
 
+    def test_gateway_preserves_registration_and_every_other_allocation(self):
+        from control_plane_kit_core import runtime_effects as effects
+        from control_plane_kit_core.configuration_instances import ConfigurationInstanceRef, ConfigurationInstanceSelection
+        from control_plane_kit_core.products import ProductDescriptorCodec, ProductReference, ProductDescriptorDigest
+        from tests.test_node_authority_delivery import AUTHORITY
+        current, desired = self.pair()
+        workspace = self.fx.routes(current).gateway_target.workspace_id.value
+        gateway = current.node("gateway")
+        contract = ProductRuntimeContract(sockets=gateway.sockets,
+            provider_ports=(ProviderRuntimePort("control", 8000), ProviderRuntimePort("transit", 8001)),
+            configuration_artifacts=gateway.configuration_artifacts,
+            capabilities=gateway.block_spec.capabilities, control_surfaces=gateway.block_spec.control_surfaces,
+            gateway_transit=gateway.block_spec.gateway_transit)
+        product = replace(self.revisions[1], identity=ProductIdentity("examples", "gateway", 1),
+            runtime_contract=contract)
+        ref = ProductReference.from_document(ProductDescriptorCodec().encode_document(product))
+        def material(graph):
+            files = graph.node("gateway").configuration_artifacts
+            resolved = replace(product, runtime_contract=replace(contract, configuration_artifacts=files))
+            return effects.RuntimeProductMaterial("gateway", "runtime", ref, resolved)
+        def selection(graph, name):
+            return ConfigurationInstanceSelection(tuple(ConfigurationInstanceRef(
+                name if f.artifact_id == "management-routes" else "same-" + f.artifact_id,
+                workspace, "runtime", "gateway", f.artifact_id, f.target_path,
+                f.media_type, f.file_mode, f.content_digest) for f in graph.node("gateway").configuration_artifacts))
+        args = dict(workspace_id=workspace, plan_id="plan", base_graph_id="base", desired_graph_id="desired",
+            authority_ref=AUTHORITY, previous=material(current), desired=material(desired),
+            previous_instances=selection(current, "first"), desired_instances=selection(desired, "next"),
+            prior_request_fingerprint="1"*64, current_realization_fingerprint="2"*64)
+        binding = effects.FirstBindingPredecessor.for_materials(**args)
+        self.assertEqual(effects.FirstBindingPredecessor.from_descriptor(binding.descriptor()), binding)
+        other = replace(ref, descriptor_sha256=ProductDescriptorDigest("f"*64))
+        for change in (dict(desired=replace(args["desired"], reference=other)),
+                       dict(desired_instances=selection(desired, "first"))):
+            with self.assertRaises(effects.RuntimeEffectContractError):
+                effects.FirstBindingPredecessor.for_materials(**dict(args, **change))
+
     def authored_wire(self, desired):
         wire = self.codec.encode(desired)
         wire["management_edges"] = {
