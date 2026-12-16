@@ -241,6 +241,35 @@ class RuntimeEffectContractTests(unittest.TestCase):
                 "secret://local/workspace-a/docker/token",
             )
 
+    def test_ordinary_node_installation_binds_the_created_incarnation_to_the_original_request(self):
+        from control_plane_kit_core import configuration_installation as installation
+        from control_plane_kit_core.runtime_effect_observation import (
+            runtime_effect_intent_fingerprint, runtime_effect_intent_for_request,
+        )
+        from control_plane_kit_core.runtime_effects import RuntimeEffectResult, RuntimeEffectContractError
+        from tests.test_node_authority_delivery import AUTHORITY
+
+        request = RuntimeEffectRequest(
+            effect_id="effect-a", kind=RuntimeEffectKind.REALIZE_ACTIVITY, runtime_kind=RuntimeKind.DOCKER,
+            source=_source(), activity_id=ActivityId("activity-a"), operation=StartNode(NodeTarget("api")),
+            products=(_product_material(),), authority_ref=AUTHORITY)
+        fingerprint = runtime_effect_intent_fingerprint(runtime_effect_intent_for_request(request))
+        read = getattr(installation, "node_installation_receipt_for_result", None)
+        self.assertTrue(callable(read), "missing ordinary installation receipt reader")
+        self.assertIsNone(read(request, RuntimeEffectResult.succeeded(request.effect_id)))
+        receipt = {"profile": "node-installation-receipt.v1", "request_fingerprint": fingerprint,
+                   "current_realization_fingerprint": "c" * 64}
+        def result(value, effect_id=request.effect_id):
+            return RuntimeEffectResult.succeeded(effect_id, evidence={"node_installation_receipt": value})
+        self.assertEqual(read(request, result(receipt)).descriptor(), receipt)
+        for malformed in (None, {**receipt, "extra": "untrusted"}, {**receipt, "profile": "v2"},
+                          {**receipt, "current_realization_fingerprint": "container-name"},
+                          {**receipt, "request_fingerprint": "a" * 64}):
+            with self.assertRaises(RuntimeEffectContractError):
+                read(request, result(malformed))
+        with self.assertRaises(RuntimeEffectContractError):
+            read(request, result(receipt, "other-effect"))
+
     def test_request_descriptor_carries_pinned_runtime_material_without_docker(self) -> None:
         request = RuntimeEffectRequest(
             effect_id="effect-a",
