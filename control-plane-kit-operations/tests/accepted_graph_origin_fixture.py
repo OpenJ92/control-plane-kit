@@ -51,7 +51,8 @@ def initialize_receiver_fixture_origin(case, *, runtime_graph=None):
 
 def accept_selected_fixture_origin(case, plan, *, workspace_id="workspace-a",
                                    prefix="fixture-origin", timestamp="2026-07-22T11:00:00Z",
-                                   expected_configurations=(), actor_scopes=(PolicyScope.PLAN_EXECUTE,)):
+                                   expected_configurations=(), actor_scopes=(PolicyScope.PLAN_EXECUTE,),
+                                   runtime_result=None):
     """Approve, execute and accept explicit authored origin material.
 
     Opt-in entries are (activity_id, runtime_id, node_id, authored_artifacts).
@@ -93,8 +94,10 @@ def accept_selected_fixture_origin(case, plan, *, workspace_id="workspace-a",
     run_id = opened.run.run_id
     fence = ExecutionLeaseFence(opened.request.claim.worker_id, opened.request.claim.generation)
     lifecycle.execute(StartActivityRun(run_id, engine.authority(), fence, IdempotencyKey(identity("start"))))
-    success = lambda _context, request: RuntimeEffectResult.succeeded(
-        request.effect_id, evidence={"adapter": "fixture-origin"})
+    def success(context, request):
+        if runtime_result is not None:
+            return runtime_result(context, request)
+        return RuntimeEffectResult.succeeded(request.effect_id, evidence={"adapter": "fixture-origin"})
     adapter = coordinator_fixture.RecordingAdapter(engine.tracker, *((success,) * len(plan.activities)))
     result = engine.coordinator(adapter, lifecycle=lifecycle, clock=clock).execute(replace(
         engine.command(generation=fence.generation, max_effects=len(plan.activities),

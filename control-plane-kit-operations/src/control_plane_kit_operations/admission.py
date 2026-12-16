@@ -551,10 +551,12 @@ class ExecutionAdmissionCommandService:
                 if runtime_management_execution_is_unsupported(current, desired, plan.plan,
                         registered_products=products, derivation_profile=plan.derivation_profile):
                     raise ValueError
-                if (plan.derivation_profile in (PlanDerivationProfile.RETAINED_IMAGE_DECLARED_CHECKS_V1,
-                        PlanDerivationProfile.RETAINED_CONFIGURATION_DECLARED_CHECKS_V1)
+                first_binding = (plan.derivation_profile is PlanDerivationProfile.MANAGED_UPDATE_V1
+                    and plan.plan.ready_for_execution and current.management_edges != desired.management_edges)
+                if ((first_binding or plan.derivation_profile in (PlanDerivationProfile.RETAINED_IMAGE_DECLARED_CHECKS_V1,
+                        PlanDerivationProfile.RETAINED_CONFIGURATION_DECLARED_CHECKS_V1))
                         and retained_image_has_pull_authority(stores.image_pull_authorities,
-                            workspace_id, plan.plan, desired, products)):
+                            workspace_id, plan.plan, desired, products, first_binding=first_binding)):
                     raise ExecutionAdmissionDenied("retained image replacement requires no image pull authority")
                 mixed = plan.derivation_profile is PlanDerivationProfile.MANAGED_SQL_HTTP_BOOTSTRAP_V1
                 if mixed or requires_http_sample_execution(plan):

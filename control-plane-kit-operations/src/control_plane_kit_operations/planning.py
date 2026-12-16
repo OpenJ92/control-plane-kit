@@ -777,10 +777,12 @@ class ActivityPlanningCommandService:
                 invalid_receiver = True
             if invalid_receiver:
                 raise ActivityPlanningError("receiver reference admission is unavailable")
-            if (profile in (PlanDerivationProfile.RETAINED_IMAGE_DECLARED_CHECKS_V1,
-                    PlanDerivationProfile.RETAINED_CONFIGURATION_DECLARED_CHECKS_V1)
+            first_binding = (profile is PlanDerivationProfile.MANAGED_UPDATE_V1
+                and plan.ready_for_execution and transition.current.graph.management_edges != transition.desired.graph.management_edges)
+            if ((first_binding or profile in (PlanDerivationProfile.RETAINED_IMAGE_DECLARED_CHECKS_V1,
+                    PlanDerivationProfile.RETAINED_CONFIGURATION_DECLARED_CHECKS_V1))
                     and retained_image_has_pull_authority(unit_of_work.stores.image_pull_authorities,
-                        command.workspace_id, plan, transition.desired.graph, products)):
+                        command.workspace_id, plan, transition.desired.graph, products, first_binding=first_binding)):
                 raise InvalidOperationCommand("retained image replacement requires no image pull authority")
             if runtime_management_planning_is_unsupported(transition, registered_products=products):
                 raise InvalidOperationCommand("runtime management planning is unsupported")

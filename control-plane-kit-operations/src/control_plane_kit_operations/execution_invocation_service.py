@@ -908,7 +908,9 @@ class ExecutionInvocationService:
             raise ExecutionInvocationConflict()
         return marker
 
-    def _current_runtime_guard(self, uow, bound, required_scopes, *, recorded_outcome=False):
+    def _current_runtime_guard(
+        self, uow, bound, required_scopes, *, recorded_outcome=False, recheck_verifier_authority=False
+    ):
         """The original command/run prefix precedes current authority and role locks."""
         stores, reference, marker = uow.stores, bound.context.receipt, bound.marker
         guard = stores.graphs.lock_receiver_lifecycle(marker.workspace_id)
@@ -926,7 +928,10 @@ class ExecutionInvocationService:
         _require(session.status is OperationSessionStatus.OPEN)
         original = self._binding(stores, bound, fresh=True)
         decision = self._permission_policy.evaluate_in_unit_of_work(uow, original, required_scopes=required_scopes)
-        _require_fresh_effect_receiver_permission(stores, request, guard, bound.start.intent, compensation=False)
+        _require_fresh_effect_receiver_permission(
+            stores, request, guard, bound.start.intent, compensation=False,
+            recheck_verifier_authority=recheck_verifier_authority,
+        )
         if decision.allowed:
             runtime = stores.runtime_authorities.get_registration_for_update(marker.workspace_id,
                 bound.start.intent.authority_ref, marker.runtime_registration_id)
@@ -1157,7 +1162,9 @@ class ExecutionInvocationService:
                         # Final dispatch checks the current authority for every material it depends on.
                         if bound.profile.required_uses:
                             scopes = (PolicyScope.EXECUTION_OPERATE, PolicyScope.SECRET_PROVIDER_USE)
-                    request, original, decision = self._current_runtime_guard(uow, bound, scopes)
+                    request, original, decision = self._current_runtime_guard(
+                        uow, bound, scopes, recheck_verifier_authority=configuration_dispatch,
+                    )
                     if type(bound) is _BoundHandoffInvocations:
                         from .prepared_replacement_handoff import verify_handoff_target
                         verify_handoff_target(stores, marker.workspace_id, marker.command.run_id)

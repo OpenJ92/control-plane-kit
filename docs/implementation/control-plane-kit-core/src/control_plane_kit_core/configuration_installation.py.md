@@ -59,3 +59,10 @@ permission or protection against external-administrator races.
 Imports reuse configuration invocation correlation and runtime result validation;
 no provider, Operations, I/O, new dependency or result envelope is added. Existing
 unprofiled history and failed invocation-completion semantics are unchanged.
+
+## First management binding · Servers #471
+
+An optional node-installation-receipt.v1 belongs to a successful Docker creation
+without configuration files. The reader correlates it to the effect and exact
+intent. An absent receipt keeps legacy outcomes readable but supplies no
+replacement authority. The provider owns the immutable incarnation observation.

@@ -104,3 +104,9 @@ transport adoption remains separate work. The closed profile's prior reader
 upgrade/downgrade requirements still apply before any rollout.
 
 Preparing a retained-image plan checks for pull authority scoped to the successor image. An active match puts the replacement outside this profile. Registrations for unrelated repositories do not affect the plan.
+
+## First management binding · Servers #471
+
+For a runnable first management edge, check both registered replacement
+images for pull permissions that the execution path cannot honor. Reject the
+plan before the first workload can be changed.

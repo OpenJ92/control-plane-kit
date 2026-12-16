@@ -26,3 +26,9 @@ active-registration, full-contract, exact-material, profile and no-op laws.
 Owning validation is the maintained Operations Docker gate with the released
 ManagedDeclarationUpdate selection before normal full PR checks. This checkpoint
 is unexecuted and makes no runtime/provider or completed-capability claim.
+
+## First management binding · Servers #471
+
+Use the registered graph pair with a retained greeting. Verify both public key
+families for both replacements, then check the prior incarnation against the
+direct request and its durable intent. These cases do not claim Docker execution.

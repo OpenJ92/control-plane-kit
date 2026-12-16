@@ -212,3 +212,9 @@ asks the declared-checks configuration compiler for the plan. Both preparation
 and execution require the same active product reference on both sides and a
 registered mount for every retained resource in the graph. The product supplies
 the container paths. Docker verifies the actual mounts during execution.
+
+## First management binding · Servers #471
+
+The verified managed update with a changed management edge has two distinct
+replacement targets. Ordinary retained image and configuration changes still
+admit exactly one target. Both paths check image scope without reading secrets.

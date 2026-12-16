@@ -14,3 +14,9 @@ retains the route. A changed check at the same socket requires review.
 Negative cases cover a mismatched route document, invalid endpoint or binding,
 lost probes, inconsistent capabilities and changes to unrelated targets.
 These are pure graph and planning checks. No gateway is contacted.
+
+## First management binding · Servers #471
+
+Exercise the workload and gateway sides independently. Check that a first
+file has no prior allocation, the gateway keeps the same registration, and
+reusing an edited allocation or changing the approved plan fails closed.

@@ -35,3 +35,11 @@ A credential-only replacement on a stateful node binds the old and new selected
 versions to the same product and exactly the same public-file allocations.
 Every retained data resource must have a registered mount. The interpreter
 checks the actual mounted volumes against this pair before replacing the node.
+
+## First management binding · Servers #471
+
+FirstBindingPredecessor binds an ordinary node's original creation or a gateway's
+accepted route installation to one approved graph pair and one proposed file
+selection. The workload has no previous file allocation. A gateway retains its
+registration and all unrelated allocations. The provider must inspect the actual
+incarnation before replacement. No fingerprint grants authority to dispatch.

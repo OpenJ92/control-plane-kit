@@ -194,3 +194,10 @@ uncertainty boundaries remain unchanged.
 A retained-image replacement reuses the accepted configuration allocations. Preparation matches their source request to the prior runtime dispatch and its registration. Configuration and secret installation receipts must identify the same incumbent. The resulting intent carries the predecessor commitment for Docker to verify.
 
 For a same-image configuration replacement, preparation verifies the accepted incumbent and carries forward each existing file allocation. It derives one new allocation for the added slot in the approved revision. The prepared request identifies both versions when a protected file changes. Execution needs current authority for each lookup. A completed replacement can advance Current after its declared checks and accepted installation evidence have been recorded.
+
+## First management binding · Servers #471
+
+For an approved first binding the zero-file side needs a proven original start
+from the accepted installation bundle. The gateway uses the existing slot proof.
+Both replacements require an admitted, returned dispatch under the selected
+runtime registration. Preparation repeats under the existing lock before start.

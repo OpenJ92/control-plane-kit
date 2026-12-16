@@ -352,6 +352,55 @@ class FirstReceiverAdmissionTests(unittest.TestCase):
             self.assertEqual(material.public_environment, node.public_environment)
             self.assertEqual(material.product.runtime_contract.configuration_artifacts, node.configuration_artifacts)
 
+    def test_first_binding_rejects_wrong_incarnation_on_either_replacement(self):
+        from control_plane_kit_core.configuration_installation import (
+            ConfigurationInstallationDisposition, ConfigurationInstallationReceipt,
+        )
+        from control_plane_kit_core.configuration_instances import ConfigurationInstanceRef, ConfigurationInstanceSelection
+        from control_plane_kit_core.runtime_effects import FirstBindingPredecessor, RuntimeEffectKind
+        from control_plane_kit_core.runtime_effect_observation import runtime_effect_intent_for_request
+        from control_plane_kit_operations.effect_outcome_evidence import _require_replaced_installation
+        from control_plane_kit_operations.runtime_effects import _products_for_context
+
+        current, desired, products = self.pair()
+        plan = derive_activity_plan(self.transition(current, desired), profile=PROFILE)
+        checked = []
+        for item in plan.activities:
+            if type(item.operation) is not ReconcileNode:
+                continue
+            context = _context(activity=replace(item, dependencies=()), base_graph=current,
+                desired_graph=desired, registered_products=products)
+            context = replace(context, activity=item, plan_record=replace(context.plan_record,
+                plan=plan, derivation_profile=PROFILE))
+            request = runtime_effect_request_for_context(context)
+            new, = request.products
+            old, = _products_for_context(context, current, new.runtime_id, item)
+            def instances(product, prefix):
+                files = product.product.runtime_contract.configuration_artifacts
+                if not files:
+                    return None
+                return ConfigurationInstanceSelection(tuple(ConfigurationInstanceRef(
+                    (prefix if f.artifact_id == "gateway-health-targets" else "initial") + "-" + f.artifact_id,
+                    request.source.workspace_id, new.runtime_id, new.node_id, f.artifact_id, f.target_path,
+                    f.media_type, f.file_mode, f.content_digest) for f in files))
+            proposed = instances(new, "next")
+            binding = FirstBindingPredecessor.for_materials(workspace_id=request.source.workspace_id,
+                plan_id=request.source.plan_id, base_graph_id=request.source.base_graph_id,
+                desired_graph_id=request.source.desired_graph_id, authority_ref=request.authority_ref,
+                previous=old, desired=new, previous_instances=instances(old, "prior"), desired_instances=proposed,
+                prior_request_fingerprint="1"*64, current_realization_fingerprint="2"*64)
+            request = replace(request, kind=RuntimeEffectKind.CONFIGURATION_ACTIVITY_V1,
+                configuration_instances=proposed, configuration_predecessor=binding)
+            receipt = ConfigurationInstallationReceipt("a"*64, "b"*64,
+                ConfigurationInstallationDisposition.REPLACED, "2"*64, "3"*64)
+            for evidence in (request, runtime_effect_intent_for_request(request)):
+                _require_replaced_installation(context.plan_record, evidence, receipt)
+                with self.subTest(node=new.node_id, kind=type(evidence).__name__), self.assertRaises(ValueError):
+                    _require_replaced_installation(context.plan_record, evidence,
+                        replace(receipt, prior_realization_fingerprint="4"*64))
+            checked.append(new.node_id)
+        self.assertCountEqual(checked, ("api", "gateway"))
+
     def test_next_image_keeps_the_authored_value_and_binding(self):
         _, current, products = self.pair()
         product = products[-1].descriptor_document.product
@@ -413,6 +462,44 @@ class FirstReceiverDraftTests(ReceiverAdmissionFixture, unittest.TestCase):
                     imported_by="operator-a", imported_at=item.imported_at)
             uow.commit()
 
+    def test_first_receiver_requires_current_keys_for_both_replacements(self):
+        from control_plane_kit_core.delegation_keys import DelegationKeyPurpose
+        from control_plane_kit_operations._workload_verifier_authority import (
+            WorkloadVerifierAuthorityUnavailable, require_verifier_refresh_authority,
+        )
+        from tests.postgres_health_effect_start_fixture import PostgresHealthEffectStartFixture
+        from tests.test_managed_verifier_refresh import ManagedVerifierRefreshTests
+
+        case = FirstReceiverAdmissionTests()
+        current, desired, products = case.pair()
+        self.register_products(products)
+        transition = case.transition(current, desired)
+        self.assertIs(runtime_management_plan_profile(transition, registered_products=products), PROFILE)
+        plan = derive_activity_plan(transition, profile=PROFILE)
+        self.assertTrue(plan.ready_for_execution)
+        replacements = {step.operation.target.node_id: step for step in plan.activities
+                        if type(step.operation) is ReconcileNode}
+        self.assertEqual(set(replacements), {"api", "gateway"})
+        self.assertEqual(current.node("api").configuration_artifacts, ())
+        _, receiver = selected_wrapper(desired.node("api"))
+        PostgresHealthEffectStartFixture.seed_health_registrations(self)
+        static, = (family for family in receiver.verifiers
+                   if family.purpose is DelegationKeyPurpose.WORKLOAD_NODE_CONTROL_SURFACE_READ)
+        ManagedVerifierRefreshTests.register_public(self, static.purpose, static.public_keys[0], active=True)
+        for activity in (None, replacements["api"], replacements["gateway"]):
+            for family in receiver.verifiers:
+                with self.subTest(activity=activity and activity.activity_id, purpose=family.purpose), self.unit_of_work() as uow:
+                    def check():
+                        require_verifier_refresh_authority(uow.stores, "workspace-a", current, desired,
+                            plan, PROFILE, activity=activity)
+                    check()
+                    uow.stores.delegation_signing_keys.revoke("workspace-a", family.purpose,
+                        family.issuer, family.public_keys[0].key_id, revoked_by="operator-a",
+                        revoked_at="2026-12-15T12:00:00Z")
+                    with self.assertRaises(WorkloadVerifierAuthorityUnavailable):
+                        check()
+                    # This transaction rolls back before testing the other family or effect.
+
     def test_queue_gate_rechecks_both_products_after_preparation(self):
         from control_plane_kit_operations.admission import ExecutionAdmissionCommandService, ExecutionAdmissionDenied
         from control_plane_kit_operations.runtime_authorities import LocalDockerSocketAuthority
@@ -438,6 +525,18 @@ class FirstReceiverDraftTests(ReceiverAdmissionFixture, unittest.TestCase):
                 with self.assertRaises(ExecutionAdmissionDenied):
                     check()
                 # Roll back this revocation before checking the other revision.
+        from control_plane_kit_core.runtime_effects import ImagePullAuthority
+        for name in ("api", "gateway"):
+            node = desired.node(name)
+            product, = (p for p in products if p.reference.identity.key == node.metadata["product_identity"])
+            image = product.descriptor_document.product.image
+            with self.subTest(pull_target=name), self.unit_of_work() as uow:
+                uow.stores.image_pull_authorities.register(workspace_id="workspace-a",
+                    authority=ImagePullAuthority(image.registry, image.repository, "secret://local/workspace-a/pull"),
+                    admitted_by="operator-a", admitted_at=product.imported_at)
+                with self.assertRaises(ExecutionAdmissionDenied):
+                    service._require_registered_plan_support(uow.stores, "workspace-a", record,
+                        current, desired, record.base_realized_projection_id, record.desired_realized_projection_id)
 
     def test_first_receiver_survives_postgres_draft_revision_and_preserves_workspace(self):
         current, desired, products = FirstReceiverAdmissionTests().pair()

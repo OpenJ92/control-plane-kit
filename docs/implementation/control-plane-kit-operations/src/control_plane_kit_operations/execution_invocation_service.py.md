@@ -42,3 +42,8 @@ Completion/inspection use exact historical registrations, including retired
 keys, without treating that metadata as fresh authority. Existing denied or
 ambiguous work cannot be silently resumed. Native and normally approved API
 composition must supply their own acceptance evidence.
+
+## First management binding · Servers #471
+
+The final prepared dispatch guard requests fresh verification of both key
+families. Historical outcome recording must remain possible after key rotation.

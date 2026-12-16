@@ -49,10 +49,12 @@ class FirstManagementBindingTests(unittest.TestCase):
         node = desired.node("workload")
         greeting = PublicStaticEnvironmentBinding("GREETING", "Hello Jacob")
         receiver = self.fx.artifact(desired, "workload", "receiver")
+        self.revisions = {}
         def instance(revision, contract, digit):
             product = ContainerServerProduct(ProductIdentity("examples", "receiver", revision),
                 OciImageReference("registry.example.invalid", "apps/receiver", "sha256:" + digit * 64),
                 contract)
+            self.revisions[revision] = product
             block = instantiate_product(product, "workload", ProductInstanceConfiguration.from_contract(contract))
             topology = planning.topology()
             graph = planning.compile_topology(replace(topology, root=replace(topology.root,
@@ -73,6 +75,92 @@ class FirstManagementBindingTests(unittest.TestCase):
         current = self.fx.with_routes(desired.update_node(old), replace(routes,
             targets=tuple(t for t in routes.targets if t.target_id != "retained-alias")))
         return current, desired
+
+    def test_first_binding_predecessor_is_explicit_and_cannot_be_retargeted(self):
+        from control_plane_kit_core import runtime_effects as effects
+        from control_plane_kit_core.configuration_instances import ConfigurationInstanceRef, ConfigurationInstanceSelection
+        from control_plane_kit_core.products import ProductDescriptorCodec, ProductReference
+        from control_plane_kit_core.runtime_effect_observation import (
+            runtime_effect_intent_for_request, runtime_effect_request_for_intent,
+        )
+        from tests.test_node_authority_delivery import AUTHORITY
+        from tests.test_runtime_effects import _source
+        current, desired = self.pair()
+        def material(graph, revision):
+            product = self.revisions[revision]
+            node = graph.node("workload")
+            reference = ProductReference.from_document(ProductDescriptorCodec().encode_document(product))
+            return effects.RuntimeProductMaterial(node.node_id, node.runtime_id, reference, product,
+                node.public_environment, node.socket_environment)
+        old, new = material(current, 1), material(desired, 2)
+        artifact, = new.product.runtime_contract.configuration_artifacts
+        receiver = self.fx.wrapper_codec.decode_bytes(artifact.content.encode())
+        source = replace(_source(), workspace_id=receiver.target.workspace_id.value)
+        selection = ConfigurationInstanceSelection((ConfigurationInstanceRef(
+            "new-file", source.workspace_id, new.runtime_id, new.node_id, artifact.artifact_id,
+            artifact.target_path, artifact.media_type, artifact.file_mode, artifact.content_digest),))
+        plan = self.fx.compile(current, self.codec.decode(self.authored_wire(desired)))
+        step, = (s for s in plan.activities if isinstance(s.operation, planning.ReconcileNode)
+                 and s.operation.target.node_id == new.node_id)
+        request = effects.RuntimeEffectRequest(effect_id=source.intent_event_id,
+            kind=effects.RuntimeEffectKind.CONFIGURATION_ACTIVITY_V1, runtime_kind=effects.RuntimeKind.DOCKER,
+            source=source, activity_id=step.activity_id, operation=step.operation, authority_ref=AUTHORITY,
+            products=(new,), configuration_instances=selection)
+        language = getattr(effects, "FirstBindingPredecessor", None)
+        self.assertIsNotNone(language, "first binding needs an accepted fileless predecessor")
+        args = dict(workspace_id=source.workspace_id, plan_id=source.plan_id,
+            base_graph_id=source.base_graph_id, desired_graph_id=source.desired_graph_id,
+            authority_ref=AUTHORITY, previous=old, desired=new, previous_instances=None,
+            desired_instances=selection, prior_request_fingerprint="1"*64, current_realization_fingerprint="2"*64)
+        binding = language.for_materials(**args)
+        self.assertIsNone(binding.previous_instances)
+        self.assertEqual(language.from_descriptor(binding.descriptor()), binding)
+        bound = replace(request, configuration_predecessor=binding)
+        self.assertEqual(runtime_effect_request_for_intent(runtime_effect_intent_for_request(bound),
+            effect_id=request.effect_id), bound)
+        for change in (dict(previous_instances=selection), dict(previous=new),
+                       dict(desired=replace(new, node_id="other")), dict(current_realization_fingerprint="")):
+            with self.assertRaises(effects.RuntimeEffectContractError):
+                language.for_materials(**dict(args, **change))
+        with self.assertRaises(effects.RuntimeEffectContractError):
+            replace(bound, source=replace(source, plan_id="another-plan"))
+
+    def test_gateway_preserves_registration_and_every_other_allocation(self):
+        from control_plane_kit_core import runtime_effects as effects
+        from control_plane_kit_core.configuration_instances import ConfigurationInstanceRef, ConfigurationInstanceSelection
+        from control_plane_kit_core.products import ProductDescriptorCodec, ProductReference, ProductDescriptorDigest
+        from tests.test_node_authority_delivery import AUTHORITY
+        current, desired = self.pair()
+        workspace = self.fx.routes(current).gateway_target.workspace_id.value
+        gateway = current.node("gateway")
+        contract = ProductRuntimeContract(sockets=gateway.sockets,
+            provider_ports=(ProviderRuntimePort("control", 8000), ProviderRuntimePort("transit", 8001)),
+            configuration_artifacts=gateway.configuration_artifacts,
+            capabilities=gateway.block_spec.capabilities, control_surfaces=gateway.block_spec.control_surfaces,
+            gateway_transit=gateway.block_spec.gateway_transit)
+        product = replace(self.revisions[1], identity=ProductIdentity("examples", "gateway", 1),
+            runtime_contract=contract)
+        ref = ProductReference.from_document(ProductDescriptorCodec().encode_document(product))
+        def material(graph):
+            files = graph.node("gateway").configuration_artifacts
+            resolved = replace(product, runtime_contract=replace(contract, configuration_artifacts=files))
+            return effects.RuntimeProductMaterial("gateway", "runtime", ref, resolved)
+        def selection(graph, name):
+            return ConfigurationInstanceSelection(tuple(ConfigurationInstanceRef(
+                name if f.artifact_id == "management-routes" else "same-" + f.artifact_id,
+                workspace, "runtime", "gateway", f.artifact_id, f.target_path,
+                f.media_type, f.file_mode, f.content_digest) for f in graph.node("gateway").configuration_artifacts))
+        args = dict(workspace_id=workspace, plan_id="plan", base_graph_id="base", desired_graph_id="desired",
+            authority_ref=AUTHORITY, previous=material(current), desired=material(desired),
+            previous_instances=selection(current, "first"), desired_instances=selection(desired, "next"),
+            prior_request_fingerprint="1"*64, current_realization_fingerprint="2"*64)
+        binding = effects.FirstBindingPredecessor.for_materials(**args)
+        self.assertEqual(effects.FirstBindingPredecessor.from_descriptor(binding.descriptor()), binding)
+        other = replace(ref, descriptor_sha256=ProductDescriptorDigest("f"*64))
+        for change in (dict(desired=replace(args["desired"], reference=other)),
+                       dict(desired_instances=selection(desired, "first"))):
+            with self.assertRaises(effects.RuntimeEffectContractError):
+                effects.FirstBindingPredecessor.for_materials(**dict(args, **change))
 
     def authored_wire(self, desired):
         wire = self.codec.encode(desired)

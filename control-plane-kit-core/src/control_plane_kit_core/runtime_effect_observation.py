@@ -36,7 +36,7 @@ from control_plane_kit_core.runtime_effects import (
     RuntimeKind,
     RuntimeProductMaterial,
     RetainedImagePredecessor,
-    ConfigurationPredecessor,
+    ConfigurationPredecessor, FirstBindingPredecessor,
     _validate_configuration_predecessor,
     _validate_retained_image_predecessor,
     activity_operation_descriptor,
@@ -116,7 +116,7 @@ class RuntimeEffectIntent:
     products: tuple[RuntimeProductMaterial, ...]
     configuration_instances: ConfigurationInstanceSelection | None = None
     retained_image_predecessor: RetainedImagePredecessor | None = None
-    configuration_predecessor: ConfigurationPredecessor | None = None
+    configuration_predecessor: ConfigurationPredecessor | FirstBindingPredecessor | None = None
 
     def __post_init__(self) -> None:
         if type(self.kind) is not RuntimeEffectKind:
