@@ -635,6 +635,7 @@ class PostgresTwoIngressAcceptanceTests(ManagedApplicationFixture):
         plan = compile_graph_activity_plan(validate_graph(DeploymentGraph("empty")), validate_graph(base))
         self.database_url = self.tracker.database_url
         accept_selected_fixture_origin(self, plan, prefix="accepted-retained", timestamp=now(),
+            runtime_result=getattr(self, "origin_result", None),
             actor_scopes=(PolicyScope.PLAN_EXECUTE, PolicyScope.RUNTIME_AUTHORITY_USE))
         with self.unit_of_work() as uow:
             ws = uow.stores.workspaces.get("workspace-a")
@@ -675,6 +676,40 @@ class PostgresTwoIngressAcceptanceTests(ManagedApplicationFixture):
                     if event.kind is not ActivityEventKind.STEP_STARTED):
                 return self.native_attempt(1)
         self.fail("the native attempt never produced an outcome")
+
+    async def test_fileless_creation_commits_the_successful_start_without_inventing_a_file(self):
+        from control_plane_kit_core.runtime_effects import RuntimeEffectResult
+        from control_plane_kit_core.runtime_effect_observation import (
+            runtime_effect_intent_fingerprint, runtime_effect_intent_for_request,
+        )
+        self.configure_retained_reader()
+        created = []
+        def outcome(context, request):
+            evidence = {}
+            if type(request.operation) is StartNode:
+                self.assertIsNone(request.configuration_instances)
+                fingerprint = runtime_effect_intent_fingerprint(runtime_effect_intent_for_request(request))
+                evidence["node_installation_receipt"] = {
+                    "profile": "node-installation-receipt.v1", "request_fingerprint": fingerprint,
+                    "current_realization_fingerprint": "c" * 64}
+                created.append((request.source.run_id.value, request.activity_id.value, fingerprint))
+            return RuntimeEffectResult.succeeded(request.effect_id, evidence=evidence)
+        self.origin_result = outcome
+        await self.prepare_and_start(start_run=False)
+        (run, activity, fingerprint), = created
+        preimage, slots = self.connection.execute(
+            "SELECT installation_sources_preimage,slot_count FROM cpk_configuration_acceptances "
+            "WHERE workspace_id=%s AND graph_id=%s", ("workspace-a", "retained-app")).fetchone()
+        self.assertEqual(slots, 0)
+        bindings = json.loads(preimage)["bindings"]
+        self.assertEqual(len(bindings), 1, "fileless creation must retain its exact source")
+        source, = bindings
+        self.assertEqual((source["runtime_id"], source["node_id"]), ("docker", "api"))
+        self.assertEqual(source["source"], {"run_id": run, "activity_id": activity, "attempt": 1})
+        self.assertEqual(source["original_request_fingerprint"], fingerprint)
+        with self.unit_of_work() as uow:
+            result = uow.stores.configuration_acceptance.read_current_configuration("workspace-a")
+        self.assertEqual((result.state, result.manifest_slot_count, result.bindings), ("complete", 0, ()))
 
     async def test_retained_bootstrap_delivers_original_connector_receipt_to_native_reader(self):
         from control_plane_kit_operations.plan_derivation import PlanDerivationProfile
