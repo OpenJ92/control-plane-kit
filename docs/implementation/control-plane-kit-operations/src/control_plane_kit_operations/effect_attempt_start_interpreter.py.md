@@ -89,3 +89,9 @@ unregistered no-preparation execution remains available; older attempts never
 acquire a fabricated selection during replay, observation or schema upgrade.
 
 Before the final runtime dispatch of a retained-image replacement, Operations rechecks the predecessor against the approved base graph, the original socket delivery and the active product registrations. Revoking that delivery after credential resolution prevents dispatch.
+
+## First management binding · Servers #471
+
+Compare the predecessor variant with the approved graph pair. A managed update
+that introduces the first binding needs the original material on both replacement
+requests. Recheck the selected verifier families before dispatch.

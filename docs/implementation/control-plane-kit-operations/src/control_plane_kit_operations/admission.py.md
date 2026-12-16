@@ -57,3 +57,8 @@ consumes the original admitted association without rerunning that new-child poli
 On retained image changes, admission revalidates the pinned product pair against the management planner. When the plan includes an independent HTTP wait, it also requires the registered native sampling adapter, the active runtime authority and full registered check coverage.
 
 Execution admission checks the image-pull scope again because workspace registrations can change after plan preparation.
+
+## First management binding · Servers #471
+
+Check the pair again on queue admission. A newly registered pull authority on
+either target must stop execution before the first effect.

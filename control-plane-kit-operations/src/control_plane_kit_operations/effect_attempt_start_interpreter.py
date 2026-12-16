@@ -780,7 +780,7 @@ def _require_first_start(
     raise EffectAttemptStartConflict(_ELIGIBILITY_ERROR)
 
 
-def _require_fresh_effect_receiver_permission(stores, request, guard, intent, *, compensation):
+def _require_fresh_effect_receiver_permission(stores, request, guard, intent, *, compensation, dispatch=False):
     from control_plane_kit_operations.receiver_lifecycle import (
         _validate_receiver_execution, _validate_receiver_execution_approval,
     )
@@ -790,17 +790,30 @@ def _require_fresh_effect_receiver_permission(stores, request, guard, intent, *,
     _validate_effect_receiver_material(request.identity, original, derived, intent, compensation=compensation)
     from control_plane_kit_core.planning import ReconcileNode
     from control_plane_kit_operations.plan_derivation import PlanDerivationProfile
-    plan, base, _ = original
+    from control_plane_kit_core.runtime_effects import FirstBindingPredecessor
+    from control_plane_kit_core.topology import DEFAULT_GRAPH_CODEC
+    plan, base, desired = original
     predecessor = intent.retained_image_predecessor
     configuration = intent.configuration_predecessor
     reconcile = type(intent.operation) is ReconcileNode
     image_required = plan.derivation_profile is PlanDerivationProfile.RETAINED_IMAGE_DECLARED_CHECKS_V1 and reconcile
     configuration_required = plan.derivation_profile is PlanDerivationProfile.RETAINED_CONFIGURATION_DECLARED_CHECKS_V1 and reconcile
+    if plan.derivation_profile is PlanDerivationProfile.MANAGED_UPDATE_V1 and reconcile:
+        before = DEFAULT_GRAPH_CODEC.decode(base.graph_descriptor)
+        after = DEFAULT_GRAPH_CODEC.decode(desired.graph_descriptor)
+        configuration_required = before.management_edges != after.management_edges
+        if configuration_required and dispatch:
+            from ._workload_verifier_authority import require_verifier_refresh_authority
+            require_verifier_refresh_authority(stores, request.identity.workspace_id, before, after,
+                plan.plan, plan.derivation_profile, activity=plan.plan.activity(intent.activity_id))
+        if configuration_required != (type(configuration) is FirstBindingPredecessor):
+            raise ValueError("first binding evidence does not match the managed update")
+    elif type(configuration) is FirstBindingPredecessor:
+        raise ValueError("first binding requires a managed update")
     if image_required != (predecessor is not None) or configuration_required != (configuration is not None):
         raise ValueError("retained image replacement evidence does not match the approved plan")
     if image_required or configuration_required:
         prior_ref = configuration.previous.reference if configuration_required else predecessor.prior_reference
-        from control_plane_kit_core.topology import DEFAULT_GRAPH_CODEC
         from control_plane_kit_operations.graph_authoring import product_reference_in_node
         workspace = request.identity.workspace_id
         previous = DEFAULT_GRAPH_CODEC.decode(base.graph_descriptor).node(intent.operation.target.node_id)

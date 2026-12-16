@@ -848,14 +848,21 @@ class ConfigurationPreparationStore:
                     and self._node_history(proposed.configuration_instances.instances[0], read)):
                 raise _Unavailable
             return proposed, ()
-        if not rows or len(rows) > 32:
+        from control_plane_kit_operations.plan_derivation import PlanDerivationProfile
+        profile = material.plan_record.derivation_profile
+        # The verified managed compiler admits an edge delta only for the
+        # coupled first receiver and route. A bare zero-row manifest is never a birth.
+        first_binding = (profile is PlanDerivationProfile.MANAGED_UPDATE_V1
+            and type(activity.operation) is ReconcileNode and material.plan_record.plan.ready_for_execution
+            and base.management_edges != DEFAULT_GRAPH_CODEC.decode(material.desired_graph.graph_descriptor).management_edges)
+        if len(rows) > 32 or (not rows and (not first_binding or base.node(node_id).configuration_artifacts
+                or receipt[0]["pinned_revision"] is None)):
             raise _Unavailable
         observed = acceptance._observed_bindings(receipt, rows, read)
         refs = tuple(binding.ref for binding in observed.bindings)
-        from control_plane_kit_operations.plan_derivation import PlanDerivationProfile
-        profile = material.plan_record.derivation_profile
-        configuration_change = profile is PlanDerivationProfile.RETAINED_CONFIGURATION_DECLARED_CHECKS_V1
-        proposed = _propose_configuration(identity, intent, refs, allow_new_slots=configuration_change)
+        configuration_change = first_binding or profile is PlanDerivationProfile.RETAINED_CONFIGURATION_DECLARED_CHECKS_V1
+        if refs:
+            proposed = _propose_configuration(identity, intent, refs, allow_new_slots=configuration_change)
         if configuration_change or profile is PlanDerivationProfile.RETAINED_IMAGE_DECLARED_CHECKS_V1:
             if (type(activity.operation) is not ReconcileNode
                     or (workspace.desired_graph_id, workspace.desired_realized_projection_id, workspace.desired_graph_revision)
@@ -864,13 +871,13 @@ class ConfigurationPreparationStore:
                 raise _Unavailable
             from dataclasses import replace
             binding = self._retained_predecessor(stores, material, base, receipt, observed, proposed, read,
-                configuration_change=configuration_change)
+                configuration_change=configuration_change, first_binding=first_binding)
             proposed = (replace(proposed, configuration_predecessor=binding) if configuration_change
                 else replace(proposed, retained_image_predecessor=binding))
         return proposed, observed.bindings
 
     @staticmethod
-    def _retained_predecessor(stores, material, base, receipt, observed, proposed, read, *, configuration_change):
+    def _retained_predecessor(stores, material, base, receipt, observed, proposed, read, *, configuration_change, first_binding=False):
         """Join the accepted configuration source to the same installation's receipts and dispatch."""
         from control_plane_kit_core.configuration_installation import (
             configuration_installation_receipt_for_result, configuration_installation_receipt_for_observation,
@@ -891,18 +898,33 @@ class ConfigurationPreparationStore:
         key = desired.runtime_id, desired.node_id
         sources = {binding.source.identity for binding in observed.bindings}
         accepted_refs = tuple(b.ref for b in observed.bindings)
+        fileless = first_binding and not accepted_refs
+        if fileless:
+            _, installed = stores.configuration_acceptance._installation_proof(receipt, read, ordinary_key=key)
+            if installed is None:
+                raise _Unavailable
+            sources = {installed[0].identity}
         if len(sources) != 1 or (not configuration_change and proposed.configuration_instances.instances != accepted_refs):
             raise _Unavailable
         identity, = sources
-        original = stores.effect_attempt_intents.get(identity)
-        attempt = stores.effect_attempts.get(identity)
-        record = stores.effect_outcomes.get(identity, attempt.latest_transition_event.event_id)
+        if fileless:
+            # The scoped source proof already checked the successful attempt,
+            # original intent and terminal outcome in this transaction.
+            original, outcome = installed
+        else:
+            original = stores.effect_attempt_intents.get(identity)
+            attempt = stores.effect_attempts.get(identity)
+            record = stores.effect_outcomes.get(identity, attempt.latest_transition_event.event_id)
+            if (record.attempt != attempt or attempt.state.status is not EffectAttemptStatus.SUCCEEDED
+                    or original.request_fingerprint != attempt.state.request_fingerprint):
+                raise _Unavailable
+            outcome = record.outcome
         old_request = runtime_effect_request_for_intent(original.intent, effect_id=original.original_start_event.event_id)
         fp = original.request_fingerprint
-        if (record.attempt != attempt or attempt.state.status is not EffectAttemptStatus.SUCCEEDED
-                or fp != attempt.state.request_fingerprint or record.outcome.request_fingerprint != fp
+        if (outcome.request_fingerprint != fp
                 or any(b.source.source.request_fingerprint != fp for b in observed.bindings)
-                or old_request.configuration_instances is None or old_request.configuration_instances.instances != accepted_refs
+                or (old_request.configuration_instances is None) != fileless
+                or (not fileless and old_request.configuration_instances.instances != accepted_refs)
                 or old_request.authority_ref != proposed.authority_ref
                 or old_request.authority_deliveries != proposed.authority_deliveries):
             raise _Unavailable
@@ -917,12 +939,18 @@ class ConfigurationPreparationStore:
                 or dispatch.outcome is not ExecutionInvocationOutcome.RETURNED
                 or dispatch.runtime_registration_id != authority[0].registration_id):
             raise _Unavailable
-        outcome = record.outcome
-        correlation = configuration_invocation_correlation_for_request(old_request)
-        if type(outcome) is ExecutionEffectOutcome:
+        if fileless:
+            from control_plane_kit_core.configuration_installation import node_installation_receipt_for_result
+            if type(outcome) is not ExecutionEffectOutcome:
+                raise _Unavailable
+            configuration = node_installation_receipt_for_result(old_request, outcome.result)
+            secrets = None
+        elif type(outcome) is ExecutionEffectOutcome:
+            correlation = configuration_invocation_correlation_for_request(old_request)
             configuration = configuration_installation_receipt_for_result(correlation, outcome.result)
             secrets = secret_installation_receipt_for_result(old_request, outcome.result)
         elif type(outcome) is ObservedEffectOutcome:
+            correlation = configuration_invocation_correlation_for_request(old_request)
             configuration = configuration_installation_receipt_for_observation(correlation, outcome.observation)
             secrets = secret_installation_receipt_for_observation(old_request, outcome.observation)
         else:
@@ -944,8 +972,9 @@ class ConfigurationPreparationStore:
             authority_ref=proposed.authority_ref, previous=old_request.products[0], desired=desired,
             prior_request_fingerprint=fp, current_realization_fingerprint=configuration.current_realization_fingerprint)
         if configuration_change:
-            from control_plane_kit_core.runtime_effects import ConfigurationPredecessor
-            return ConfigurationPredecessor.for_materials(**inputs, previous_instances=old_request.configuration_instances,
+            from control_plane_kit_core.runtime_effects import ConfigurationPredecessor, FirstBindingPredecessor
+            predecessor = FirstBindingPredecessor if first_binding else ConfigurationPredecessor
+            return predecessor.for_materials(**inputs, previous_instances=old_request.configuration_instances,
                 desired_instances=proposed.configuration_instances)
         return RetainedImagePredecessor.for_materials(**inputs)
 

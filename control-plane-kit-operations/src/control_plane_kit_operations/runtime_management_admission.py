@@ -558,14 +558,19 @@ def _registered_bootstrap_products(current, desired, registered_products):
         return False
 
 
-def retained_image_has_pull_authority(pull_store, workspace_id, plan, desired, registered_products):
-    """Check the registered replacement target for a credentialed pull."""
-    target, = (activity.operation.target.node_id for activity in plan.activities
+def retained_image_has_pull_authority(pull_store, workspace_id, plan, desired, registered_products, *, first_binding=False):
+    """Check every replacement before admitting either side of a first binding."""
+    targets = tuple(activity.operation.target.node_id for activity in plan.activities
         if type(activity.operation) is ReconcileNode)
-    product = _selected_product(desired.node(target), registered_products)
-    if product is None or product.workspace_id != workspace_id:
-        raise ValueError("retained image registration is unavailable")
-    return pull_store.has_active_for_image(workspace_id, product.descriptor_document.product.image)
+    if len(targets) != (2 if first_binding else 1) or len(set(targets)) != len(targets):
+        raise ValueError("unexpected retained replacement targets")
+    for target in sorted(targets):
+        product = _selected_product(desired.node(target), registered_products)
+        if product is None or product.workspace_id != workspace_id:
+            raise ValueError("retained image registration is unavailable")
+        if pull_store.has_active_for_image(workspace_id, product.descriptor_document.product.image):
+            return True
+    return False
 
 
 def _registered_configuration_successor(current, desired, plan, registered_products):

@@ -38,3 +38,9 @@ the same canonical profile and owner checks; parsed route content grants no powe
 No schema, key lifecycle, provider IO, new scope, grant representation or runtime
 effect is introduced. Unknown installation and failed protected health retain
 their existing refusal of advancement, without automatic rollback or redispatch.
+
+## First management binding · Servers #471
+
+A newly callable workload has no old wrapper. An admitted first binding checks
+the desired wrapper against the current public key families for both the workload
+and the gateway replacement. A malformed existing wrapper still fails closed.

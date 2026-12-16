@@ -1126,6 +1126,19 @@ class ConfigurationAcceptanceStore:
             if node.node_id in connectors or any(type(value) in (SecretEnvironmentDelivery, SecretFileDelivery)
                 for value in node.secret_deliveries)}
 
+    @staticmethod
+    def _ordinary_node(graph, node):
+        from control_plane_kit_core.types import RuntimeKind
+        return (not node.configuration_artifacts and not node.secret_deliveries
+                and not node.runtime_authority_deliveries and not node.block_spec.control_surfaces
+                and graph.runtimes[node.runtime_id].kind is RuntimeKind.DOCKER
+                and "product_descriptor_digest" in node.metadata)
+
+    def _ordinary_nodes(self, graph):
+        """Only affirmative creation receipts can add these optional sources."""
+        return {(node.runtime_id, node.node_id): node for node in graph.nodes.values()
+                if self._ordinary_node(graph, node)}
+
     def _installation_original(self, binding, context, graph, read):
         """Use the existing full original/outcome readers, never latest-success search."""
         from control_plane_kit_core.operations import EffectAttemptStatus
@@ -1162,10 +1175,22 @@ class ConfigurationAcceptanceStore:
             raise _Unavailable
         receipt = _require_original_installation_outcome(original, attempt, outcome,
             original_plan=plan, request=request)
-        if receipt is None or len(intent.products) != 1:
+        if len(intent.products) != 1:
             raise _Unavailable
         material, = intent.products
         node = graph.nodes[binding.node_id]
+        if receipt is None:
+            from control_plane_kit_core.configuration_installation import node_installation_receipt_for_result
+            from control_plane_kit_core.runtime_effect_observation import runtime_effect_request_for_intent
+            from control_plane_kit_operations.effect_outcome_evidence import ExecutionEffectOutcome
+            if (type(outcome) is not ExecutionEffectOutcome or not self._ordinary_node(graph, node)
+                    or binding.generated_allocations or type(activity.operation) is not StartNode
+                    or material.reference.identity.key != node.metadata.get("product_identity")
+                    or material.reference.descriptor_sha256.value != node.metadata.get("product_descriptor_digest")
+                    or intent.authority_ref != graph.runtimes[node.runtime_id].authority_ref
+                    or node_installation_receipt_for_result(runtime_effect_request_for_intent(intent,
+                        effect_id=original.original_start_event.event_id), outcome.result) is None):
+                raise _Unavailable
         if (material.runtime_id, material.node_id) != binding.key or node.runtime_id != binding.runtime_id:
             raise _Unavailable
         authored = tuple(sorted(node.secret_deliveries, key=secret_delivery_sort_key))
@@ -1320,21 +1345,29 @@ class ConfigurationAcceptanceStore:
         """Preserve the existing full-bundle proof contract for owner callers."""
         return self._installation_proof(receipt, read)[0]
 
-    def _installation_proof(self, receipt, read, *, connector_key=None):
-        """Prove every binding, retaining only the requested connector source."""
+    def _installation_proof(self, receipt, read, *, connector_key=None, ordinary_key=None):
+        """Full publication proof, or one exact ordinary predecessor for preparation."""
         header, action, event, slots, plan, request, run = receipt
         bundle = self._installation_bundle(header, action, event, read)
         _, _, graph = self._projection(header["graph_id"], header["projection_id"], header["workspace_id"])
-        if {value.key for value in bundle.bindings} != set(self._installation_nodes(graph)):
+        required = self._installation_nodes(graph).keys()
+        if not required <= {value.key for value in bundle.bindings} <= required | self._ordinary_nodes(graph).keys():
             raise _Unavailable
         if connector_key is not None and connector_key not in {
                 (graph.nodes[value.connector_node_id].runtime_id, value.connector_node_id)
                 for value in graph.public_ingresses}:
             raise _Unavailable
+        bindings = bundle.bindings
+        if ordinary_key is not None:
+            if connector_key is not None or ordinary_key in required:
+                raise _Unavailable
+            bindings = tuple(binding for binding in bindings if binding.key == ordinary_key)
+            if len(bindings) != 1:
+                raise _Unavailable
         context = header, action, event, plan, request, run, None
         origins = {}
         selected = None
-        for binding in bundle.bindings:
+        for binding in bindings:
             source_context, source_graph = context, graph
             if binding.accepted_revision != header["pinned_revision"]:
                 if binding.accepted_revision > header["pinned_revision"]:
@@ -1353,7 +1386,7 @@ class ConfigurationAcceptanceStore:
                     for slot in relevant):
                 raise _Unavailable
             original = self._installation_original(binding, source_context, source_graph, read)
-            if binding.key == connector_key:
+            if binding.key == connector_key or binding.key == ordinary_key:
                 selected = original
         return bundle, selected
 
@@ -1363,20 +1396,35 @@ class ConfigurationAcceptanceStore:
         else:
             carried = {value.key: value for value in self._installation_receipt(current, read).bindings}
         result = []
-        for key, node in sorted(self._installation_nodes(desired_graph).items()):
-            activities = tuple(activity for activity in plan.plan.activities
-                if type(activity.operation) in (StartNode, ReconcileNode) and activity.operation.target.node_id == node.node_id)
+        required = self._installation_nodes(desired_graph)
+        installations = {}
+        for activity in plan.plan.activities:
+            if type(activity.operation) in (StartNode, ReconcileNode):
+                installations.setdefault(activity.operation.target.node_id, []).append(activity)
+        for key, node in sorted((self._ordinary_nodes(desired_graph) | required).items()):
+            activities = installations.get(node.node_id, ())
+            if key not in required:
+                if not activities and (key not in carried or base_graph.nodes.get(node.node_id) != node):
+                    continue
+                if activities and not any(type(item.operation) is StartNode for item in activities):
+                    continue
             if not activities:
                 if key not in carried or base_graph.nodes.get(node.node_id) != node:
                     raise _Unavailable
                 result.append(carried[key])
                 continue
             if len(activities) != 1:
+                if key not in required:
+                    continue
                 raise _Unavailable
             activity, = activities
             candidates = read.bounded_rows("cpk_effect_attempt_intents", _REF_KEY_COLUMNS[:3],
                 "run_id=%s AND activity_id=%s", (run.run_id, activity.activity_id.value), maximum=2)
             if len(candidates) != 1:
+                # Never guess which attempt owns the running node. Legacy
+                # multi-attempt starts can advance without optional provenance.
+                if key not in required:
+                    continue
                 raise _Unavailable
             identity = EffectAttemptIdentity(RunId(candidates[0][0]), candidates[0][1], candidates[0][2])
             from .effect_attempt_intent_store import EffectAttemptIntentStore
@@ -1384,6 +1432,10 @@ class ConfigurationAcceptanceStore:
             original = EffectAttemptIntentStore(self._connection).get(identity)
             attempt = EffectAttemptStore(self._connection).get(identity)
             outcome = EffectAttemptOutcomeStore(self._connection).get(identity, attempt.latest_transition_event.event_id).outcome
+            if key not in required:
+                from control_plane_kit_operations.effect_outcome_evidence import ExecutionEffectOutcome
+                if type(outcome) is not ExecutionEffectOutcome or "node_installation_receipt" not in outcome.result.evidence:
+                    continue
             binding = _InstallationSource(*key, identity, plan.desired_graph_revision,
                 original.request_fingerprint, outcome.outcome_fingerprint, ())
             context = ({"workspace_id": request.identity.workspace_id, "pinned_revision": plan.desired_graph_revision},

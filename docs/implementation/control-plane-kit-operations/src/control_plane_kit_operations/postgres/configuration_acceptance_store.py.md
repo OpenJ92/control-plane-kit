@@ -162,3 +162,11 @@ each distinct source or birth. If that read proves an accepted transfer, the
 same call verifies the original transfer receipt. Even a warm receipt requires
 a fresh claim check on the next visit. Publication and future-reader budgets
 count one pair and its applicable anchor per visit.
+
+## First management binding · Servers #471
+
+An eligible fileless Docker node may retain an original installation source
+with zero accepted file slots. The source commits the successful attempt and
+outcome. Carry it only through unchanged membership. The current graph, an
+empty slot set or a matching container name alone are insufficient. Existing
+mandatory connector and secret-delivery sources remain mandatory.

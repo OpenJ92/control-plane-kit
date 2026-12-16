@@ -15,3 +15,9 @@ receipt and protected workload health remain separate facts. No new provider,
 credential, network, database schema or retry surface is added by the profile.
 
 A successful observation for the retained-image declared-checks profile must identify the approved prior incarnation. The same comparison protects direct successful results on admission and durable fold.
+
+## First management binding · Servers #471
+
+Both direct and observed replacement outcomes must name the same prior
+incarnation as the approved first-binding predecessor. The request envelope
+and selected allocations are checked separately by their original owners.

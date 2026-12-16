@@ -44,3 +44,9 @@ See the [governing result](https://github.com/OpenJ92/control-plane-kit/issues/2
 for the prior failed attempts and next boundary.
 
 The optional pre-dispatch hook allows a test to change authority after credential resolution and observe the final dispatch decision through Operations.
+
+## First management binding · Servers #471
+
+The ordinary creation case requires a committed source with the exact original
+attempt and fingerprint while both the manifest and public file list remain
+empty. This is a PostgreSQL acceptance test with simulated provider evidence.

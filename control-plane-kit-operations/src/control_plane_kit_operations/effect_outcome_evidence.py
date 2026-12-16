@@ -818,8 +818,13 @@ def _require_replaced_installation(plan, material, receipt):
     The Core secret receipt reader independently requires the same disposition
     and both incarnation fingerprints when the node has selected secrets.
     """
+    from control_plane_kit_core.runtime_effects import FirstBindingPredecessor
     if receipt is None or receipt.disposition is not ConfigurationInstallationDisposition.REPLACED:
         raise ValueError
+    if type(material.configuration_predecessor) is FirstBindingPredecessor:
+        if (plan.derivation_profile is not PlanDerivationProfile.MANAGED_UPDATE_V1
+                or receipt.prior_realization_fingerprint != material.configuration_predecessor.current_realization_fingerprint):
+            raise ValueError
     if plan.derivation_profile in (PlanDerivationProfile.RETAINED_IMAGE_DECLARED_CHECKS_V1,
             PlanDerivationProfile.RETAINED_CONFIGURATION_DECLARED_CHECKS_V1):
         predecessor = (material.configuration_predecessor
