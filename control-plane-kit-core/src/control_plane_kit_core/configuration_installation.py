@@ -41,6 +41,56 @@ def _digest(value: object) -> None:
     _require(type(value) is str and _DIGEST.fullmatch(value) is not None)
 
 
+@dataclass(frozen=True, repr=False)
+class NodeInstallationReceipt:
+    """Positive Docker creation evidence for a start with no file allocation."""
+
+    request_fingerprint: str
+    current_realization_fingerprint: str
+
+    def __post_init__(self):
+        _digest(self.request_fingerprint)
+        _digest(self.current_realization_fingerprint)
+
+    def descriptor(self):
+        return {"profile": "node-installation-receipt.v1",
+                "request_fingerprint": self.request_fingerprint,
+                "current_realization_fingerprint": self.current_realization_fingerprint}
+
+
+def node_installation_receipt_for_result(request, result: RuntimeEffectResult) -> NodeInstallationReceipt | None:
+    from control_plane_kit_core.runtime_effect_observation import (
+        runtime_effect_intent_fingerprint, runtime_effect_intent_for_request,
+    )
+    from control_plane_kit_core.runtime_effects import (
+        RuntimeEffectKind, RuntimeEffectRequest, RuntimeKind, StartNode,
+    )
+    try:
+        _require(type(request) is RuntimeEffectRequest)
+        fingerprint = runtime_effect_intent_fingerprint(runtime_effect_intent_for_request(request))
+        runtime_effect_result_fingerprint(result)
+        if "node_installation_receipt" not in result.evidence:
+            return None
+        _require(result.kind is EffectResultKind.SUCCEEDED and result.effect_id == request.effect_id
+                 and result.evidence.get("action") == "created")
+        _require(request.kind is RuntimeEffectKind.REALIZE_ACTIVITY and request.runtime_kind is RuntimeKind.DOCKER
+                 and type(request.operation) is StartNode and len(request.products) == 1
+                 and request.configuration_instances is None and request.authority_ref is not None)
+        material, = request.products
+        contract = material.product.runtime_contract
+        _require(request.operation.target.node_id == material.node_id and not contract.configuration_artifacts
+                 and not contract.secret_deliveries and not material.secret_selections)
+        value = result.evidence["node_installation_receipt"]
+        _require(type(value) is dict and value.keys() == {
+            "profile", "request_fingerprint", "current_realization_fingerprint"})
+        receipt = NodeInstallationReceipt(fingerprint, value["current_realization_fingerprint"])
+        _require(receipt.descriptor() == value)
+        return receipt
+    except (ValueError, TypeError, AttributeError, RecursionError):
+        failure = RuntimeEffectContractError("node installation receipt is malformed")
+    raise failure
+
+
 class ConfigurationInstallationDisposition(str, Enum):
     CREATED = "created"
     REUSED = "reused"

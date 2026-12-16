@@ -501,6 +501,8 @@ class ConfigurationPredecessor:
     def from_descriptor(cls, value):
         _require_keys(value, {"profile", "previous", "previous_instances", "prior_request_fingerprint",
                               "current_realization_fingerprint", "binding_fingerprint"}, "configuration predecessor")
+        if value["profile"] == _FIRST_BINDING_PROFILE:
+            return FirstBindingPredecessor.from_descriptor(value)
         if value["profile"] != _CONFIGURATION_PREDECESSOR_PROFILE:
             raise RuntimeEffectContractError("unknown configuration predecessor profile")
         return cls(RuntimeProductMaterial.from_descriptor(_mapping(value, "previous", "configuration predecessor")),
@@ -606,17 +608,153 @@ def _require_configuration_successor(previous, desired):
             raise RuntimeEffectContractError("configuration replacement may rotate only the same pinned file")
 
 
+@dataclass(frozen=True)
+class FirstBindingPredecessor:
+    """Evidence for one side of the approved first-receiver pair."""
+
+    previous: RuntimeProductMaterial
+    previous_instances: ConfigurationInstanceSelection | None
+    prior_request_fingerprint: str
+    current_realization_fingerprint: str
+    binding_fingerprint: str
+
+    def __post_init__(self):
+        if type(self.previous) is not RuntimeProductMaterial:
+            raise RuntimeEffectContractError("missing first binding predecessor")
+        configured = bool(self.previous.product.runtime_contract.configuration_artifacts)
+        if (configured and type(self.previous_instances) is not ConfigurationInstanceSelection
+                or not configured and self.previous_instances is not None):
+            raise RuntimeEffectContractError("first binding predecessor selection mismatch")
+        for digest in (self.prior_request_fingerprint, self.current_realization_fingerprint, self.binding_fingerprint):
+            if type(digest) is not str or not re.fullmatch(r"[0-9a-f]{64}", digest):
+                raise RuntimeEffectContractError("first binding fingerprint is malformed")
+
+    def descriptor(self):
+        return {"profile": _FIRST_BINDING_PROFILE, "previous": self.previous.descriptor(),
+                "previous_instances": _optional_selection(self.previous_instances),
+                "prior_request_fingerprint": self.prior_request_fingerprint,
+                "current_realization_fingerprint": self.current_realization_fingerprint,
+                "binding_fingerprint": self.binding_fingerprint}
+
+    @classmethod
+    def from_descriptor(cls, value):
+        _require_keys(value, {"profile", "previous", "previous_instances", "prior_request_fingerprint",
+                              "current_realization_fingerprint", "binding_fingerprint"}, "first binding")
+        if value["profile"] != _FIRST_BINDING_PROFILE:
+            raise RuntimeEffectContractError("unknown first binding profile")
+        selection = value["previous_instances"]
+        return cls(RuntimeProductMaterial.from_descriptor(_mapping(value, "previous", "first binding")),
+                   None if selection is None else ConfigurationInstanceSelectionCodec().decode(selection),
+                   value["prior_request_fingerprint"], value["current_realization_fingerprint"], value["binding_fingerprint"])
+
+    @classmethod
+    def for_materials(cls, *, workspace_id, plan_id, base_graph_id, desired_graph_id, authority_ref,
+                      previous, desired, previous_instances, desired_instances,
+                      prior_request_fingerprint, current_realization_fingerprint):
+        if (type(previous) is not RuntimeProductMaterial or type(desired) is not RuntimeProductMaterial
+                or type(authority_ref) is not RuntimeAuthorityReference or base_graph_id == desired_graph_id):
+            raise RuntimeEffectContractError("first binding needs the approved graph pair")
+        for text in (workspace_id, plan_id, base_graph_id, desired_graph_id):
+            _required_text(text, "first binding source")
+        for material, selection in ((previous, previous_instances), (desired, desired_instances)):
+            contract = material.product.runtime_contract
+            if (material.runtime_authority_deliveries or contract.secret_deliveries or material.secret_selections
+                    or contract.lifecycle != OWNED_EPHEMERAL or contract.retained_data_mounts):
+                raise RuntimeEffectContractError("unexpected first binding access")
+            if material is previous and selection is None and not contract.configuration_artifacts:
+                continue
+            _validate_configuration_effect(RuntimeEffectKind.CONFIGURATION_ACTIVITY_V1,
+                ReconcileNode(NodeTarget(material.node_id)), workspace_id, (material,), (), selection)
+        try:
+            valid = _first_binding_change(workspace_id, previous, desired, previous_instances, desired_instances)
+        except (AttributeError, KeyError, TypeError, ValueError):
+            valid = False
+        if not valid:
+            raise RuntimeEffectContractError("invalid first binding transition")
+        document = {"profile": _FIRST_BINDING_PROFILE,
+            "workspace_id": workspace_id, "plan_id": plan_id, "base_graph_id": base_graph_id,
+            "desired_graph_id": desired_graph_id, "authority_ref": authority_ref.descriptor(),
+            "previous": previous.descriptor(), "desired": desired.descriptor(),
+            "previous_instances": _optional_selection(previous_instances),
+            "desired_instances": _optional_selection(desired_instances),
+            "prior_request_fingerprint": prior_request_fingerprint,
+            "current_realization_fingerprint": current_realization_fingerprint}
+        return cls(previous, previous_instances, prior_request_fingerprint, current_realization_fingerprint,
+                   sha256(rfc8785.dumps(document)).hexdigest())
+
+
+_FIRST_BINDING_PROFILE = "docker.first-binding-predecessor.v1"
+
+
+def _optional_selection(selection):
+    return None if selection is None else ConfigurationInstanceSelectionCodec().encode(selection)
+
+
+def _first_binding_change(workspace_id, previous, desired, accepted, proposed):
+    from control_plane_kit_core.receiver_configuration import ReceiverNodeControlConfigurationCodec
+    from control_plane_kit_core.receiver_management_routes import ReceiverManagementRoutesCodec
+    from control_plane_kit_core.wrapper_configuration import WORKLOAD_NODE_CONTROL_CONFIGURATION_ENVIRONMENT as key
+
+    from control_plane_kit_core.capabilities import CapabilityName
+    from control_plane_kit_core.node_control import NodeHealthReadKind
+
+    old, new = previous.product, desired.product
+    left, right = old.runtime_contract, new.runtime_contract
+    scope = workspace_id, previous.runtime_id, previous.node_id
+    if ((old.identity.namespace, old.identity.name, old.image.registry, old.image.repository, old.product_family)
+            != (new.identity.namespace, new.identity.name, new.image.registry, new.image.repository, new.product_family)
+            or new.identity.contract_revision < old.identity.contract_revision):
+        return False
+    if accepted is not None:
+        edited = single_file_content_edit(left.configuration_artifacts, right.configuration_artifacts)
+        if (previous.reference != desired.reference or old.image != new.image or edited is None or left.gateway_transit is None
+                or replace(right, configuration_artifacts=left.configuration_artifacts) != left
+                or replace(desired, product=replace(new, runtime_contract=left)) != previous):
+            return False
+        original, = (f for f in left.configuration_artifacts if f.artifact_id == edited.artifact_id)
+        codec = ReceiverManagementRoutesCodec()
+        before, after = (codec.decode_bytes(f.content.encode()) for f in (original, edited))
+        gateway = before.gateway_target
+        extra, = (r for r in after.targets if r not in before.targets)
+        unchanged = lambda refs: tuple(r for r in refs.instances if r.artifact_id != edited.artifact_id)
+        return ((gateway.workspace_id.value, gateway.runtime_id.value, gateway.node_id.value) == scope
+                and gateway == after.gateway_target
+                and tuple(r for r in after.targets if r != extra) == before.targets
+                and all(r.target.node_id != extra.target.node_id for r in before.targets)
+                and unchanged(accepted) == unchanged(proposed)
+                and not ({r.allocation_id for r in accepted.instances}
+                         & {r.allocation_id for r in proposed.instances if r.artifact_id == edited.artifact_id}))
+    artifact, = right.configuration_artifacts
+    receiver = ReceiverNodeControlConfigurationCodec().decode_bytes(artifact.content.encode())
+    target = receiver.target
+    remaining = tuple(item for item in desired.public_environment if item.name != key)
+    return ((target.workspace_id.value, target.runtime_id.value, target.node_id.value) == scope
+            and not receiver.declaration.surface.variables
+            and set(receiver.declaration.surface.health_reads) == {NodeHealthReadKind.LIVENESS, NodeHealthReadKind.READINESS}
+            and target.provider_socket_name == receiver.declaration.surface.provider_socket_name
+            and set(right.capabilities) == set(left.capabilities) | {CapabilityName.HEALTH_CHECKABLE, CapabilityName.NODE_CONTROLLABLE}
+            and not right.verification.checks and old.image.platforms == new.image.platforms
+            and tuple(item for item in right.public_environment if item.name != key) == left.public_environment
+            and not left.configuration_artifacts and not left.control_surfaces and left.gateway_transit is None
+            and right.control_surfaces == (receiver.declaration.surface,)
+            and [item.value for item in desired.public_environment if item.name == key] == [artifact.target_path]
+            and replace(right, public_environment=left.public_environment, configuration_artifacts=(),
+                        control_surfaces=(), verification=left.verification, capabilities=left.capabilities) == left
+            and replace(desired, public_environment=remaining, product=old, reference=previous.reference) == previous
+            and new.identity.contract_revision > old.identity.contract_revision and old.image.digest != new.image.digest)
+
+
 def _validate_configuration_predecessor(effect):
     binding = effect.configuration_predecessor
     if binding is None:
         return
-    if (type(binding) is not ConfigurationPredecessor or effect.retained_image_predecessor is not None
+    if (type(binding) not in (ConfigurationPredecessor, FirstBindingPredecessor) or effect.retained_image_predecessor is not None
             or effect.kind is not RuntimeEffectKind.CONFIGURATION_ACTIVITY_V1 or effect.runtime_kind is not RuntimeKind.DOCKER
             or type(effect.operation) is not ReconcileNode or len(effect.products) != 1
             or effect.operation.target.node_id != effect.products[0].node_id):
         raise RuntimeEffectContractError("configuration predecessor requires a single Docker reconciliation")
     source = effect.source
-    expected = ConfigurationPredecessor.for_materials(workspace_id=source.workspace_id, plan_id=source.plan_id,
+    expected = type(binding).for_materials(workspace_id=source.workspace_id, plan_id=source.plan_id,
         base_graph_id=source.base_graph_id, desired_graph_id=source.desired_graph_id, authority_ref=effect.authority_ref,
         previous=binding.previous, desired=effect.products[0], previous_instances=binding.previous_instances,
         desired_instances=effect.configuration_instances, prior_request_fingerprint=binding.prior_request_fingerprint,
@@ -801,7 +939,7 @@ class RuntimeEffectRequest:
     products: tuple[RuntimeProductMaterial, ...] = ()
     configuration_instances: ConfigurationInstanceSelection | None = None
     retained_image_predecessor: RetainedImagePredecessor | None = None
-    configuration_predecessor: ConfigurationPredecessor | None = None
+    configuration_predecessor: ConfigurationPredecessor | FirstBindingPredecessor | None = None
 
     def __post_init__(self) -> None:
         _required_text(self.effect_id, "effect_id")
