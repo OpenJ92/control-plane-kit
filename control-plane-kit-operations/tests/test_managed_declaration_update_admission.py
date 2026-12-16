@@ -413,6 +413,44 @@ class FirstReceiverDraftTests(ReceiverAdmissionFixture, unittest.TestCase):
                     imported_by="operator-a", imported_at=item.imported_at)
             uow.commit()
 
+    def test_first_receiver_requires_current_keys_for_both_replacements(self):
+        from control_plane_kit_core.delegation_keys import DelegationKeyPurpose
+        from control_plane_kit_operations._workload_verifier_authority import (
+            WorkloadVerifierAuthorityUnavailable, require_verifier_refresh_authority,
+        )
+        from tests.postgres_health_effect_start_fixture import PostgresHealthEffectStartFixture
+        from tests.test_managed_verifier_refresh import ManagedVerifierRefreshTests
+
+        case = FirstReceiverAdmissionTests()
+        current, desired, products = case.pair()
+        self.register_products(products)
+        transition = case.transition(current, desired)
+        self.assertIs(runtime_management_plan_profile(transition, registered_products=products), PROFILE)
+        plan = derive_activity_plan(transition, profile=PROFILE)
+        self.assertTrue(plan.ready_for_execution)
+        replacements = {step.operation.target.node_id: step for step in plan.activities
+                        if type(step.operation) is ReconcileNode}
+        self.assertEqual(set(replacements), {"api", "gateway"})
+        self.assertEqual(current.node("api").configuration_artifacts, ())
+        _, receiver = selected_wrapper(desired.node("api"))
+        PostgresHealthEffectStartFixture.seed_health_registrations(self)
+        static, = (family for family in receiver.verifiers
+                   if family.purpose is DelegationKeyPurpose.WORKLOAD_NODE_CONTROL_SURFACE_READ)
+        ManagedVerifierRefreshTests.register_public(self, static.purpose, static.public_keys[0], active=True)
+        for activity in (None, replacements["api"], replacements["gateway"]):
+            for family in receiver.verifiers:
+                with self.subTest(activity=activity and activity.activity_id, purpose=family.purpose), self.unit_of_work() as uow:
+                    def check():
+                        require_verifier_refresh_authority(uow.stores, "workspace-a", current, desired,
+                            plan, PROFILE, activity=activity)
+                    check()
+                    uow.stores.delegation_signing_keys.revoke("workspace-a", family.purpose,
+                        family.issuer, family.public_keys[0].key_id, revoked_by="operator-a",
+                        revoked_at="2026-12-15T12:00:00Z")
+                    with self.assertRaises(WorkloadVerifierAuthorityUnavailable):
+                        check()
+                    # This transaction rolls back before testing the other family or effect.
+
     def test_queue_gate_rechecks_both_products_after_preparation(self):
         from control_plane_kit_operations.admission import ExecutionAdmissionCommandService, ExecutionAdmissionDenied
         from control_plane_kit_operations.runtime_authorities import LocalDockerSocketAuthority
