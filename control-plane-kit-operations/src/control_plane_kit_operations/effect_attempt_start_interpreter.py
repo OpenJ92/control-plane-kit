@@ -780,7 +780,9 @@ def _require_first_start(
     raise EffectAttemptStartConflict(_ELIGIBILITY_ERROR)
 
 
-def _require_fresh_effect_receiver_permission(stores, request, guard, intent, *, compensation, dispatch=False):
+def _require_fresh_effect_receiver_permission(
+    stores, request, guard, intent, *, compensation, recheck_verifier_authority=False
+):
     from control_plane_kit_operations.receiver_lifecycle import (
         _validate_receiver_execution, _validate_receiver_execution_approval,
     )
@@ -802,7 +804,7 @@ def _require_fresh_effect_receiver_permission(stores, request, guard, intent, *,
         before = DEFAULT_GRAPH_CODEC.decode(base.graph_descriptor)
         after = DEFAULT_GRAPH_CODEC.decode(desired.graph_descriptor)
         configuration_required = before.management_edges != after.management_edges
-        if configuration_required and dispatch:
+        if configuration_required and recheck_verifier_authority:
             from ._workload_verifier_authority import require_verifier_refresh_authority
             require_verifier_refresh_authority(stores, request.identity.workspace_id, before, after,
                 plan.plan, plan.derivation_profile, activity=plan.plan.activity(intent.activity_id))
