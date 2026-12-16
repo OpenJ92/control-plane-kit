@@ -1,6 +1,16 @@
 Source: [admission.py](../../../../../control-plane-kit-operations/src/control_plane_kit_operations/admission.py).
 Maintain this companion alongside its source.
 
+## First receiver on a retained workload (#2184)
+
+For a managed update or retained-image ingress plan with explicit management
+edges, the request transaction locks the selected products and runtime authorities
+and rechecks the recorded plan before queueing. Revoking the old or new contract
+after preparation fails this check. Existing request replay still returns the
+original receipt. Worker checks remain mandatory.
+
+## Existing profiles
+
 The separate SQL/HTTP bootstrap profile requires its actual shared native
 registration before request creation, then complete static qualification of
 every original Wait, registered runtime and selected product/route. Missing

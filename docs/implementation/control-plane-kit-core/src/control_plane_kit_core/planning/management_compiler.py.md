@@ -1,6 +1,10 @@
 Source: [management_compiler.py](../../../../../../control-plane-kit-core/src/control_plane_kit_core/planning/management_compiler.py).
 Maintain this companion with source and imported contract changes.
 
+## First receiver on a retained workload (#2184)
+
+The first receiver on a retained workload can replace the conventional HTTP live and ready status pair with declared signed readiness. This is a change in verification policy. A custom path, body digest, extra probe or control variable falls outside the rule. Preserve existing aliases, declarations, origins and selected checks when adopting explicit edges. The workload reconcile precedes the gateway reconcile. The signed check waits for the verified gateway path. Other edge changes require review.
+
 #2089 completes the separate managed SQL/HTTP fresh profile before durable
 adoption. Only its independent-check branch admits graph-known SQL coverage:
 owned fresh Docker node, one bounded authenticated SELECT1, explicit version,

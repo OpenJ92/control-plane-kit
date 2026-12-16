@@ -24,6 +24,7 @@ from control_plane_kit_core.topology.graph import (
     Edge,
     Endpoint,
     LiteralAddress,
+    ManagementEdge,
     Node,
     RuntimeRecord,
     SecretReferenceAddress,
@@ -53,6 +54,7 @@ class StructuralField(StrEnum):
     RUNTIME_CONTAINMENT = "runtime-containment"
     RUNTIME_AUTHORITY = "runtime-authority"
     RUNTIME_MANAGEMENT = "runtime-management"
+    MANAGEMENT_EDGE = "management-edge"
     RUNTIME_METADATA = "runtime-metadata"
     BLOCK_FAMILY = "block-family"
     BLOCK_SPECIFICATION = "block-specification"
@@ -407,6 +409,7 @@ DiffValue: TypeAlias = (
     | RuntimeManagementValue
     | NodeValue
     | EdgeValue
+    | ManagementEdge
     | PublicIngressValue
 )
 

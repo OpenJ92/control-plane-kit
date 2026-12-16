@@ -2,7 +2,14 @@
 from dataclasses import replace
 import unittest
 
+from control_plane_kit_core.algebra import DeploymentTopology, DockerRuntime
+from control_plane_kit_core.capabilities import CapabilityName
+from control_plane_kit_core.environment import PublicStaticEnvironmentBinding
 from control_plane_kit_core.node_control import NodeHealthReadKind
+from control_plane_kit_core.products import ProductInstanceConfiguration, instantiate_product
+from control_plane_kit_core.topology import ManagementEdge, compile_topology, render_management_routes
+from control_plane_kit_core.verification import HttpCheck, VerificationContract
+from tests.receiver_admission_fixture import ReceiverAdmissionFixture
 from control_plane_kit_core.planning import ReconcileNode
 from control_plane_kit_core.products import ProductDescriptorCodec, ProductReference
 from control_plane_kit_core.receiver_configuration import (
@@ -265,3 +272,183 @@ class ManagedDeclarationUpdateAdmissionTests(unittest.TestCase):
         self.refused(*wrong_origins, products)
         self.refused(*(graph.update_node(replace(graph.node("api-x"), metadata={**graph.node("api-x").metadata,
             "oci_image": "ghcr.io/test/test-api-x@sha256:" + "c" * 64})) for graph in (current, desired)), products)
+
+
+class FirstReceiverAdmissionTests(unittest.TestCase):
+    """The ordinary and receiver images both honor a saved instance override."""
+    transition = image_fixtures.ManagedImageUpdateAdmissionTests.transition
+    refused = image_fixtures.ManagedImageUpdateAdmissionTests.refused
+    registered = ManagedDeclarationUpdateAdmissionTests.registered
+
+    def pair(self):
+        graph, _, _, products = managed_update_graphs(self, workload_ids=("api", "other"))
+        api = graph.node("api")
+        base, = (p for p in products if p.reference.identity.key == api.metadata["product_identity"])
+        product = base.descriptor_document.product
+        default = PublicStaticEnvironmentBinding("GREETING", "Hello World")
+        authored = replace(default, value="Hello Jacob")
+        receiver, doc = selected_wrapper(api)
+        declaration = replace(doc.declaration, surface=replace(doc.declaration.surface,
+            health_reads=(NodeHealthReadKind.LIVENESS, NodeHealthReadKind.READINESS)))
+        receiver = replace(receiver, content=WRAPPERS.encode_bytes(replace(doc, declaration=declaration)).decode(),
+            source_digest=None)
+        old_contract = replace(product.runtime_contract, configuration_artifacts=(), control_surfaces=(),
+            public_environment=(default,), capabilities=(CapabilityName.HEALTH_CHECKABLE,),
+            verification=VerificationContract(tuple(HttpCheck(check_id=kind, provider_socket="http",
+                path="/health/" + kind) for kind in ("live", "ready"))))
+        new_contract = replace(product.runtime_contract, configuration_artifacts=(receiver,),
+            public_environment=(*api.public_environment, default), control_surfaces=(declaration.surface,))
+        old = self.registered(ProductDescriptorCodec().encode_document(replace(product, runtime_contract=old_contract)))
+        new = image_fixtures.registered_successor(old, contract=new_contract)
+
+        def instance(registration):
+            product = registration.descriptor_document.product
+            config = ProductInstanceConfiguration.from_contract(product.runtime_contract)
+            config = replace(config, public_environment=tuple(
+                authored if item.name == default.name else item for item in config.public_environment))
+            block = instantiate_product(product, "api", config)
+            return compile_topology(DeploymentTopology("service", DockerRuntime(children=(block,)))).node("api")
+
+        def with_routes(value, edges):
+            selected = replace(value, management_edges=edges)
+            content = ROUTES.encode_bytes(render_management_routes(selected, "gateway")).decode()
+            gateway = selected.node("gateway")
+            artifacts = tuple(sorted(
+                replace(item, content=content, source_digest=None)
+                if item.artifact_id == "gateway-health-targets" else item for item in gateway.configuration_artifacts))
+            return selected.update_node(replace(gateway, configuration_artifacts=artifacts))
+
+        self_edge = ManagementEdge("self", "gateway", "gateway", "http", NodeHealthReadKind.READINESS)
+        target = ManagementEdge("api", "gateway", "api", "http", NodeHealthReadKind.READINESS)
+        current = replace(with_routes(graph.update_node(instance(old)), (self_edge,)), management_edges=())
+        desired = with_routes(graph.update_node(instance(new)), (self_edge, target))
+        return current, desired, tuple(p for p in products if p != base) + (old, new)
+
+    def test_first_receiver_keeps_override_and_rechecks_the_recorded_plan(self):
+        current, desired, products = self.pair()
+        transition = self.transition(current, desired)
+        plan = derive_activity_plan(transition, profile=PROFILE)
+        self.assertTrue(plan.ready_for_execution)
+        self.assertEqual(decode_stored_activity_plan(encode_stored_activity_plan(plan, profile=PROFILE)), (plan, PROFILE))
+        self.assertIs(runtime_management_plan_profile(transition, registered_products=products), PROFILE)
+        self.assertFalse(runtime_management_execution_is_unsupported(current, desired, plan,
+            registered_products=products, derivation_profile=PROFILE))
+        changed = replace(plan, activities=tuple(replace(item, dependencies=())
+            if type(item.operation) is ReconcileNode and item.operation.target.node_id == "gateway"
+            else item for item in plan.activities))
+        self.assertNotEqual(plan, changed)
+        self.assertTrue(runtime_management_execution_is_unsupported(current, desired, changed,
+            registered_products=products, derivation_profile=PROFILE))
+
+        for item in plan.activities:
+            if type(item.operation) is not ReconcileNode:
+                continue
+            context = _context(activity=replace(item, dependencies=()), base_graph=current,
+                desired_graph=desired, registered_products=products)
+            context = replace(context, activity=item, plan_record=replace(context.plan_record,
+                plan=plan, derivation_profile=PROFILE))
+            material, = runtime_effect_request_for_context(context).products
+            node = desired.node(item.operation.target.node_id)
+            self.assertEqual(material.public_environment, node.public_environment)
+            self.assertEqual(material.product.runtime_contract.configuration_artifacts, node.configuration_artifacts)
+
+    def test_next_image_keeps_the_authored_value_and_binding(self):
+        _, current, products = self.pair()
+        product = products[-1].descriptor_document.product
+        successor = self.registered(ProductDescriptorCodec().encode_document(replace(product,
+            identity=replace(product.identity, contract_revision=3),
+            image=replace(product.image, digest="sha256:" + "c" * 64))))
+        node = current.node("api")
+        desired = current.update_node(replace(node, metadata={**node.metadata, **selected_metadata(successor)}))
+        selected = (*products, successor)
+        transition = self.transition(current, desired)
+        profile = PlanDerivationProfile.RETAINED_IMAGE_INGRESS_V1
+        plan = derive_activity_plan(transition, profile=profile)
+        self.assertTrue(plan.ready_for_execution)
+        self.assertIs(runtime_management_plan_profile(transition, registered_products=selected), profile)
+        self.assertFalse(runtime_management_execution_is_unsupported(current, desired, plan,
+            registered_products=selected, derivation_profile=profile))
+        self.assertEqual([item.operation.target.node_id for item in plan.activities
+            if type(item.operation) is ReconcileNode], ["api"])
+        self.assertTrue(runtime_management_execution_is_unsupported(current, desired, plan,
+            registered_products=products, derivation_profile=profile))
+
+    def test_first_receiver_requires_both_products_registered_and_the_same_port(self):
+        from tests.required_configuration_fixture import bind_document, required_registration
+        current, desired, products = self.pair()
+        for item in products:
+            with self.subTest(product=item.reference.identity.key):
+                self.refused(current, desired, tuple(p for p in products if p != item))
+                self.refused(current, desired, tuple(replace(p, status=RegisteredProductStatus.REVOKED)
+                    if p == item else p for p in products))
+        *peers, old, new = products
+        self.refused(current, desired, (*peers, replace(old, workspace_id="workspace-b"), new))
+        self.refused(current, desired, (*products, new))
+        product = old.descriptor_document.product
+        contract = product.runtime_contract
+        port, = contract.provider_ports
+        for changed in (replace(contract, provider_ports=(replace(port, container_port=9001),)),
+                        replace(contract, public_environment=())):
+            wrong = self.registered(ProductDescriptorCodec().encode_document(replace(product, runtime_contract=changed)))
+            before = current.update_node(bind_document(current.node("api"), wrong.descriptor_document))
+            self.refused(before, desired, (*peers, wrong, new))
+        required = required_registration(new)
+        graph = desired.update_node(bind_document(desired.node("api"), required.descriptor_document))
+        selected = (*peers, old, required)
+        transition = self.transition(current, graph)
+        self.assertIs(runtime_management_plan_profile(transition, registered_products=selected), PROFILE)
+        plan = derive_activity_plan(transition, profile=PROFILE)
+        self.assertFalse(runtime_management_execution_is_unsupported(current, graph, plan,
+            registered_products=selected, derivation_profile=PROFILE))
+        self.assertTrue(runtime_management_execution_is_unsupported(current, desired, plan,
+            registered_products=products, derivation_profile=PROFILE))
+
+
+class FirstReceiverDraftTests(ReceiverAdmissionFixture, unittest.TestCase):
+    def register_products(self, products):
+        with self.unit_of_work() as uow:
+            for item in products:
+                uow.stores.registered_products.register(workspace_id=item.workspace_id,
+                    descriptor_document=item.descriptor_document, source=InlineDescriptorSource(),
+                    imported_by="operator-a", imported_at=item.imported_at)
+            uow.commit()
+
+    def test_queue_gate_rechecks_both_products_after_preparation(self):
+        from control_plane_kit_operations.admission import ExecutionAdmissionCommandService, ExecutionAdmissionDenied
+        from control_plane_kit_operations.runtime_authorities import LocalDockerSocketAuthority
+        case = FirstReceiverAdmissionTests()
+        current, desired, products = case.pair()
+        self.register_products(products)
+        runtime = desired.runtimes["docker"]
+        with self.unit_of_work() as uow:
+            uow.stores.runtime_authorities.register(workspace_id="workspace-a",
+                authority_ref=runtime.authority_ref, runtime_kind=runtime.kind,
+                authority=LocalDockerSocketAuthority(), admitted_by="operator-a", admitted_at=products[-1].imported_at)
+            uow.commit()
+        plan = derive_activity_plan(case.transition(current, desired), profile=PROFILE)
+        record = replace(_context().plan_record, plan=plan, derivation_profile=PROFILE)
+        service = ExecutionAdmissionCommandService(self.unit_of_work, clock=self.fail, id_factory=self.fail)
+        for product in products[-2:]:
+            with self.subTest(revision=product.reference.identity.contract_revision), self.unit_of_work() as uow:
+                def check():
+                    service._require_registered_plan_support(uow.stores, "workspace-a", record,
+                        current, desired, record.base_realized_projection_id, record.desired_realized_projection_id)
+                check()
+                uow.stores.registered_products.revoke("workspace-a", product.reference)
+                with self.assertRaises(ExecutionAdmissionDenied):
+                    check()
+                # Roll back this revocation before checking the other revision.
+
+    def test_first_receiver_survives_postgres_draft_revision_and_preserves_workspace(self):
+        current, desired, products = FirstReceiverAdmissionTests().pair()
+        original = self.pins()
+        self.register_products(products)
+        draft = self.catalogue().execute(self.receiver_create(graph=current))
+        revised = self.catalogue().execute(self.receiver_revise(draft, graph=desired))
+        self.assertEqual(revised.revision, draft.revision + 1)
+        with self.unit_of_work() as uow:
+            for saved, expected in ((draft, current), (revised, desired)):
+                record = uow.stores.graphs.get(saved.graph_id)
+                self.assertEqual(record.graph_descriptor, DEFAULT_GRAPH_CODEC.encode(expected))
+                self.assertEqual(DEFAULT_GRAPH_CODEC.decode(record.graph_descriptor), expected)
+        self.assertEqual(self.pins(), original)

@@ -1,6 +1,10 @@
 Source: [compiler.py](../../../../../../control-plane-kit-core/src/control_plane_kit_core/planning/compiler.py).
 Maintain this companion with source and imported contract changes.
 
+## First receiver on a retained workload (#2184)
+
+An unfamiliar management edge change requires review. In particular, a check change must survive the generic graph-field handling. Moving a management edge alone never creates an ordinary application connection activity.
+
 Runtime management reference changes use the existing ReviewChange path. They
 are excluded from generic runtime reconciliation because selecting a control
 path is not physical runtime configuration. Reference changes alone cannot

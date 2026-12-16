@@ -79,6 +79,16 @@ def diff_graphs(current: ValidatedGraph, desired: ValidatedGraph) -> GraphDiff:
     _diff_runtimes(current_graph, desired_graph, changes)
     _diff_nodes(current_graph, desired_graph, codec, changes)
     _diff_edges(current_graph, desired_graph, changes)
+    before = {edge.edge_id: edge for edge in current_graph.management_edges}
+    after = {edge.edge_id: edge for edge in desired_graph.management_edges}
+    for key in sorted(before.keys() | after.keys()):
+        subject = FieldSubject(GraphSubject(), StructuralField.MANAGEMENT_EDGE, key)
+        if key not in before:
+            changes.append(AddedChange(subject, after[key]))
+        elif key not in after:
+            changes.append(RemovedChange(subject, before[key]))
+        elif before[key] != after[key]:
+            changes.append(ModifiedChange(subject, before[key], after[key]))
     _diff_public_ingresses(current_graph, desired_graph, changes)
     _diff_delegation_authorities(current_graph, desired_graph, changes)
     return GraphDiff(

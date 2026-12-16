@@ -34,6 +34,7 @@ from control_plane_kit_core.topology import (
 )
 from control_plane_kit_core.secret_selections import paired_access_input_rotation
 from control_plane_kit_core.types import Protocol, RuntimeKind
+from control_plane_kit_core.wrapper_configuration import WORKLOAD_NODE_CONTROL_CONFIGURATION_ENVIRONMENT
 from control_plane_kit_operations.deployment_transitions import (
     Deploy,
     DeploymentTransition,
@@ -389,10 +390,17 @@ def _managed_update_shape(
             if old is None or new is None:
                 return False
             old_product, new_product = old.descriptor_document.product, new.descriptor_document.product
-            if ((old_product.runtime_contract != new_product.runtime_contract
-                        and not _registered_declaration_successor(old_product, new_product))
-                    or before.metadata["oci_image"] != old_product.image.execution_reference
+            if (before.metadata["oci_image"] != old_product.image.execution_reference
                     or after.metadata["oci_image"] != new_product.image.execution_reference):
+                return False
+            if current.management_edges != desired.management_edges:
+                # Both callers have already derived a runnable managed-update
+                # plan. Core owns the first-binding delta and its ordering.
+                return (_registered_first_receiver(old_product, new_product)
+                    and _managed_retained_participants_are_exact(current, desired,
+                        after.runtime_id, registered_products, instance_node=after.node_id))
+            if (old_product.runtime_contract != new_product.runtime_contract
+                    and not _registered_declaration_successor(old_product, new_product)):
                 return False
         except (TypeError, ValueError, KeyError, AttributeError):
             return False
@@ -616,8 +624,13 @@ def _registered_retained_image_shape(current, desired, registered_products, *, d
                 or before.metadata["oci_image"] != old_product.image.execution_reference
                 or after.metadata["oci_image"] != new_product.image.execution_reference):
             return False
+        retained_receiver = (current.management_edges == desired.management_edges
+            and before.public_environment == after.public_environment
+            and any(edge.member == after.node_id and edge.gateway != edge.member and edge.socket is not None
+                    for edge in desired.management_edges))
         return _managed_retained_participants_are_exact(
-            current, desired, after.runtime_id, registered_products, declared_checks=declared_checks)
+            current, desired, after.runtime_id, registered_products, declared_checks=declared_checks,
+            instance_node=after.node_id if retained_receiver else None)
     except (TypeError, ValueError, KeyError, AttributeError, RecursionError):
         return False
 
@@ -650,21 +663,48 @@ def _managed_content_runtime(current, desired):
     return node.runtime_id
 
 
-def _managed_retained_participants_are_exact(current, desired, runtime_id, registered_products, *, declared_checks=False):
+def _registered_first_receiver(previous, successor):
+    """Permit only the receiver slot, wrapper path and declared health transition."""
+    old, new = previous.runtime_contract, successor.runtime_contract
+    if (old.control_surfaces or len(new.control_surfaces) != 1
+            or product_configuration_slots(old) or len(product_configuration_slots(new)) != 1
+            or previous.product_family != successor.product_family
+            or previous.image.platforms != successor.image.platforms):
+        return False
+    select_receiver_node_control_configuration_slot(
+        artifacts=new.configuration_artifacts, requirements=new.configuration_requirements,
+        environment=new.public_environment, control_surfaces=new.control_surfaces)
+    ordinary = tuple(item for item in new.public_environment
+                     if item.name != WORKLOAD_NODE_CONTROL_CONFIGURATION_ENVIRONMENT)
+    # The graph already pins capabilities and checks on both sides. Registered
+    # port numbers, socket contracts, default values and storage must agree too.
+    return replace(new, public_environment=ordinary, configuration_artifacts=(),
+        configuration_requirements=(), capabilities=old.capabilities,
+        control_surfaces=(), verification=old.verification) == old
+
+
+def _managed_retained_participants_are_exact(current, desired, runtime_id, registered_products, *,
+                                              declared_checks=False, instance_node=None):
     """Bind every participant and the complete routes of the affected runtime."""
     try:
         runtime = desired.runtimes[runtime_id]
         if runtime.kind is not RuntimeKind.DOCKER:
             return False
         gateway_id = runtime.management.gateway_node_id
+        workspace = None
         for graph in (current, desired):
             products = {}
             for node in graph.nodes.values():
                 if node.runtime_id != runtime_id:
                     continue
                 product = _selected_product(node, registered_products)
-                if (product is None or not _node_matches_product(node, product)
-                        or (node.runtime_authority_deliveries and not declared_checks)):
+                if product is None or (node.runtime_authority_deliveries and not declared_checks):
+                    return False
+                if instance_node is not None:
+                    workspace = workspace or product.workspace_id
+                    if product.workspace_id != workspace:
+                        return False
+                if not _node_matches_product(node, product, instance_override=node.node_id == instance_node):
                     return False
                 products[node.node_id] = product
             if not _management_routes_are_exact(
@@ -780,11 +820,20 @@ def _selected_product(node, registered_products):
     return matches[0] if reference is not None and len(matches) == 1 else None
 
 
-def _node_matches_product(node, product: RegisteredProduct) -> bool:
+def _node_matches_product(node, product: RegisteredProduct, *, instance_override=False) -> bool:
     contract = product.descriptor_document.product.runtime_contract
+    if instance_override:
+        # Core requires the same instance values across the two revisions.
+        # Only the receiver's configuration path must also match its default.
+        def binding_keys(bindings):
+            return sorted((item.name, item.value if item.name == WORKLOAD_NODE_CONTROL_CONFIGURATION_ENVIRONMENT
+                           else None) for item in bindings)
+        if binding_keys(node.public_environment) != binding_keys(contract.public_environment):
+            return False
+    elif frozenset(node.public_environment) != frozenset(contract.public_environment):
+        return False
     return (
         node.sockets == contract.sockets
-        and frozenset(node.public_environment) == frozenset(contract.public_environment)
         and node.lifecycle == contract.lifecycle
         and set(node.block_spec.capabilities) == set(contract.capabilities)
         and node.block_spec.verification == contract.verification
