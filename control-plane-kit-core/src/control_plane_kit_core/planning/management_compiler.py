@@ -43,7 +43,7 @@ from control_plane_kit_core.topology.changes import (
 )
 from control_plane_kit_core.topology.codec import _management_ingress
 from control_plane_kit_core.topology.diff import diff_graphs
-from control_plane_kit_core.topology.graph import Node
+from control_plane_kit_core.topology.graph import DeploymentGraph, Node
 from control_plane_kit_core.topology.validation import (
     GraphSubject, NodeSubject, RuntimeSubject, ValidatedGraph, management_ingress_for_health_read,
 )
@@ -1092,7 +1092,20 @@ def compile_existing_runtime_bootstrap_activity_plan(current: ValidatedGraph, de
 
 def compile_graph_activity_plan(current: ValidatedGraph, desired: ValidatedGraph) -> ActivityPlan:
     """Derive management observation obligations from two complete graph values."""
-    return _compile_graph_activity_plan(current, desired)
+    _require_pair(current, desired)
+    diff = diff_graphs(current, desired)
+    before, after = current.graph, desired.graph
+    if (before.management_edges and after == DeploymentGraph(after.name)
+            and all(resource.lifecycle == OWNED_EPHEMERAL
+                    for resource in (*before.runtimes.values(), *before.nodes.values()))
+            and all(ingress.lifecycle is PublicIngressLifecycle.EPHEMERAL for ingress in before.public_ingresses)):
+        # Both endpoints and their gateway routes retire with the owned runtime.
+        # Only the structural compiler input changes. Keep the full graph pair
+        # for identity, observation and replay, and all resource dependencies.
+        diff = replace(diff, changes=tuple(change for change in diff.changes
+            if not (isinstance(change, RemovedChange) and isinstance(change.subject, FieldSubject)
+                    and change.subject.field is StructuralField.MANAGEMENT_EDGE)))
+    return _compile_graph_activity_plan(current, desired, diff=diff)
 
 
 def compile_http_sample_bootstrap_activity_plan(current: ValidatedGraph, desired: ValidatedGraph) -> ActivityPlan:

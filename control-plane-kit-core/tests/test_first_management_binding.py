@@ -247,6 +247,38 @@ class FirstManagementBindingTests(unittest.TestCase):
                 self.assertEqual(plan, expected)
                 self.assertEqual(self.codec.encode(current.graph), wire)
 
+    def test_teardown_cannot_consume_edges_if_any_resource_is_retained(self):
+        from control_plane_kit_core.lifecycle import ResourceLifecycle, ResourceOwnership, ResourcePersistence
+        from control_plane_kit_core.public_ingress import PublicIngressLifecycle
+
+        _, graph = self.pair()
+        current = self.codec.decode(self.authored_wire(graph))
+        runtime = current.runtimes["runtime"]
+        ingress, = current.public_ingresses
+        retained = ResourceLifecycle(ResourceOwnership.OWNED, ResourcePersistence.RETAINED)
+        cases = {
+            "runtime": replace(current, runtimes={"runtime": replace(runtime, lifecycle=retained)}),
+            "gateway": current.update_node(replace(current.node("gateway"), lifecycle=ResourceLifecycle.external())),
+            "member": current.update_node(replace(current.node("workload"), lifecycle=retained)),
+            "data": current.update_node(replace(current.node("peer"),
+                lifecycle=ResourceLifecycle.owned_with_retained_data("state"))),
+            "ingress": replace(current, public_ingresses=(replace(ingress, lifecycle=PublicIngressLifecycle.EXTERNAL),)),
+        }
+        for reason, before in cases.items():
+            with self.subTest(reason=reason):
+                plan = core.compile_graph_activity_plan(validate_graph(before), validate_graph(planning.empty()))
+                self.assertFalse(plan.ready_for_execution)
+
+    def test_edge_deletion_requires_whole_teardown(self):
+        ordinary, managed = self.pair()
+        current = self.codec.decode(self.authored_wire(managed))
+        runtime = replace(ordinary.runtimes["runtime"], children=("workload",), management=None)
+        private = replace(ordinary, runtimes={"runtime": runtime}, nodes={"workload": ordinary.node("workload")},
+                          public_ingresses=())
+        for desired in (managed, private):
+            plan = core.compile_graph_activity_plan(validate_graph(current), validate_graph(desired))
+            self.assertFalse(plan.ready_for_execution)
+
     def test_selected_check_change_at_same_socket_is_visible_and_needs_review(self):
         from control_plane_kit_core.topology import ModifiedChange, StructuralField, diff_graphs
         _, desired = self.pair()
