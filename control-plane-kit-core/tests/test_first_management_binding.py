@@ -318,15 +318,33 @@ class FirstManagementBindingTests(unittest.TestCase):
         self.assertIn(peer.activity_id, path)
         self.assertFalse(core.compile_graph_activity_plan(validate_graph(before), validate_graph(after)).ready_for_execution)
 
+    def fresh_infrastructure(self, after):
+        members = ("gateway", "peer", "other")
+        return replace(after, nodes={n: after.node(n) for n in members},
+                        runtimes={"runtime": replace(after.runtimes["runtime"], children=members)},
+                        public_ingresses=tuple(i for i in after.public_ingresses if i.connector_node_id == "peer"))
+
+    def test_bootstrap_needs_a_callable_gateway_self_route(self):
+        before, after = self.bootstrap_pair()
+        routes = self.fx.routes(after)
+        without_self = self.fx.with_routes(after, replace(routes, targets=tuple(
+            route for route in routes.targets if route.target_id != "self")))
+        member_only = replace(without_self, management_edges=tuple(
+            replace(edge, socket=None, check=None) if edge.edge_id == "self" else edge
+            for edge in after.management_edges))
+        member_only = self.codec.decode(self.codec.encode(member_only))
+        with self.subTest(start="retained"):
+            self.assertFalse(planning.ExistingRuntimeBootstrapTests().compile(before, member_only).ready_for_execution)
+        with self.subTest(start="fresh"):
+            fresh = validate_graph(self.fresh_infrastructure(member_only))
+            self.assertFalse(core.compile_graph_activity_plan(validate_graph(planning.empty()), fresh).ready_for_execution)
+
     def test_fresh_management_bindings_preserve_bootstrap_and_independent_review(self):
         _, after = self.bootstrap_pair()
         empty = validate_graph(planning.empty())
         # The unwrapped pair still needs a separate verification decision on a direct start.
         self.assertFalse(core.compile_graph_activity_plan(empty, validate_graph(after)).ready_for_execution)
-        members = ("gateway", "peer", "other")
-        fresh = replace(after, nodes={n: after.node(n) for n in members},
-                        runtimes={"runtime": replace(after.runtimes["runtime"], children=members)},
-                        public_ingresses=tuple(i for i in after.public_ingresses if i.connector_node_id == "peer"))
+        fresh = self.fresh_infrastructure(after)
         legacy = core.compile_graph_activity_plan(empty, validate_graph(replace(fresh, management_edges=())))
         self.assertTrue(legacy.ready_for_execution)
         plan = core.compile_graph_activity_plan(empty, validate_graph(fresh))
@@ -337,6 +355,16 @@ class FirstManagementBindingTests(unittest.TestCase):
         self.assertEqual({a.operation.node_id for a in health}, {"peer", "other"})
         for observation in health:
             self.assertTrue(all(a.activity_id in planning.predecessors(plan, observation) for a in checks))
+
+    def test_bootstrap_cannot_add_a_retained_member_or_substitute_liveness(self):
+        before, after = self.bootstrap_pair()
+        compile_pair = planning.ExistingRuntimeBootstrapTests().compile
+        wire = self.codec.encode(after)
+        wire["management_edges"]["extra"] = {"gateway": "gateway", "member": "workload"}
+        self.assertFalse(compile_pair(before, self.codec.decode(wire)).ready_for_execution)
+        wire = self.codec.encode(after)
+        wire["management_edges"]["other-alias"]["check"] = "liveness"
+        self.assertFalse(compile_pair(before, self.codec.decode(wire)).ready_for_execution)
 
     def test_selected_check_change_at_same_socket_is_visible_and_needs_review(self):
         from control_plane_kit_core.topology import ModifiedChange, StructuralField, diff_graphs
