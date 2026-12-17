@@ -218,6 +218,35 @@ class FirstManagementBindingTests(unittest.TestCase):
         self.assertEqual(edge.subject.key, "retained-alias")
         self.assertTrue(self.fx.compile(explicit, authored).ready_for_execution)
 
+    def test_whole_teardown_preserves_the_complete_resource_plan_for_explicit_edges(self):
+        from control_plane_kit_core.topology import RemovedChange, StructuralField, diff_graphs
+
+        empty = validate_graph(planning.empty())
+        for count, graph in enumerate(self.pair(), 3):
+            with self.subTest(bindings=count):
+                application = planning.NamedPublicIngress("application",
+                    planning.IngressAuthorityReference("application-authority"),
+                    planning.PublicIngressTarget("workload", "control"), "other",
+                    "application.example.invalid")
+                legacy = replace(graph, public_ingresses=(*graph.public_ingresses, application))
+                wire = self.authored_wire(legacy)
+                if count == 3:
+                    del wire["management_edges"]["retained-alias"]
+                current = validate_graph(self.codec.decode(wire))
+                current.require_valid()
+                changes = diff_graphs(current, empty).changes
+                removed = {c.subject.key for c in changes if isinstance(c, RemovedChange)
+                           and getattr(c.subject, "field", None) is StructuralField.MANAGEMENT_EDGE}
+                self.assertEqual(removed, set(wire["management_edges"]))
+                expected = core.compile_graph_activity_plan(validate_graph(legacy), empty)
+                self.assertTrue(expected.ready_for_execution)
+                self.assertEqual(len(expected.activities), 14)
+                plan = core.compile_graph_activity_plan(current, empty)
+                reviews = [a.operation for a in plan.activities if isinstance(a.operation, planning.ReviewChange)]
+                self.assertTrue(plan.ready_for_execution, reviews)
+                self.assertEqual(plan, expected)
+                self.assertEqual(self.codec.encode(current.graph), wire)
+
     def test_selected_check_change_at_same_socket_is_visible_and_needs_review(self):
         from control_plane_kit_core.topology import ModifiedChange, StructuralField, diff_graphs
         _, desired = self.pair()
