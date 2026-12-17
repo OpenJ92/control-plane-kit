@@ -21,6 +21,31 @@ from tests.test_runtime_effect_translation import _context, _cloudflare_resource
 
 
 class ManagedTeardownAdmissionTests(unittest.TestCase):
+    def test_explicit_lifecycle_rederives_both_directions_with_active_products(self):
+        from control_plane_kit_operations.plan_derivation import decode_stored_activity_plan, encode_stored_activity_plan
+        from control_plane_kit_operations.runtime_management_admission import runtime_management_plan_profile
+
+        graph, empty, _, products = managed_teardown(self, explicit=True)
+        for base, target in ((empty, graph), (graph, empty)):
+            transition = Deploy(validate_graph(base), validate_graph(target))
+            self.assertIs(runtime_management_plan_profile(transition, registered_products=products), PROFILE)
+            plan = derive_activity_plan(transition, profile=PROFILE)
+            self.assertTrue(plan.ready_for_execution)
+            stored = encode_stored_activity_plan(plan, profile=PROFILE)
+            self.assertEqual(decode_stored_activity_plan(stored), (plan, PROFILE))
+            def refused(candidate=plan, available=products, profile=PROFILE):
+                return runtime_management_execution_is_unsupported(base, target, candidate,
+                    registered_products=available, derivation_profile=profile)
+            self.assertFalse(refused())
+            altered = replace(plan, activities=tuple(replace(item, dependencies=()) for item in plan.activities))
+            self.assertNotEqual(plan, altered)
+            self.assertTrue(refused(altered))
+            self.assertTrue(refused(profile=PlanDerivationProfile.STRUCTURAL_V1))
+            for selected in products:
+                with self.subTest(base=base.name, removed=selected.reference.identity.key):
+                    self.assertTrue(refused(available=tuple(item for item in products if item != selected)),
+                                    "missing selected registration was accepted")
+
     def test_only_complete_canonical_profiled_teardown_is_supported(self):
         current, desired, plan, products = managed_teardown(self)
         def refused(base=current, target=desired, candidate=plan, profile=PROFILE, catalogue=products):

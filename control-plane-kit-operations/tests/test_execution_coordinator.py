@@ -1031,13 +1031,13 @@ class ExecutionCoordinatorTests(unittest.TestCase):
             self.assertEqual(uow.stores.execution.events_for_run("run-a"), before)
         self.assertEqual(self.connection.execute("SELECT count(*) FROM cpk_effect_attempts").fetchone()[0], 0)
 
-    def prepare_managed_teardown(self):
+    def prepare_managed_teardown(self, *, explicit=False, revoke_runtime=False):
         from tests.managed_teardown_fixture import managed_teardown, prepare_recorded_managed_origin
         from control_plane_kit_operations.approvals import ApprovalCommandService, RequestApproval, DecideApproval, ApprovalAuthorizationDenied
         from control_plane_kit_operations.admission import ExecutionAdmissionCommandService, RequestPlanExecution, ExecutionAdmissionDenied
         from control_plane_kit_operations.records import ApprovalDecisionKind
 
-        current, desired, plan, products = managed_teardown(self)
+        current, desired, plan, products = managed_teardown(self, explicit=explicit)
         workspace = prepare_recorded_managed_origin(self, current, desired, plan, products)
         # Source preparation is separate: the following real approval/admission
         # commands own this destructive plan and its explicit denial cases.
@@ -1051,17 +1051,32 @@ class ExecutionCoordinatorTests(unittest.TestCase):
             ApprovalDecisionKind.APPROVED, IdempotencyKey("managed-decision"))
         with self.assertRaises(ApprovalAuthorizationDenied):
             approvals.execute(decision)
-        approvals.execute(replace(decision, actor_scopes=(PolicyScope.PLAN_APPROVE_DESTRUCTIVE,)))
         admission = ExecutionAdmissionCommandService(self.unit_of_work, clock=lambda: "2026-07-22T12:04:00Z",
             id_factory=Sequence("request-a", "execution-action"))
         command = RequestPlanExecution("workspace-a", "session-a", "plan-a", approval.request_id,
             "operator-a", (PolicyScope.PLAN_EXECUTE,), IdempotencyKey("managed-request"))
+        authorized = replace(command, actor_scopes=(PolicyScope.PLAN_EXECUTE,
+            PolicyScope.RUNTIME_AUTHORITY_USE, PolicyScope.INGRESS_AUTHORITY_USE))
+        with self.assertRaisesRegex(ExecutionAdmissionDenied, "no approval decision"):
+            admission.execute(authorized)
+        approvals.execute(replace(decision, actor_scopes=(PolicyScope.PLAN_APPROVE_DESTRUCTIVE,)))
         with self.assertRaises(ExecutionAdmissionDenied):
             admission.execute(command)
-        admission.execute(replace(command, actor_scopes=(PolicyScope.PLAN_EXECUTE,
-            PolicyScope.RUNTIME_AUTHORITY_USE, PolicyScope.INGRESS_AUTHORITY_USE)))
+        if revoke_runtime:
+            with self.unit_of_work() as uow:
+                uow.stores.runtime_authorities.revoke("workspace-a", current.runtimes["docker"].authority_ref)
+                uow.commit()
+            with self.assertRaises(ExecutionAdmissionDenied):
+                admission.execute(authorized)
+            self.assertEqual(self.connection.execute(
+                "SELECT count(*) FROM cpk_execution_requests WHERE plan_id='plan-a'").fetchone(), (0,))
+            return
+        admission.execute(authorized)
         self.claim_and_start()
         return plan, workspace
+
+    def test_explicit_teardown_denies_runtime_revoked_after_approval(self):
+        self.prepare_managed_teardown(explicit=True, revoke_runtime=True)
 
     def test_managed_teardown_completes_owned_ingress_and_runtime_history_before_advancement(self):
         from control_plane_kit_core.planning import RemoveNodeResource, RemovePublicIngress

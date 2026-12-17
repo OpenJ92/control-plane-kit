@@ -16,7 +16,24 @@ from tests.runtime_management_fixtures import bootstrap_management_graph
 PROFILE = PlanDerivationProfile.MANAGEMENT_GRAPH_PAIR_V1
 
 
-def managed_teardown(test_case):
+def managed_teardown(test_case, *, explicit=False):
+    if explicit:
+        from control_plane_kit_core.node_control import NodeHealthReadKind
+        from control_plane_kit_core.topology import ManagementEdge
+        from tests.managed_update_fixture import managed_update_graphs
+
+        graph, _, _, products = managed_update_graphs(test_case, workload_ids=("api", "other"))
+        graph = replace(graph, management_edges=(
+            ManagementEdge("self", "gateway", "gateway", "http", NodeHealthReadKind.READINESS),
+            ManagementEdge("api", "gateway", "api", "http", NodeHealthReadKind.READINESS),
+            ManagementEdge("connector", "gateway", "connector"),
+        ), public_ingresses=(replace(graph.public_ingresses[0], hostname="cpk-gateway-001.openj92.dev"),))
+        empty = DeploymentGraph("empty")
+        validate_graph(graph).require_valid()
+        plan = derive_activity_plan(Deploy(validate_graph(graph), validate_graph(empty)), profile=PROFILE)
+        test_case.assertTrue(plan.ready_for_execution)
+        return graph, empty, plan, products
+
     graph = bootstrap_management_graph(test_case)
     nodes, products = {}, []
     for name, node in graph.nodes.items():
@@ -101,9 +118,11 @@ def prepare_recorded_managed_origin(case, current, desired, teardown_plan, produ
     from control_plane_kit_operations.lifecycle import (
         ClaimAndOpenActivityRun, CompleteActivityRun, ExecutionLeaseDuration, RunLifecycleCommandService, StartActivityRun,
     )
+    from control_plane_kit_operations.planning import DesiredGraphCommandService, SetDesiredGraph
+    from control_plane_kit_operations.receiver_lifecycle import ReceiverLifecycleExpectation
     from control_plane_kit_operations.records import (
         ActivityPlanRecord, ActivityPlanStatus, ApprovalDecisionKind,
-        GraphVersionRecord, OperationSessionRecord, OperationSessionStatus,
+        OperationSessionRecord, OperationSessionStatus,
     )
     from control_plane_kit_operations.runtime_adapter_registration import RuntimeAdapterRegistration
     from control_plane_kit_operations.runtime_authorities import LocalDockerSocketAuthority
@@ -131,6 +150,19 @@ def prepare_recorded_managed_origin(case, current, desired, teardown_plan, produ
             CreateWorkspace("workspace-a", "Workspace A", "operator-a", IdempotencyKey("managed-origin-create")))
     initial = DEFAULT_GRAPH_CODEC.decode(created.current_graph.graph_descriptor)
     bootstrap = derive_activity_plan(Deploy(validate_graph(initial), validate_graph(current)), profile=PROFILE)
+
+    def select_graph(session, graph_id, graph, timestamp):
+        # The public authoring command records both receiver origins and their
+        # removal from Desired. Only successful advancement retires them.
+        with case.unit_of_work() as uow:
+            ws = uow.stores.workspaces.get("workspace-a")
+        pins = ReceiverLifecycleExpectation(ws.current_graph_id, ws.current_realized_projection_id,
+            ws.desired_graph_id, ws.desired_realized_projection_id, ws.desired_graph_revision)
+        DesiredGraphCommandService(case.unit_of_work, clock=lambda: timestamp, id_factory=origin_id).execute(
+            SetDesiredGraph(session, "workspace-a", "operator-a", graph, ws.desired_graph_id,
+                IdempotencyKey("select-" + graph_id), ws.desired_realized_projection_id,
+                ws.desired_graph_revision, proposed_graph_id=graph_id, receiver_lifecycle=pins))
+
     with case.unit_of_work() as uow:
         stores = uow.stores
         for product in products:
@@ -139,12 +171,13 @@ def prepare_recorded_managed_origin(case, current, desired, teardown_plan, produ
         stores.runtime_authorities.register(workspace_id="workspace-a", authority_ref=current.runtimes["docker"].authority_ref,
             runtime_kind=current.runtimes["docker"].kind, authority=LocalDockerSocketAuthority(),
             admitted_by="operator-a", admitted_at="2026-07-22T10:00:00Z")
-        stores.graphs.save(GraphVersionRecord.from_graph(graph_id="graph-current", workspace_id="workspace-a",
-            version=stores.graphs.next_version_for_workspace("workspace-a"), graph=current,
-            created_by="operator-a", created_at="2026-07-22T10:00:30Z"))
-        pinned = stores.workspaces.set_desired_graph("workspace-a", "graph-current")
         stores.activity_history.add_session(OperationSessionRecord("managed-origin-session", "workspace-a", "operator-a",
             "Recorded managed predecessor", OperationSessionStatus.OPEN, clock()))
+        uow.commit()
+    select_graph("managed-origin-session", "graph-current", current, clock())
+    with case.unit_of_work() as uow:
+        stores = uow.stores
+        pinned = stores.workspaces.get("workspace-a")
         stores.activity_history.add_plan(ActivityPlanRecord("managed-origin-plan", "managed-origin-session",
             pinned.current_graph_id, pinned.desired_graph_id, ActivityPlanStatus.PLANNED, clock(), bootstrap,
             base_realized_projection_id=pinned.current_realized_projection_id,
@@ -247,14 +280,18 @@ def prepare_recorded_managed_origin(case, current, desired, teardown_plan, produ
     with case.unit_of_work() as uow:
         stores = uow.stores
         observed = stores.configuration_acceptance.read_current_configuration("workspace-a")
-        case.assertEqual((observed.state, observed.graph_id, observed.projection_id, observed.manifest_slot_count,
-            observed.bindings), ("complete", "graph-current", pinned.desired_realized_projection_id, 0, ()))
-        stores.graphs.save(GraphVersionRecord.from_graph(graph_id="graph-desired", workspace_id="workspace-a",
-            version=stores.graphs.next_version_for_workspace("workspace-a"), graph=desired,
-            created_by="operator-a", created_at="2026-07-22T12:00:30Z"))
-        workspace = stores.workspaces.set_desired_graph("workspace-a", "graph-desired")
+        slots = [(node.node_id, artifact.artifact_id) for node in current.nodes.values()
+                 for artifact in node.configuration_artifacts]
+        case.assertEqual((observed.state, observed.graph_id, observed.projection_id, observed.manifest_slot_count),
+                         ("complete", "graph-current", pinned.desired_realized_projection_id, len(slots)))
+        case.assertCountEqual([(b.ref.node_id, b.ref.artifact_id) for b in observed.bindings], slots)
         stores.activity_history.add_session(OperationSessionRecord("session-a", "workspace-a", "operator-a",
             "Deploy", OperationSessionStatus.OPEN, "2026-07-22T12:01:00Z"))
+        uow.commit()
+    select_graph("session-a", "graph-desired", desired, "2026-07-22T12:01:15Z")
+    with case.unit_of_work() as uow:
+        stores = uow.stores
+        workspace = stores.workspaces.get("workspace-a")
         stores.activity_history.add_plan(ActivityPlanRecord("plan-a", "session-a", "graph-current", "graph-desired",
             ActivityPlanStatus.PLANNED, "2026-07-22T12:02:00Z", teardown_plan,
             base_realized_projection_id=workspace.current_realized_projection_id,
