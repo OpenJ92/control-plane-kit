@@ -279,6 +279,65 @@ class FirstManagementBindingTests(unittest.TestCase):
             plan = core.compile_graph_activity_plan(validate_graph(current), validate_graph(desired))
             self.assertFalse(plan.ready_for_execution)
 
+    def bootstrap_pair(self):
+        from control_plane_kit_core.runtime_authority import RuntimeAuthorityReference
+
+        base, _ = self.pair()
+        runtime = replace(base.runtimes["runtime"], authority_ref=RuntimeAuthorityReference("test-docker"))
+        management = replace(base.public_ingresses[0], connector_node_id="peer")
+        application = planning.NamedPublicIngress("application",
+            planning.IngressAuthorityReference("application-authority"),
+            planning.PublicIngressTarget("workload", "control"), "other", "application.example.invalid")
+        wire = self.authored_wire(replace(base, runtimes={"runtime": runtime},
+                                         public_ingresses=(management, application)))
+        del wire["management_edges"]["retained-alias"]
+        desired = self.codec.decode(wire)
+        retained = tuple(n for n in runtime.children if n in ("workload", "connector"))
+        current = replace(base, nodes={n: base.node(n) for n in retained}, public_ingresses=(),
+                          runtimes={"runtime": replace(runtime, management=None, children=retained)})
+        return current, desired
+
+    def test_bootstrap_consumes_only_the_new_infrastructure_bindings(self):
+        before, after = self.bootstrap_pair()
+        compile_pair = planning.ExistingRuntimeBootstrapTests().compile
+        legacy = compile_pair(before, replace(after, management_edges=()))
+        self.assertTrue(legacy.ready_for_execution)
+        plan = compile_pair(before, after)
+        self.assertTrue(plan.ready_for_execution)
+        self.assertEqual(len(plan.activities), 10)
+        starts = {a.operation.target.node_id for a in plan.activities if isinstance(a.operation, planning.StartNode)}
+        self.assertEqual(starts, {"gateway", "peer", "other"})
+        application, = [a for a in plan.activities if isinstance(a.operation, planning.AllocatePublicIngress)
+                        and a.operation.target.ingress_id == "application"]
+        path = planning.predecessors(plan, application)
+        checks = [a for a in plan.activities if isinstance(a.operation, core.ObserveManagementBootstrap)]
+        self.assertEqual(len(checks), 3)
+        self.assertTrue(all(a.activity_id in path for a in checks))
+        peer, = [a for a in plan.activities if isinstance(a.operation, core.ObserveNodeHealth)
+                 and a.operation.node_id == "peer"]
+        self.assertIn(peer.activity_id, path)
+        self.assertFalse(core.compile_graph_activity_plan(validate_graph(before), validate_graph(after)).ready_for_execution)
+
+    def test_fresh_management_bindings_preserve_bootstrap_and_independent_review(self):
+        _, after = self.bootstrap_pair()
+        empty = validate_graph(planning.empty())
+        # The unwrapped pair still needs a separate verification decision on a direct start.
+        self.assertFalse(core.compile_graph_activity_plan(empty, validate_graph(after)).ready_for_execution)
+        members = ("gateway", "peer", "other")
+        fresh = replace(after, nodes={n: after.node(n) for n in members},
+                        runtimes={"runtime": replace(after.runtimes["runtime"], children=members)},
+                        public_ingresses=tuple(i for i in after.public_ingresses if i.connector_node_id == "peer"))
+        legacy = core.compile_graph_activity_plan(empty, validate_graph(replace(fresh, management_edges=())))
+        self.assertTrue(legacy.ready_for_execution)
+        plan = core.compile_graph_activity_plan(empty, validate_graph(fresh))
+        self.assertTrue(plan.ready_for_execution)
+        checks = [a for a in plan.activities if isinstance(a.operation, core.ObserveManagementBootstrap)]
+        self.assertEqual(len(checks), 3)
+        health = [a for a in plan.activities if isinstance(a.operation, core.ObserveNodeHealth)]
+        self.assertEqual({a.operation.node_id for a in health}, {"peer", "other"})
+        for observation in health:
+            self.assertTrue(all(a.activity_id in planning.predecessors(plan, observation) for a in checks))
+
     def test_selected_check_change_at_same_socket_is_visible_and_needs_review(self):
         from control_plane_kit_core.topology import ModifiedChange, StructuralField, diff_graphs
         _, desired = self.pair()
