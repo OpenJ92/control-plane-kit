@@ -1044,6 +1044,8 @@ def compile_managed_update_activity_plan(current: ValidatedGraph, desired: Valid
 
 def _bootstrap_bindings_match(graph, members):
     """Only the declared receiver checks installed with this infrastructure."""
+    gateways = {edge.gateway for edge in graph.management_edges}
+    self_ready = set()
     for edge in graph.management_edges:
         if edge.gateway not in members or edge.member not in members:
             return False
@@ -1053,7 +1055,11 @@ def _bootstrap_bindings_match(graph, members):
         if (surface is None or edge.socket != surface.provider_socket_name.value
                 or edge.check is not _health_kind(surface)):
             return False
-    return True
+        if edge.gateway == edge.member and edge.check is NodeHealthReadKind.READINESS:
+            self_ready.add(edge.gateway)
+    # Ingress readiness calls the gateway through its relay. A membership
+    # alone cannot carry this request. Legacy gateways have no authored edges.
+    return gateways == self_ready
 
 
 def _without_installed_bindings(diff):
