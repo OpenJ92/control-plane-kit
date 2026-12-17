@@ -225,6 +225,7 @@ def runtime_management_execution_is_unsupported(
             canonical = derive_activity_plan(transition, profile=derivation_profile)
             return (type(transition) is not InitialDeployment or not canonical.ready_for_execution
                 or canonical != plan or not _fresh_owned_shape(desired, canonical)
+                or not _explicit_lifecycle_products_match(desired, registered_products)
                 or runtime_management_planning_is_unsupported(transition, registered_products=registered_products)
                 or any(not any(product.reference == product_reference_in_node(node)
                     and _node_matches_product(node, product) for product in registered_products)
@@ -298,14 +299,8 @@ def runtime_management_execution_is_unsupported(
         # Creation consumes Desired, teardown consumes Current. Membership-only
         # nodes still require products even though they expose no callable route.
         selected = desired if type(transition) is InitialDeployment else current
-        if selected.management_edges:
-            for node in selected.nodes.values():
-                product = _selected_product(node, registered_products)
-                if product is None:
-                    return True
-                image = product.descriptor_document.product.image.execution_reference
-                if node.metadata.get("oci_image", image) != image:
-                    return True
+        if not _explicit_lifecycle_products_match(selected, registered_products):
+            return True
         canonical_plan = derive_activity_plan(transition, profile=derivation_profile)
         return (
             not canonical_plan.ready_for_execution
@@ -824,6 +819,23 @@ def _gateway_artifact_change_is_exact(before, after) -> bool:
         before_artifacts[artifact_id] == after_artifacts[artifact_id]
         for artifact_id in _GATEWAY_ARTIFACT_IDS - {"gateway-health-targets"}
     )
+
+
+def _explicit_lifecycle_products_match(graph, registered_products):
+    """Instance content may vary. Product retention and image pins may not."""
+    if not graph.management_edges:
+        return True
+    for node in graph.nodes.values():
+        product = _selected_product(node, registered_products)
+        if product is None:
+            return False
+        declared = product.descriptor_document.product
+        if node.lifecycle != declared.runtime_contract.lifecycle:
+            return False
+        image = declared.image.execution_reference
+        if node.metadata.get("oci_image", image) != image:
+            return False
+    return True
 
 
 def _selected_product(node, registered_products):

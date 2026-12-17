@@ -5,8 +5,10 @@ Maintain this companion alongside its source.
 
 For a management graph pair, rederive the original plan with its recorded
 profile and require a unique active product matching each selected node's
-identity and descriptor digest. Check an explicit image reference against
-that product. This includes members with no callable route. Use Desired
+identity and descriptor digest. The graph must preserve the registered
+lifecycle and any supplied image reference must match that product.
+This includes members with no callable route and applies to the HTTP and
+combined verification profiles as well. Use Desired
 for creation and Current for teardown. Instance configuration can differ
 from the product default. Retained bootstrap and HTTP verification retain
 their own contract checks.
