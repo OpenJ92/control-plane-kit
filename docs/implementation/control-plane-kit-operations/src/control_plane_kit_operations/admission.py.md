@@ -1,6 +1,15 @@
 Source: [admission.py](../../../../../control-plane-kit-operations/src/control_plane_kit_operations/admission.py).
 Maintain this companion alongside its source.
 
+## Explicit gateway lifecycle (#2193)
+
+For creation, retained bootstrap and whole teardown with management edges,
+the execution request transaction locks the selected product records, runtime
+authorities and exact ingress hostnames across Current and Desired. Teardown
+gets these references from Current because its target is empty. A revocation
+after approval prevents a new request. A gateway edge grants no access.
+Dispatch still checks resource ownership and token custody.
+
 ## First receiver on a retained workload (#2184)
 
 For a managed update or retained-image ingress plan with explicit management

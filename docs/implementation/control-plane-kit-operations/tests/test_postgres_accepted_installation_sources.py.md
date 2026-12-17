@@ -1,6 +1,12 @@
 Source: [test_postgres_accepted_installation_sources.py](../../../../control-plane-kit-operations/tests/test_postgres_accepted_installation_sources.py).
 Maintain this companion alongside its source.
 
+The #2193 retained bootstrap case adds explicit gateway bindings to the
+new members. The original workload remains on its runtime. The native
+reader must receive the recorded connector installation for the requested
+node and must refuse to substitute the application connector. This tests
+Operations with disposable PostgreSQL and recording provider ports.
+
 The existing #1987 tests exercise original installation-source publication,
 carry, replay, generated-allocation provenance and bounded reads through real
 Operations/PostgreSQL owners with recording provider ports.

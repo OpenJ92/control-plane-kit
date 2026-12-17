@@ -138,6 +138,33 @@ class HttpSampleApplicationAdmissionTests(_CurrentCoordinatorPermission, chain.M
         except ExecutionAdmissionDenied:
             self.fail("normally approved fully registered sample admission is unavailable")
 
+    def test_explicit_sample_bootstrap_checks_connector_image(self):
+        from control_plane_kit_core.node_control import NodeHealthReadKind
+        from control_plane_kit_core.topology import DeploymentGraph, ManagementEdge, validate_graph
+        from control_plane_kit_operations.deployment_transitions import Deploy
+        from control_plane_kit_operations.plan_derivation import PlanDerivationProfile, derive_activity_plan
+        from control_plane_kit_operations.products import InlineDescriptorSource, RegisteredProduct
+        from control_plane_kit_operations.runtime_management_admission import runtime_management_execution_is_unsupported
+
+        profile = PlanDerivationProfile.MANAGED_HTTP_SAMPLE_BOOTSTRAP_V1
+        products = tuple(RegisteredProduct.from_document(workspace_id="workspace-a",
+            descriptor_document=document, source=InlineDescriptorSource(), imported_by="operator-a",
+            imported_at="2026-07-22T12:00:00Z") for document in self.documents.values())
+        empty = DeploymentGraph("empty")
+        graph = replace(self.graph, management_edges=(
+            ManagementEdge("self", "gateway", "gateway", "http", NodeHealthReadKind.READINESS),
+            ManagementEdge("api", "gateway", "api", "http", NodeHealthReadKind.READINESS),
+            ManagementEdge("connector", "gateway", "connector")))
+        member = graph.node("connector")
+        image = self.documents["connector"].product.image.execution_reference
+        for pin, refused in ((image, False), (self.documents["api"].product.image.execution_reference, True)):
+            with self.subTest(refused=refused):
+                target = graph.update_node(replace(member, metadata={**member.metadata, "oci_image": pin}))
+                plan = derive_activity_plan(Deploy(validate_graph(empty), validate_graph(target)), profile=profile)
+                self.assertTrue(plan.ready_for_execution)
+                self.assertIs(runtime_management_execution_is_unsupported(empty, target, plan,
+                    registered_products=products, derivation_profile=profile), refused)
+
     async def test_registered_sample_plan_admits_without_provider_dispatch(self):
         await self.prepared()
         self.assertEqual(len(self.rows("cpk_execution_requests")), 1)

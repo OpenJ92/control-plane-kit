@@ -295,6 +295,17 @@ def runtime_management_execution_is_unsupported(
             return True
         if type(transition) not in (InitialDeployment, TeardownDeployment):
             return True
+        # Creation consumes Desired, teardown consumes Current. Membership-only
+        # nodes still require products even though they expose no callable route.
+        selected = desired if type(transition) is InitialDeployment else current
+        if selected.management_edges:
+            for node in selected.nodes.values():
+                product = _selected_product(node, registered_products)
+                if product is None:
+                    return True
+                image = product.descriptor_document.product.image.execution_reference
+                if node.metadata.get("oci_image", image) != image:
+                    return True
         canonical_plan = derive_activity_plan(transition, profile=derivation_profile)
         return (
             not canonical_plan.ready_for_execution
