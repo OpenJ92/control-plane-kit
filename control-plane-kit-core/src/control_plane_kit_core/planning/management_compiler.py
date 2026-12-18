@@ -43,7 +43,7 @@ from control_plane_kit_core.topology.changes import (
 )
 from control_plane_kit_core.topology.codec import _management_ingress
 from control_plane_kit_core.topology.diff import diff_graphs
-from control_plane_kit_core.topology.graph import Node
+from control_plane_kit_core.topology.graph import DeploymentGraph, Node
 from control_plane_kit_core.topology.validation import (
     GraphSubject, NodeSubject, RuntimeSubject, ValidatedGraph, management_ingress_for_health_read,
 )
@@ -1042,6 +1042,34 @@ def compile_managed_update_activity_plan(current: ValidatedGraph, desired: Valid
     ))
 
 
+def _bootstrap_bindings_match(graph, members):
+    """Only the declared receiver checks installed with this infrastructure."""
+    gateways = {edge.gateway for edge in graph.management_edges}
+    self_ready = set()
+    for edge in graph.management_edges:
+        if edge.gateway not in members or edge.member not in members:
+            return False
+        if edge.socket is None:
+            continue
+        surface, _ = _selected_surface(graph.node(edge.member), gateway=edge.gateway == edge.member)
+        if (surface is None or edge.socket != surface.provider_socket_name.value
+                or edge.check is not _health_kind(surface)):
+            return False
+        if edge.gateway == edge.member and edge.check is NodeHealthReadKind.READINESS:
+            self_ready.add(edge.gateway)
+    # Ingress readiness calls the gateway through its relay. A membership
+    # alone cannot carry this request. Legacy gateways have no authored edges.
+    return gateways == self_ready
+
+
+def _without_installed_bindings(diff):
+    # Only after the complete graph pair proves the gateway is being created.
+    # Its configuration already contains the validated, graph-rendered routes.
+    return replace(diff, changes=tuple(change for change in diff.changes
+        if not (isinstance(change, AddedChange) and isinstance(change.subject, FieldSubject)
+                and change.subject.field is StructuralField.MANAGEMENT_EDGE)))
+
+
 def _existing_runtime_application_ingress(current, desired):
     """Prove that removing precisely the three new children restores the original graph."""
     if (len(current.runtimes) != 1 or desired.runtimes.keys() != current.runtimes.keys()
@@ -1063,7 +1091,10 @@ def _existing_runtime_application_ingress(current, desired):
         return None
     retained = {key: node for key, node in desired.nodes.items() if key not in added}
     restored = replace(after, children=tuple(key for key in after.children if key not in added), management=None)
-    if replace(desired, nodes=retained, runtimes={runtime_id: restored}, public_ingresses=()) != current:
+    if not _bootstrap_bindings_match(desired, added):
+        return None
+    if replace(desired, nodes=retained, runtimes={runtime_id: restored},
+               public_ingresses=(), management_edges=()) != current:
         return None
     for key in added:
         node = desired.nodes[key]
@@ -1087,12 +1118,26 @@ def compile_existing_runtime_bootstrap_activity_plan(current: ValidatedGraph, de
     additions = replace(diff, changes=tuple(change for change in diff.changes
         if not (isinstance(change.subject, FieldSubject) and isinstance(change.subject.owner, RuntimeSubject)
                 and change.subject.field in (StructuralField.RUNTIME_CONTAINMENT, StructuralField.RUNTIME_MANAGEMENT))))
-    return _compile_graph_activity_plan(current, desired, bootstrap_application=application, diff=additions)
+    return _compile_graph_activity_plan(current, desired, bootstrap_application=application,
+                                        diff=_without_installed_bindings(additions))
 
 
 def compile_graph_activity_plan(current: ValidatedGraph, desired: ValidatedGraph) -> ActivityPlan:
     """Derive management observation obligations from two complete graph values."""
-    return _compile_graph_activity_plan(current, desired)
+    _require_pair(current, desired)
+    diff = diff_graphs(current, desired)
+    before, after = current.graph, desired.graph
+    if (before.management_edges and after == DeploymentGraph(after.name)
+            and all(resource.lifecycle == OWNED_EPHEMERAL
+                    for resource in (*before.runtimes.values(), *before.nodes.values()))
+            and all(ingress.lifecycle is PublicIngressLifecycle.EPHEMERAL for ingress in before.public_ingresses)):
+        # Both endpoints and their gateway routes retire with the owned runtime.
+        # Only the structural compiler input changes. Keep the full graph pair
+        # for identity, observation and replay, and all resource dependencies.
+        diff = replace(diff, changes=tuple(change for change in diff.changes
+            if not (isinstance(change, RemovedChange) and isinstance(change.subject, FieldSubject)
+                    and change.subject.field is StructuralField.MANAGEMENT_EDGE)))
+    return _compile_graph_activity_plan(current, desired, diff=diff)
 
 
 def compile_http_sample_bootstrap_activity_plan(current: ValidatedGraph, desired: ValidatedGraph) -> ActivityPlan:
@@ -1231,6 +1276,13 @@ def _compile_graph_activity_plan(current, desired, *, http_samples=False, postgr
     _require_pair(current, desired)
     if diff is None:
         diff = diff_graphs(current, desired)
+    graph = desired.graph
+    if (graph.management_edges and current.graph == DeploymentGraph(current.graph.name)
+            and all(resource.lifecycle.ownership is ResourceOwnership.OWNED
+                    for resource in (*graph.runtimes.values(), *graph.nodes.values()))
+            and all(ingress.lifecycle is PublicIngressLifecycle.EPHEMERAL for ingress in graph.public_ingresses)
+            and _bootstrap_bindings_match(graph, graph.nodes)):
+        diff = _without_installed_bindings(diff)
     structural = compile_activity_plan(diff)
     if not structural.activities or all(isinstance(value.operation, ReviewChange) for value in structural.activities):
         return structural
@@ -1238,7 +1290,6 @@ def _compile_graph_activity_plan(current, desired, *, http_samples=False, postgr
     if any(isinstance(value.subject, FieldSubject) and value.subject.field is StructuralField.RUNTIME_MANAGEMENT
            for value in diff.changes):
         return structural
-    graph = desired.graph
     activities = {value.activity_id: value for value in structural.activities}
     dependencies = {value.activity_id: {item.predecessor for item in value.dependencies} for value in structural.activities}
     replacements = {}

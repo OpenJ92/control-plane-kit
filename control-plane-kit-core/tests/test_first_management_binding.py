@@ -218,6 +218,154 @@ class FirstManagementBindingTests(unittest.TestCase):
         self.assertEqual(edge.subject.key, "retained-alias")
         self.assertTrue(self.fx.compile(explicit, authored).ready_for_execution)
 
+    def test_whole_teardown_preserves_the_complete_resource_plan_for_explicit_edges(self):
+        from control_plane_kit_core.topology import RemovedChange, StructuralField, diff_graphs
+
+        empty = validate_graph(planning.empty())
+        for count, graph in enumerate(self.pair(), 3):
+            with self.subTest(bindings=count):
+                application = planning.NamedPublicIngress("application",
+                    planning.IngressAuthorityReference("application-authority"),
+                    planning.PublicIngressTarget("workload", "control"), "other",
+                    "application.example.invalid")
+                legacy = replace(graph, public_ingresses=(*graph.public_ingresses, application))
+                wire = self.authored_wire(legacy)
+                if count == 3:
+                    del wire["management_edges"]["retained-alias"]
+                current = validate_graph(self.codec.decode(wire))
+                current.require_valid()
+                changes = diff_graphs(current, empty).changes
+                removed = {c.subject.key for c in changes if isinstance(c, RemovedChange)
+                           and getattr(c.subject, "field", None) is StructuralField.MANAGEMENT_EDGE}
+                self.assertEqual(removed, set(wire["management_edges"]))
+                expected = core.compile_graph_activity_plan(validate_graph(legacy), empty)
+                self.assertTrue(expected.ready_for_execution)
+                self.assertEqual(len(expected.activities), 14)
+                plan = core.compile_graph_activity_plan(current, empty)
+                reviews = [a.operation for a in plan.activities if isinstance(a.operation, planning.ReviewChange)]
+                self.assertTrue(plan.ready_for_execution, reviews)
+                self.assertEqual(plan, expected)
+                self.assertEqual(self.codec.encode(current.graph), wire)
+
+    def test_teardown_cannot_consume_edges_if_any_resource_is_retained(self):
+        from control_plane_kit_core.lifecycle import ResourceLifecycle, ResourceOwnership, ResourcePersistence
+        from control_plane_kit_core.public_ingress import PublicIngressLifecycle
+
+        _, graph = self.pair()
+        current = self.codec.decode(self.authored_wire(graph))
+        runtime = current.runtimes["runtime"]
+        ingress, = current.public_ingresses
+        retained = ResourceLifecycle(ResourceOwnership.OWNED, ResourcePersistence.RETAINED)
+        cases = {
+            "runtime": replace(current, runtimes={"runtime": replace(runtime, lifecycle=retained)}),
+            "gateway": current.update_node(replace(current.node("gateway"), lifecycle=ResourceLifecycle.external())),
+            "member": current.update_node(replace(current.node("workload"), lifecycle=retained)),
+            "data": current.update_node(replace(current.node("peer"),
+                lifecycle=ResourceLifecycle.owned_with_retained_data("state"))),
+            "ingress": replace(current, public_ingresses=(replace(ingress, lifecycle=PublicIngressLifecycle.EXTERNAL),)),
+        }
+        for reason, before in cases.items():
+            with self.subTest(reason=reason):
+                plan = core.compile_graph_activity_plan(validate_graph(before), validate_graph(planning.empty()))
+                self.assertFalse(plan.ready_for_execution)
+
+    def test_edge_deletion_requires_whole_teardown(self):
+        ordinary, managed = self.pair()
+        current = self.codec.decode(self.authored_wire(managed))
+        runtime = replace(ordinary.runtimes["runtime"], children=("workload",), management=None)
+        private = replace(ordinary, runtimes={"runtime": runtime}, nodes={"workload": ordinary.node("workload")},
+                          public_ingresses=())
+        for desired in (managed, private):
+            plan = core.compile_graph_activity_plan(validate_graph(current), validate_graph(desired))
+            self.assertFalse(plan.ready_for_execution)
+
+    def bootstrap_pair(self):
+        from control_plane_kit_core.runtime_authority import RuntimeAuthorityReference
+
+        base, _ = self.pair()
+        runtime = replace(base.runtimes["runtime"], authority_ref=RuntimeAuthorityReference("test-docker"))
+        management = replace(base.public_ingresses[0], connector_node_id="peer")
+        application = planning.NamedPublicIngress("application",
+            planning.IngressAuthorityReference("application-authority"),
+            planning.PublicIngressTarget("workload", "control"), "other", "application.example.invalid")
+        wire = self.authored_wire(replace(base, runtimes={"runtime": runtime},
+                                         public_ingresses=(management, application)))
+        del wire["management_edges"]["retained-alias"]
+        desired = self.codec.decode(wire)
+        retained = tuple(n for n in runtime.children if n in ("workload", "connector"))
+        current = replace(base, nodes={n: base.node(n) for n in retained}, public_ingresses=(),
+                          runtimes={"runtime": replace(runtime, management=None, children=retained)})
+        return current, desired
+
+    def test_bootstrap_consumes_only_the_new_infrastructure_bindings(self):
+        before, after = self.bootstrap_pair()
+        compile_pair = planning.ExistingRuntimeBootstrapTests().compile
+        legacy = compile_pair(before, replace(after, management_edges=()))
+        self.assertTrue(legacy.ready_for_execution)
+        plan = compile_pair(before, after)
+        self.assertTrue(plan.ready_for_execution)
+        self.assertEqual(len(plan.activities), 10)
+        starts = {a.operation.target.node_id for a in plan.activities if isinstance(a.operation, planning.StartNode)}
+        self.assertEqual(starts, {"gateway", "peer", "other"})
+        application, = [a for a in plan.activities if isinstance(a.operation, planning.AllocatePublicIngress)
+                        and a.operation.target.ingress_id == "application"]
+        path = planning.predecessors(plan, application)
+        checks = [a for a in plan.activities if isinstance(a.operation, core.ObserveManagementBootstrap)]
+        self.assertEqual(len(checks), 3)
+        self.assertTrue(all(a.activity_id in path for a in checks))
+        peer, = [a for a in plan.activities if isinstance(a.operation, core.ObserveNodeHealth)
+                 and a.operation.node_id == "peer"]
+        self.assertIn(peer.activity_id, path)
+        self.assertFalse(core.compile_graph_activity_plan(validate_graph(before), validate_graph(after)).ready_for_execution)
+
+    def fresh_infrastructure(self, after):
+        members = ("gateway", "peer", "other")
+        return replace(after, nodes={n: after.node(n) for n in members},
+                        runtimes={"runtime": replace(after.runtimes["runtime"], children=members)},
+                        public_ingresses=tuple(i for i in after.public_ingresses if i.connector_node_id == "peer"))
+
+    def test_bootstrap_needs_a_callable_gateway_self_route(self):
+        before, after = self.bootstrap_pair()
+        routes = self.fx.routes(after)
+        without_self = self.fx.with_routes(after, replace(routes, targets=tuple(
+            route for route in routes.targets if route.target_id != "self")))
+        member_only = replace(without_self, management_edges=tuple(
+            replace(edge, socket=None, check=None) if edge.edge_id == "self" else edge
+            for edge in after.management_edges))
+        member_only = self.codec.decode(self.codec.encode(member_only))
+        with self.subTest(start="retained"):
+            self.assertFalse(planning.ExistingRuntimeBootstrapTests().compile(before, member_only).ready_for_execution)
+        with self.subTest(start="fresh"):
+            fresh = validate_graph(self.fresh_infrastructure(member_only))
+            self.assertFalse(core.compile_graph_activity_plan(validate_graph(planning.empty()), fresh).ready_for_execution)
+
+    def test_fresh_management_bindings_preserve_bootstrap_and_independent_review(self):
+        _, after = self.bootstrap_pair()
+        empty = validate_graph(planning.empty())
+        # The unwrapped pair still needs a separate verification decision on a direct start.
+        self.assertFalse(core.compile_graph_activity_plan(empty, validate_graph(after)).ready_for_execution)
+        fresh = self.fresh_infrastructure(after)
+        legacy = core.compile_graph_activity_plan(empty, validate_graph(replace(fresh, management_edges=())))
+        self.assertTrue(legacy.ready_for_execution)
+        plan = core.compile_graph_activity_plan(empty, validate_graph(fresh))
+        self.assertTrue(plan.ready_for_execution)
+        checks = [a for a in plan.activities if isinstance(a.operation, core.ObserveManagementBootstrap)]
+        self.assertEqual(len(checks), 3)
+        health = [a for a in plan.activities if isinstance(a.operation, core.ObserveNodeHealth)]
+        self.assertEqual({a.operation.node_id for a in health}, {"peer", "other"})
+        for observation in health:
+            self.assertTrue(all(a.activity_id in planning.predecessors(plan, observation) for a in checks))
+
+    def test_bootstrap_cannot_add_a_retained_member_or_substitute_liveness(self):
+        before, after = self.bootstrap_pair()
+        compile_pair = planning.ExistingRuntimeBootstrapTests().compile
+        wire = self.codec.encode(after)
+        wire["management_edges"]["extra"] = {"gateway": "gateway", "member": "workload"}
+        self.assertFalse(compile_pair(before, self.codec.decode(wire)).ready_for_execution)
+        wire = self.codec.encode(after)
+        wire["management_edges"]["other-alias"]["check"] = "liveness"
+        self.assertFalse(compile_pair(before, self.codec.decode(wire)).ready_for_execution)
+
     def test_selected_check_change_at_same_socket_is_visible_and_needs_review(self):
         from control_plane_kit_core.topology import ModifiedChange, StructuralField, diff_graphs
         _, desired = self.pair()

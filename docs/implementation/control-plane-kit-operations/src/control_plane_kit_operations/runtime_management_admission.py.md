@@ -1,6 +1,18 @@
 Source: [runtime_management_admission.py](../../../../../control-plane-kit-operations/src/control_plane_kit_operations/runtime_management_admission.py).
 Maintain this companion alongside its source.
 
+## Explicit gateway lifecycle (#2193)
+
+For a management graph pair, rederive the original plan with its recorded
+profile and require a unique active product matching each selected node's
+identity and descriptor digest. The graph must preserve the registered
+lifecycle and any supplied image reference must match that product.
+This includes members with no callable route and applies to the HTTP and
+combined verification profiles as well. Use Desired
+for creation and Current for teardown. Instance configuration can differ
+from the product default. Retained bootstrap and HTTP verification retain
+their own contract checks.
+
 ## First receiver on a retained workload (#2184)
 
 For the first receiver on a retained workload, Core qualifies the route and

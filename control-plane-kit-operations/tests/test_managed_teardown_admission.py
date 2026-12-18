@@ -12,6 +12,7 @@ from control_plane_kit_core.secret_selections import SecretVersionSelection
 from control_plane_kit_operations.deployment_transitions import Deploy
 from control_plane_kit_operations.plan_derivation import derive_activity_plan
 from control_plane_kit_operations.plan_derivation import PlanDerivationProfile
+from control_plane_kit_operations.products import RegisteredProductStatus
 from control_plane_kit_operations.runtime_management_admission import runtime_management_execution_is_unsupported
 from control_plane_kit_operations.runtime_effects import runtime_effect_request_for_context
 from control_plane_kit_operations.workflows import InvalidOperationCommand
@@ -21,6 +22,82 @@ from tests.test_runtime_effect_translation import _context, _cloudflare_resource
 
 
 class ManagedTeardownAdmissionTests(unittest.TestCase):
+    def test_explicit_lifecycle_rederives_both_directions_with_active_products(self):
+        from control_plane_kit_operations.plan_derivation import decode_stored_activity_plan, encode_stored_activity_plan
+        from control_plane_kit_operations.runtime_management_admission import runtime_management_plan_profile
+
+        graph, empty, _, products = managed_teardown(self, explicit=True)
+        for base, target in ((empty, graph), (graph, empty)):
+            transition = Deploy(validate_graph(base), validate_graph(target))
+            self.assertIs(runtime_management_plan_profile(transition, registered_products=products), PROFILE)
+            plan = derive_activity_plan(transition, profile=PROFILE)
+            self.assertTrue(plan.ready_for_execution)
+            stored = encode_stored_activity_plan(plan, profile=PROFILE)
+            self.assertEqual(decode_stored_activity_plan(stored), (plan, PROFILE))
+            def refused(candidate=plan, available=products, profile=PROFILE):
+                return runtime_management_execution_is_unsupported(base, target, candidate,
+                    registered_products=available, derivation_profile=profile)
+            self.assertFalse(refused())
+            altered = replace(plan, activities=tuple(replace(item, dependencies=()) for item in plan.activities))
+            self.assertNotEqual(plan, altered)
+            self.assertTrue(refused(altered))
+            self.assertTrue(refused(profile=PlanDerivationProfile.STRUCTURAL_V1))
+            for selected in products:
+                with self.subTest(base=base.name, removed=selected.reference.identity.key):
+                    self.assertTrue(refused(available=tuple(item for item in products if item != selected)),
+                                    "missing selected registration was accepted")
+                with self.subTest(base=base.name, revoked=selected.reference.identity.key):
+                    revoked = replace(selected, status=RegisteredProductStatus.REVOKED)
+                    self.assertTrue(refused(available=tuple(revoked if item == selected else item for item in products)))
+
+    def test_explicit_lifecycle_rejects_removal_of_registered_retained_compute(self):
+        from control_plane_kit_core.products import ProductDescriptorCodec
+        from control_plane_kit_operations.products import RegisteredProduct
+
+        graph, empty, _, products = managed_teardown(self, explicit=True)
+        member = graph.node("api")
+        original, = (item for item in products if item.reference.identity.key == member.metadata["product_identity"])
+        product = original.descriptor_document.product
+        retained = replace(product.runtime_contract,
+            lifecycle=replace(member.lifecycle, compute=ResourcePersistence.RETAINED))
+        document = ProductDescriptorCodec().encode_document(replace(product, runtime_contract=retained))
+        registration = RegisteredProduct.from_document(workspace_id=original.workspace_id,
+            descriptor_document=document, source=original.source, imported_by=original.imported_by,
+            imported_at=original.imported_at)
+        available = tuple(registration if item == original else item for item in products)
+        # The digest really selects the retained product, but the authored
+        # instance still says its compute may be removed.
+        candidate = graph.update_node(replace(member, metadata={**member.metadata,
+            "product_descriptor_digest": registration.reference.descriptor_sha256.value}))
+        for base, target in ((empty, candidate), (candidate, empty)):
+            with self.subTest(base=base.name):
+                plan = derive_activity_plan(Deploy(validate_graph(base), validate_graph(target)), profile=PROFILE)
+                self.assertTrue(plan.ready_for_execution)
+                self.assertTrue(runtime_management_execution_is_unsupported(base, target, plan,
+                    registered_products=available, derivation_profile=PROFILE))
+
+    def test_explicit_lifecycle_checks_each_pin_and_allows_instance_content(self):
+        graph, empty, _, products = managed_teardown(self, explicit=True)
+        gateway = graph.node("gateway")
+        alternate = replace(gateway, configuration_artifacts=tuple(
+            replace(artifact, content=artifact.content + "\n", source_digest=None)
+            if artifact.artifact_id == "gateway-health-transit" else artifact
+            for artifact in gateway.configuration_artifacts))
+        self.assertNotEqual(alternate, gateway)
+        connector = graph.node("connector")
+        for node, unsupported in (
+                (alternate, False),
+                (replace(connector, metadata={}), True),
+                (replace(connector, metadata={**connector.metadata, "product_descriptor_digest": "0" * 64}), True),
+                (replace(connector, metadata={**connector.metadata, "oci_image": "unregistered:fixture"}), True)):
+            candidate = graph.update_node(node)
+            for base, target in ((empty, candidate), (candidate, empty)):
+                with self.subTest(base=base.name, node=node.node_id, pins=tuple(node.metadata)):
+                    plan = derive_activity_plan(Deploy(validate_graph(base), validate_graph(target)), profile=PROFILE)
+                    self.assertTrue(plan.ready_for_execution)
+                    self.assertIs(runtime_management_execution_is_unsupported(base, target, plan,
+                        registered_products=products, derivation_profile=PROFILE), unsupported)
+
     def test_only_complete_canonical_profiled_teardown_is_supported(self):
         current, desired, plan, products = managed_teardown(self)
         def refused(base=current, target=desired, candidate=plan, profile=PROFILE, catalogue=products):

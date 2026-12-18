@@ -1031,13 +1031,13 @@ class ExecutionCoordinatorTests(unittest.TestCase):
             self.assertEqual(uow.stores.execution.events_for_run("run-a"), before)
         self.assertEqual(self.connection.execute("SELECT count(*) FROM cpk_effect_attempts").fetchone()[0], 0)
 
-    def prepare_managed_teardown(self):
+    def prepare_managed_teardown(self, *, explicit=False, revoke=None):
         from tests.managed_teardown_fixture import managed_teardown, prepare_recorded_managed_origin
         from control_plane_kit_operations.approvals import ApprovalCommandService, RequestApproval, DecideApproval, ApprovalAuthorizationDenied
         from control_plane_kit_operations.admission import ExecutionAdmissionCommandService, RequestPlanExecution, ExecutionAdmissionDenied
         from control_plane_kit_operations.records import ApprovalDecisionKind
 
-        current, desired, plan, products = managed_teardown(self)
+        current, desired, plan, products = managed_teardown(self, explicit=explicit)
         workspace = prepare_recorded_managed_origin(self, current, desired, plan, products)
         # Source preparation is separate: the following real approval/admission
         # commands own this destructive plan and its explicit denial cases.
@@ -1051,19 +1051,52 @@ class ExecutionCoordinatorTests(unittest.TestCase):
             ApprovalDecisionKind.APPROVED, IdempotencyKey("managed-decision"))
         with self.assertRaises(ApprovalAuthorizationDenied):
             approvals.execute(decision)
-        approvals.execute(replace(decision, actor_scopes=(PolicyScope.PLAN_APPROVE_DESTRUCTIVE,)))
         admission = ExecutionAdmissionCommandService(self.unit_of_work, clock=lambda: "2026-07-22T12:04:00Z",
             id_factory=Sequence("request-a", "execution-action"))
         command = RequestPlanExecution("workspace-a", "session-a", "plan-a", approval.request_id,
             "operator-a", (PolicyScope.PLAN_EXECUTE,), IdempotencyKey("managed-request"))
+        authorized = replace(command, actor_scopes=(PolicyScope.PLAN_EXECUTE,
+            PolicyScope.RUNTIME_AUTHORITY_USE, PolicyScope.INGRESS_AUTHORITY_USE))
+        with self.assertRaisesRegex(ExecutionAdmissionDenied, "no approval decision"):
+            admission.execute(authorized)
+        approvals.execute(replace(decision, actor_scopes=(PolicyScope.PLAN_APPROVE_DESTRUCTIVE,)))
         with self.assertRaises(ExecutionAdmissionDenied):
             admission.execute(command)
-        admission.execute(replace(command, actor_scopes=(PolicyScope.PLAN_EXECUTE,
-            PolicyScope.RUNTIME_AUTHORITY_USE, PolicyScope.INGRESS_AUTHORITY_USE)))
+        if revoke is not None:
+            with self.unit_of_work() as uow:
+                if revoke == "runtime":
+                    uow.stores.runtime_authorities.revoke("workspace-a", current.runtimes["docker"].authority_ref)
+                elif revoke == "ingress":
+                    uow.stores.ingress_authorities.revoke("workspace-a", current.public_ingresses[0].authority_ref)
+                else:
+                    self.assertEqual(revoke, "product")
+                    uow.stores.registered_products.revoke("workspace-a", products[0].reference)
+                uow.commit()
+            with self.assertRaises(ExecutionAdmissionDenied):
+                admission.execute(authorized)
+            self.assertEqual(self.connection.execute(
+                "SELECT count(*) FROM cpk_execution_requests WHERE plan_id='plan-a'").fetchone(), (0,))
+            return
+        admission.execute(authorized)
         self.claim_and_start()
         return plan, workspace
 
+    def test_explicit_teardown_denies_runtime_revoked_after_approval(self):
+        self.prepare_managed_teardown(explicit=True, revoke="runtime")
+
+    def test_explicit_teardown_denies_ingress_revoked_after_approval(self):
+        self.prepare_managed_teardown(explicit=True, revoke="ingress")
+
+    def test_explicit_teardown_denies_product_revoked_after_approval(self):
+        self.prepare_managed_teardown(explicit=True, revoke="product")
+
+    def test_explicit_teardown_retires_receivers_only_on_advancement(self):
+        self.check_managed_teardown(explicit=True)
+
     def test_managed_teardown_completes_owned_ingress_and_runtime_history_before_advancement(self):
+        self.check_managed_teardown(explicit=False)
+
+    def check_managed_teardown(self, *, explicit):
         from control_plane_kit_core.planning import RemoveNodeResource, RemovePublicIngress
         from control_plane_kit_operations.coordinator import ActivityExecutionDispatcher, RuntimeInterpreterDispatcher
         from control_plane_kit_operations.ingress_realization import IngressRealizationAdapter
@@ -1071,7 +1104,7 @@ class ExecutionCoordinatorTests(unittest.TestCase):
         from control_plane_kit_operations.advancement import AdvanceCurrentGraph, CurrentGraphAdvancementCommandService, CurrentGraphAdvancementIncomplete
         from tests.test_ingress_realization import RecordingIngressInterpreter, RecordingSecretUseAuthorizer
 
-        plan, workspace = self.prepare_managed_teardown()
+        plan, workspace = self.prepare_managed_teardown(explicit=explicit)
         test = self
         class Runtime:
             def __init__(self): self.calls = []
@@ -1119,6 +1152,10 @@ class ExecutionCoordinatorTests(unittest.TestCase):
             self.assertIs(removed_resources[0].status, OwnedIngressResourceStatus.REMOVED)
             before = uow.stores.execution.events_for_run("run-a")
             self.assertEqual(uow.stores.workspaces.get("workspace-a").current_graph_id, "graph-current")
+            if explicit:
+                for receiver in ("a" * 32, "b" * 32):
+                    origin = uow.stores.graphs.receiver_introduction("workspace-a", receiver)
+                    self.assertIsNone(origin.retired_action_id)
         # Re-project original connector cleanup against actual persisted REMOVED
         # ingress evidence. This is pure lowering, not a second provider call.
         from control_plane_kit_operations.runtime_effects import runtime_effect_request_for_context
@@ -1131,10 +1168,14 @@ class ExecutionCoordinatorTests(unittest.TestCase):
         self.assertEqual(coordinator.execute(command), result)
         self.assertEqual(len(provider.teardown_resources), 1)
         self.assertEqual(len(runtime.calls), len(plan.activities) - 1)
-        advancement.execute(advance)
+        accepted = advancement.execute(advance)
         with self.unit_of_work() as uow:
             self.assertEqual(uow.stores.workspaces.get("workspace-a").current_graph_id, "graph-desired")
             self.assertTrue(any(event.kind is ActivityEventKind.RUN_SUCCEEDED for event in before))
+            if explicit:
+                for receiver in ("a" * 32, "b" * 32):
+                    origin = uow.stores.graphs.receiver_introduction("workspace-a", receiver)
+                    self.assertEqual(origin.retired_action_id, accepted.action.action_id)
 
     def test_managed_ingress_removal_uncertainty_preserves_current_and_never_redispatches(self):
         from control_plane_kit_operations.coordinator import ActivityExecutionDispatcher

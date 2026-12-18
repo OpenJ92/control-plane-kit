@@ -1,5 +1,9 @@
 Source: [test_http_sample_application_admission.py](../../../../control-plane-kit-operations/tests/test_http_sample_application_admission.py).
 
+The #2193 explicit bootstrap case checks a connector with no signed route.
+Its own registered image is admitted. Substituting the API image must be
+refused even when the HTTP verification plan itself is executable.
+
 The existing normal Operations application fixture creates, prepares and approves
 the original sample plan. No request/start/predecessor/acquisition or accepted
 outcome is seeded. A declared recording port is used only to prove admission

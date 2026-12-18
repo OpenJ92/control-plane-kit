@@ -619,7 +619,7 @@ class PostgresTwoIngressAcceptanceTests(ManagedApplicationFixture):
         from tests.test_managed_application_chain import now
 
         runtime = replace(self.graph.runtimes["docker"], children=("api",), management=None)
-        base = replace(self.graph, public_ingresses=(), runtimes={"docker": runtime},
+        base = replace(self.graph, public_ingresses=(), management_edges=(), runtimes={"docker": runtime},
             nodes={"api": self.graph.node("api")})
         with self.unit_of_work() as uow:
             stores = uow.stores
@@ -713,9 +713,23 @@ class PostgresTwoIngressAcceptanceTests(ManagedApplicationFixture):
         self.assertEqual((result.state, result.manifest_slot_count, result.bindings), ("complete", 0, ()))
 
     async def test_retained_bootstrap_delivers_original_connector_receipt_to_native_reader(self):
+        await self.check_retained_bootstrap_receipt(explicit=False)
+
+    async def test_explicit_retained_bootstrap_delivers_original_connector_receipt(self):
+        await self.check_retained_bootstrap_receipt(explicit=True)
+
+    async def check_retained_bootstrap_receipt(self, *, explicit):
+        from control_plane_kit_core.node_control import NodeHealthReadKind
+        from control_plane_kit_core.topology import ManagementEdge
         from control_plane_kit_operations.plan_derivation import PlanDerivationProfile
 
         captured = self.configure_retained_reader()
+        if explicit:
+            self.graph = replace(self.graph, management_edges=tuple(
+                ManagementEdge("self" if name == "gateway" else name, "gateway", name, "http",
+                               NodeHealthReadKind.READINESS)
+                for name in ("gateway", "connector", "application-connector")))
+            validate_graph(self.graph).require_valid()
         read, *_ = await self.prepare_worker_connector_read()
         proof = read()
         self.assertIsNotNone(proof)

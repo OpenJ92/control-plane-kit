@@ -525,9 +525,13 @@ class ExecutionAdmissionCommandService:
         from control_plane_kit_operations.http_sample_execution import requires_http_sample_execution
         from control_plane_kit_operations.plan_derivation import PlanDerivationProfile
 
-        edge_update = bool(current.management_edges or desired.management_edges) and plan.derivation_profile in (
+        explicit = bool(current.management_edges or desired.management_edges)
+        edge_lifecycle = explicit and plan.derivation_profile in (
+            PlanDerivationProfile.MANAGEMENT_GRAPH_PAIR_V1, PlanDerivationProfile.EXISTING_RUNTIME_BOOTSTRAP_V1,
+            PlanDerivationProfile.MANAGED_HTTP_SAMPLE_BOOTSTRAP_V1, PlanDerivationProfile.MANAGED_SQL_HTTP_BOOTSTRAP_V1)
+        edge_update = explicit and plan.derivation_profile in (
             PlanDerivationProfile.MANAGED_UPDATE_V1, PlanDerivationProfile.RETAINED_IMAGE_INGRESS_V1)
-        if edge_update or plan.derivation_profile in (PlanDerivationProfile.MANAGED_HTTP_SAMPLE_BOOTSTRAP_V1,
+        if edge_lifecycle or edge_update or plan.derivation_profile in (PlanDerivationProfile.MANAGED_HTTP_SAMPLE_BOOTSTRAP_V1,
                 PlanDerivationProfile.MANAGED_SQL_HTTP_BOOTSTRAP_V1,
                 PlanDerivationProfile.RETAINED_IMAGE_DECLARED_CHECKS_V1,
                 PlanDerivationProfile.RETAINED_CONFIGURATION_DECLARED_CHECKS_V1):
@@ -544,13 +548,28 @@ class ExecutionAdmissionCommandService:
                     for reference in references)
                 if any(product.status.value != "active" for product in products):
                     raise ValueError
-                runtime_refs = sorted({runtime.authority_ref for runtime in desired.runtimes.values()
+                # Desired is empty for a teardown. Lock shared registrations
+                # only once and in stable order across both snapshots.
+                graphs = (current, desired) if edge_lifecycle else (desired,)
+                runtimes = [runtime for graph in graphs for runtime in graph.runtimes.values()]
+                runtime_refs = sorted({runtime.authority_ref for runtime in runtimes
                     if runtime.authority_ref is not None}, key=lambda reference: reference.reference_id)
                 authorities = tuple(stores.runtime_authorities.get_active_for_update(workspace_id, reference)
                     for reference in runtime_refs)
                 if runtime_management_execution_is_unsupported(current, desired, plan.plan,
                         registered_products=products, derivation_profile=plan.derivation_profile):
                     raise ValueError
+                if edge_lifecycle:
+                    kinds = {item.authority_ref: item.runtime_kind for item in authorities}
+                    if any(kinds.get(runtime.authority_ref) is not runtime.kind for runtime in runtimes):
+                        raise ValueError
+                    # Lifecycle plans allocate or remove the complete ingress set.
+                    # Resource ownership and generated token custody stay with dispatch.
+                    targets = {(item.authority_ref, item.hostname)
+                               for graph in graphs for item in graph.public_ingresses}
+                    for ref, hostname in sorted(targets, key=lambda item: (item[0].reference_id, item[1])):
+                        stores.ingress_authorities.require_active_for_hostname(
+                            workspace_id, ref, hostname, for_update=True)
                 first_binding = (plan.derivation_profile is PlanDerivationProfile.MANAGED_UPDATE_V1
                     and plan.plan.ready_for_execution and current.management_edges != desired.management_edges)
                 if ((first_binding or plan.derivation_profile in (PlanDerivationProfile.RETAINED_IMAGE_DECLARED_CHECKS_V1,
@@ -569,7 +588,7 @@ class ExecutionAdmissionCommandService:
             except ExecutionAdmissionDenied:
                 raise
             except Exception:
-                if edge_update:
+                if edge_lifecycle or edge_update:
                     raise ExecutionAdmissionDenied("management edge execution admission is unavailable") from None
                 message = ("managed verification execution admission is unavailable" if
                     plan.derivation_profile is PlanDerivationProfile.MANAGED_SQL_HTTP_BOOTSTRAP_V1
