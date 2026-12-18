@@ -1411,7 +1411,11 @@ class ConfigurationAcceptanceStore:
             if not activities:
                 if key not in carried or base_graph.nodes.get(node.node_id) != node:
                     raise _Unavailable
-                result.append(carried[key])
+                binding = carried[key]
+                # Publication proves cold readback separately from Current validation.
+                # A fileless origin has no slot read to load its receipt in this phase.
+                self._receipt_context(request.identity.workspace_id, binding.accepted_revision, read)
+                result.append(binding)
                 continue
             if len(activities) != 1:
                 if key not in required:
