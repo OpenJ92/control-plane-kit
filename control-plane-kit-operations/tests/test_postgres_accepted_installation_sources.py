@@ -677,7 +677,7 @@ class PostgresTwoIngressAcceptanceTests(ManagedApplicationFixture):
                 return self.native_attempt(1)
         self.fail("the native attempt never produced an outcome")
 
-    async def test_fileless_creation_commits_the_successful_start_without_inventing_a_file(self):
+    def configure_fileless_creation(self):
         from control_plane_kit_core.runtime_effects import RuntimeEffectResult
         from control_plane_kit_core.runtime_effect_observation import (
             runtime_effect_intent_fingerprint, runtime_effect_intent_for_request,
@@ -696,6 +696,10 @@ class PostgresTwoIngressAcceptanceTests(ManagedApplicationFixture):
                 created.append((request.source.run_id.value, request.activity_id.value, fingerprint))
             return RuntimeEffectResult.succeeded(request.effect_id, evidence=evidence)
         self.origin_result = outcome
+        return created
+
+    async def test_fileless_creation_commits_the_successful_start_without_inventing_a_file(self):
+        created = self.configure_fileless_creation()
         await self.prepare_and_start(start_run=False)
         (run, activity, fingerprint), = created
         preimage, slots = self.connection.execute(
@@ -711,6 +715,54 @@ class PostgresTwoIngressAcceptanceTests(ManagedApplicationFixture):
         with self.unit_of_work() as uow:
             result = uow.stores.configuration_acceptance.read_current_configuration("workspace-a")
         self.assertEqual((result.state, result.manifest_slot_count, result.bindings), ("complete", 0, ()))
+
+    async def test_fileless_installation_survives_managed_ingress_publication_and_replay(self):
+        self.configure_fileless_creation()
+        await self.prepare_worker_connector_read()
+
+        def bindings(graph_id):
+            preimage, slots = self.connection.execute(
+                "SELECT installation_sources_preimage,slot_count FROM cpk_configuration_acceptances "
+                "WHERE workspace_id=%s AND graph_id=%s", ("workspace-a", graph_id)).fetchone()
+            return {item["node_id"]: item for item in json.loads(preimage)["bindings"]}, slots
+
+        original, slots = bindings("retained-app")
+        self.assertEqual((set(original), slots), ({"api"}, 0))
+        for _ in range(len(self.plan.activities) + 1):
+            result = await self.execute_one()
+            if result["coordinator_status"] == "completed":
+                break
+            self.assertEqual(result["coordinator_status"], "progressed")
+        self.assertEqual(result["run_status"], "succeeded")
+        plan = self.plan_descriptor
+        effects, history = self.effects(), self.history()
+
+        async def publish():
+            return await self.invoke("command.graph.advance-current", ControlPlaneServiceRole.LIFECYCLE,
+                path={"workspace_id": "workspace-a", "run_id": self.run_id}, principal=self.worker,
+                payload={"plan_id": self.plan_id, "expected_current_graph_id": self.workspace["current_graph_id"],
+                    "expected_current_realized_projection_id": self.workspace["current_realized_projection_id"],
+                    "desired_graph_id": plan["desired_graph_id"],
+                    "desired_realized_projection_id": plan["desired_realized_projection_id"],
+                    "expected_desired_graph_revision": plan["desired_graph_revision"],
+                    "claim_generation": self.generation, "idempotency_key": "retained-advance"})
+
+        advanced = await publish()
+        accepted, slots = bindings(plan["desired_graph_id"])
+        self.assertEqual(set(accepted), {"api", "connector", "application-connector"})
+        self.assertEqual(accepted["api"], original["api"])
+        self.assertGreater(slots, 0)
+        with self.unit_of_work() as uow:
+            self.assertEqual(uow.stores.workspaces.get("workspace-a").current_graph_id, plan["desired_graph_id"])
+            receipt = uow.stores.configuration_acceptance.read_current_configuration("workspace-a")
+            self.assertEqual((receipt.state, receipt.manifest_slot_count), ("complete", slots))
+        published = self.acceptance_snapshot()
+        self.assertEqual((await publish())["action_id"], advanced["action_id"])
+        self.assertEqual(self.acceptance_snapshot(), published)
+        self.assertEqual(self.effects(), effects)
+        after = self.history()
+        self.assertEqual(after[:-1], history)
+        self.assertIs(after[-1].kind, ActivityEventKind.CURRENT_GRAPH_ADVANCED)
 
     async def test_retained_bootstrap_delivers_original_connector_receipt_to_native_reader(self):
         await self.check_retained_bootstrap_receipt(explicit=False)
