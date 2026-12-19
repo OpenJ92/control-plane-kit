@@ -106,6 +106,30 @@ from tests.lifecycle_lock_fixture import LifecycleLockFixture, LIFECYCLE_LOCK, S
 
 
 class ExecutionAdmissionTests(LifecycleLockFixture, unittest.TestCase):
+    def test_retained_ingress_refuses_an_ordinary_graph_with_or_without_a_plan(self):
+        from control_plane_kit_operations.plan_derivation import PlanDerivationProfile
+        from control_plane_kit_operations.runtime_management_admission import (
+            runtime_management_execution_is_unsupported,
+        )
+        current, desired = self.empty_graph("current"), self.product_graph()
+        for plan in (None, self._base_plan):
+            with self.subTest(missing=plan is None):
+                self.assertTrue(runtime_management_execution_is_unsupported(current, desired,
+                    plan, derivation_profile=PlanDerivationProfile.RETAINED_MANAGEMENT_INGRESS_V1))
+
+    def test_retained_ingress_refuses_to_queue_a_relabelled_ordinary_plan(self):
+        from psycopg.types.json import Jsonb
+        from control_plane_kit_operations.plan_derivation import PlanDerivationProfile, encode_stored_activity_plan
+        self.assertTrue(self._base_plan.ready_for_execution)
+        document = encode_stored_activity_plan(self._base_plan,
+            profile=PlanDerivationProfile.RETAINED_MANAGEMENT_INGRESS_V1)
+        self.connection.execute("UPDATE cpk_activity_plans SET payload=%s WHERE plan_id='plan-a'",
+            (Jsonb(document),))
+        with self.assertRaises(ExecutionAdmissionDenied):
+            self.admission_service().execute(self.command())
+        for relation in ("cpk_execution_requests", "cpk_activity_runs", "cpk_effect_attempts"):
+            self.assertEqual(self.connection.execute(f"SELECT count(*) FROM {relation}").fetchone()[0], 0)
+
     def test_http_sample_profile_cannot_admit_even_an_otherwise_ready_approved_plan(self):
         from psycopg.types.json import Jsonb
         from control_plane_kit_operations.plan_derivation import PlanDerivationProfile, encode_stored_activity_plan
