@@ -741,7 +741,7 @@ def _require_managed_installation_receipt(stores, intent_record, request, outcom
         plan = stores.activity_history.get_plan(request.identity.plan_id)
         if (
             plan.derivation_profile not in (
-                PlanDerivationProfile.MANAGED_UPDATE_V1, PlanDerivationProfile.RETAINED_IMAGE_INGRESS_V1,
+                *PlanDerivationProfile.managed_updates(), PlanDerivationProfile.RETAINED_IMAGE_INGRESS_V1,
                 PlanDerivationProfile.RETAINED_IMAGE_DECLARED_CHECKS_V1,
                 PlanDerivationProfile.RETAINED_CONFIGURATION_DECLARED_CHECKS_V1)
             or type(intent.operation) is not ReconcileNode

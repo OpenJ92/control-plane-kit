@@ -33,6 +33,7 @@ from control_plane_kit_operations.runtime_effects import runtime_effect_request_
 
 
 PROFILE = PlanDerivationProfile.MANAGED_UPDATE_V1
+INGRESS = PlanDerivationProfile.RETAINED_MANAGEMENT_INGRESS_V1
 WRAPPERS = ReceiverNodeControlConfigurationCodec()
 ROUTES = ReceiverManagementRoutesCodec()
 
@@ -365,20 +366,26 @@ class FirstReceiverAdmissionTests(unittest.TestCase):
             self.assertEqual(target.ingress.target.node_id, "gateway")
 
     def test_first_receiver_keeps_override_and_rechecks_the_recorded_plan(self):
+        self._first_receiver_keeps_override_and_rechecks_the_recorded_plan(PROFILE)
+
+    def test_ingress_first_receiver_keeps_override_and_rechecks_the_recorded_plan(self):
+        self._first_receiver_keeps_override_and_rechecks_the_recorded_plan(INGRESS)
+
+    def _first_receiver_keeps_override_and_rechecks_the_recorded_plan(self, profile):
         current, desired, products = self.pair()
         transition = self.transition(current, desired)
-        plan = derive_activity_plan(transition, profile=PROFILE)
+        plan = derive_activity_plan(transition, profile=profile)
         self.assertTrue(plan.ready_for_execution)
-        self.assertEqual(decode_stored_activity_plan(encode_stored_activity_plan(plan, profile=PROFILE)), (plan, PROFILE))
-        self.assertIs(runtime_management_plan_profile(transition, registered_products=products), PROFILE)
+        self.assertEqual(decode_stored_activity_plan(encode_stored_activity_plan(plan, profile=profile)), (plan, profile))
+        self.assertIs(runtime_management_plan_profile(transition, registered_products=products), INGRESS)
         self.assertFalse(runtime_management_execution_is_unsupported(current, desired, plan,
-            registered_products=products, derivation_profile=PROFILE))
+            registered_products=products, derivation_profile=profile))
         changed = replace(plan, activities=tuple(replace(item, dependencies=())
             if type(item.operation) is ReconcileNode and item.operation.target.node_id == "gateway"
             else item for item in plan.activities))
         self.assertNotEqual(plan, changed)
         self.assertTrue(runtime_management_execution_is_unsupported(current, desired, changed,
-            registered_products=products, derivation_profile=PROFILE))
+            registered_products=products, derivation_profile=profile))
 
         for item in plan.activities:
             if type(item.operation) is not ReconcileNode:
@@ -386,13 +393,19 @@ class FirstReceiverAdmissionTests(unittest.TestCase):
             context = _context(activity=replace(item, dependencies=()), base_graph=current,
                 desired_graph=desired, registered_products=products)
             context = replace(context, activity=item, plan_record=replace(context.plan_record,
-                plan=plan, derivation_profile=PROFILE))
+                plan=plan, derivation_profile=profile))
             material, = runtime_effect_request_for_context(context).products
             node = desired.node(item.operation.target.node_id)
             self.assertEqual(material.public_environment, node.public_environment)
             self.assertEqual(material.product.runtime_contract.configuration_artifacts, node.configuration_artifacts)
 
     def test_first_binding_rejects_wrong_incarnation_on_either_replacement(self):
+        self._first_binding_rejects_wrong_incarnation_on_either_replacement(PROFILE)
+
+    def test_ingress_first_binding_rejects_wrong_incarnation_on_either_replacement(self):
+        self._first_binding_rejects_wrong_incarnation_on_either_replacement(INGRESS)
+
+    def _first_binding_rejects_wrong_incarnation_on_either_replacement(self, profile):
         from control_plane_kit_core.configuration_installation import (
             ConfigurationInstallationDisposition, ConfigurationInstallationReceipt,
         )
@@ -403,7 +416,7 @@ class FirstReceiverAdmissionTests(unittest.TestCase):
         from control_plane_kit_operations.runtime_effects import _products_for_context
 
         current, desired, products = self.pair()
-        plan = derive_activity_plan(self.transition(current, desired), profile=PROFILE)
+        plan = derive_activity_plan(self.transition(current, desired), profile=profile)
         checked = []
         for item in plan.activities:
             if type(item.operation) is not ReconcileNode:
@@ -411,7 +424,7 @@ class FirstReceiverAdmissionTests(unittest.TestCase):
             context = _context(activity=replace(item, dependencies=()), base_graph=current,
                 desired_graph=desired, registered_products=products)
             context = replace(context, activity=item, plan_record=replace(context.plan_record,
-                plan=plan, derivation_profile=PROFILE))
+                plan=plan, derivation_profile=profile))
             request = runtime_effect_request_for_context(context)
             new, = request.products
             old, = _products_for_context(context, current, new.runtime_id, item)
@@ -485,7 +498,7 @@ class FirstReceiverAdmissionTests(unittest.TestCase):
         graph = desired.update_node(bind_document(desired.node("api"), required.descriptor_document))
         selected = (*peers, old, required)
         transition = self.transition(current, graph)
-        self.assertIs(runtime_management_plan_profile(transition, registered_products=selected), PROFILE)
+        self.assertIs(runtime_management_plan_profile(transition, registered_products=selected), INGRESS)
         plan = derive_activity_plan(transition, profile=PROFILE)
         self.assertFalse(runtime_management_execution_is_unsupported(current, graph, plan,
             registered_products=selected, derivation_profile=PROFILE))
@@ -503,6 +516,12 @@ class FirstReceiverDraftTests(ReceiverAdmissionFixture, unittest.TestCase):
             uow.commit()
 
     def test_first_receiver_requires_current_keys_for_both_replacements(self):
+        self._first_receiver_requires_current_keys_for_both_replacements(PROFILE)
+
+    def test_ingress_first_receiver_requires_current_keys_for_both_replacements(self):
+        self._first_receiver_requires_current_keys_for_both_replacements(INGRESS)
+
+    def _first_receiver_requires_current_keys_for_both_replacements(self, profile):
         from control_plane_kit_core.delegation_keys import DelegationKeyPurpose
         from control_plane_kit_operations._workload_verifier_authority import (
             WorkloadVerifierAuthorityUnavailable, require_verifier_refresh_authority,
@@ -514,8 +533,8 @@ class FirstReceiverDraftTests(ReceiverAdmissionFixture, unittest.TestCase):
         current, desired, products = case.pair()
         self.register_products(products)
         transition = case.transition(current, desired)
-        self.assertIs(runtime_management_plan_profile(transition, registered_products=products), PROFILE)
-        plan = derive_activity_plan(transition, profile=PROFILE)
+        self.assertIs(runtime_management_plan_profile(transition, registered_products=products), INGRESS)
+        plan = derive_activity_plan(transition, profile=profile)
         self.assertTrue(plan.ready_for_execution)
         replacements = {step.operation.target.node_id: step for step in plan.activities
                         if type(step.operation) is ReconcileNode}
@@ -531,7 +550,7 @@ class FirstReceiverDraftTests(ReceiverAdmissionFixture, unittest.TestCase):
                 with self.subTest(activity=activity and activity.activity_id, purpose=family.purpose), self.unit_of_work() as uow:
                     def check():
                         require_verifier_refresh_authority(uow.stores, "workspace-a", current, desired,
-                            plan, PROFILE, activity=activity)
+                            plan, profile, activity=activity)
                     check()
                     uow.stores.delegation_signing_keys.revoke("workspace-a", family.purpose,
                         family.issuer, family.public_keys[0].key_id, revoked_by="operator-a",
@@ -541,6 +560,12 @@ class FirstReceiverDraftTests(ReceiverAdmissionFixture, unittest.TestCase):
                     # This transaction rolls back before testing the other family or effect.
 
     def test_queue_gate_rechecks_both_products_after_preparation(self):
+        self._queue_gate_rechecks_both_products_after_preparation(PROFILE)
+
+    def test_ingress_queue_gate_rechecks_both_products_after_preparation(self):
+        self._queue_gate_rechecks_both_products_after_preparation(INGRESS)
+
+    def _queue_gate_rechecks_both_products_after_preparation(self, profile):
         from control_plane_kit_operations.admission import ExecutionAdmissionCommandService, ExecutionAdmissionDenied
         from control_plane_kit_operations.runtime_authorities import LocalDockerSocketAuthority
         case = FirstReceiverAdmissionTests()
@@ -552,8 +577,8 @@ class FirstReceiverDraftTests(ReceiverAdmissionFixture, unittest.TestCase):
                 authority_ref=runtime.authority_ref, runtime_kind=runtime.kind,
                 authority=LocalDockerSocketAuthority(), admitted_by="operator-a", admitted_at=products[-1].imported_at)
             uow.commit()
-        plan = derive_activity_plan(case.transition(current, desired), profile=PROFILE)
-        record = replace(_context().plan_record, plan=plan, derivation_profile=PROFILE)
+        plan = derive_activity_plan(case.transition(current, desired), profile=profile)
+        record = replace(_context().plan_record, plan=plan, derivation_profile=profile)
         service = ExecutionAdmissionCommandService(self.unit_of_work, clock=self.fail, id_factory=self.fail)
         for product in products[-2:]:
             with self.subTest(revision=product.reference.identity.contract_revision), self.unit_of_work() as uow:

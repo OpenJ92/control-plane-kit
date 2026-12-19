@@ -232,7 +232,7 @@ class _OrdinaryStartReadBoundsOwner:
         base_pair = (material.base_graph.source_authored_graph_id, material.base_graph.projection_id)
         from control_plane_kit_operations.plan_derivation import PlanDerivationProfile
         managed_update = material.plan_record.derivation_profile in (
-            PlanDerivationProfile.MANAGED_UPDATE_V1, PlanDerivationProfile.RETAINED_IMAGE_INGRESS_V1,
+            *PlanDerivationProfile.managed_updates(), PlanDerivationProfile.RETAINED_IMAGE_INGRESS_V1,
             PlanDerivationProfile.RETAINED_IMAGE_DECLARED_CHECKS_V1,
             PlanDerivationProfile.RETAINED_CONFIGURATION_DECLARED_CHECKS_V1)
         # Ordinary initial execution still starts without accepted receiver
@@ -684,6 +684,7 @@ class ConfigurationPreparationStore:
                       AND jsonb_typeof(payload->'version')='number'
                       AND ((payload->>'version'='1' AND payload->>'derivation_profile'
                             IN ('structural-v1','management-graph-pair-v1','managed-update-v1',
+                                'retained-management-ingress-v1',
                                 'retained-image-ingress-v1','retained-image-declared-checks-v1','retained-configuration-declared-checks-v1'))
                         OR (payload->>'version'='2' AND payload->>'derivation_profile'
                             IN ('configuration-cleanup-v1','configuration-cleanup-v2')))
@@ -852,7 +853,7 @@ class ConfigurationPreparationStore:
         profile = material.plan_record.derivation_profile
         # The verified managed compiler admits an edge delta only for the
         # coupled first receiver and route. A bare zero-row manifest is never a birth.
-        first_binding = (profile is PlanDerivationProfile.MANAGED_UPDATE_V1
+        first_binding = (PlanDerivationProfile.is_managed_update(profile)
             and type(activity.operation) is ReconcileNode and material.plan_record.plan.ready_for_execution
             and base.management_edges != DEFAULT_GRAPH_CODEC.decode(material.desired_graph.graph_descriptor).management_edges)
         if len(rows) > 32 or (not rows and (not first_binding or base.node(node_id).configuration_artifacts

@@ -214,7 +214,7 @@ def _runtime_effect_intent_for_material(context: _RuntimeEffectMaterial, activit
     authority_ref = _runtime_authority_ref_for_context(graph, runtime_id)
     products = _products_for_context(context, graph, runtime_id, activity)
     if (context.plan_record.derivation_profile in (
-                PlanDerivationProfile.MANAGED_UPDATE_V1, PlanDerivationProfile.RETAINED_IMAGE_INGRESS_V1,
+                *PlanDerivationProfile.managed_updates(), PlanDerivationProfile.RETAINED_IMAGE_INGRESS_V1,
                 PlanDerivationProfile.RETAINED_IMAGE_DECLARED_CHECKS_V1,
                 PlanDerivationProfile.RETAINED_CONFIGURATION_DECLARED_CHECKS_V1)
             and type(operation) is ReconcileNode

@@ -530,7 +530,7 @@ class ExecutionAdmissionCommandService:
             PlanDerivationProfile.MANAGEMENT_GRAPH_PAIR_V1, PlanDerivationProfile.EXISTING_RUNTIME_BOOTSTRAP_V1,
             PlanDerivationProfile.MANAGED_HTTP_SAMPLE_BOOTSTRAP_V1, PlanDerivationProfile.MANAGED_SQL_HTTP_BOOTSTRAP_V1)
         edge_update = explicit and plan.derivation_profile in (
-            PlanDerivationProfile.MANAGED_UPDATE_V1, PlanDerivationProfile.RETAINED_IMAGE_INGRESS_V1)
+            *PlanDerivationProfile.managed_updates(), PlanDerivationProfile.RETAINED_IMAGE_INGRESS_V1)
         if edge_lifecycle or edge_update or plan.derivation_profile in (PlanDerivationProfile.MANAGED_HTTP_SAMPLE_BOOTSTRAP_V1,
                 PlanDerivationProfile.MANAGED_SQL_HTTP_BOOTSTRAP_V1,
                 PlanDerivationProfile.RETAINED_IMAGE_DECLARED_CHECKS_V1,
@@ -570,7 +570,7 @@ class ExecutionAdmissionCommandService:
                     for ref, hostname in sorted(targets, key=lambda item: (item[0].reference_id, item[1])):
                         stores.ingress_authorities.require_active_for_hostname(
                             workspace_id, ref, hostname, for_update=True)
-                first_binding = (plan.derivation_profile is PlanDerivationProfile.MANAGED_UPDATE_V1
+                first_binding = (PlanDerivationProfile.is_managed_update(plan.derivation_profile)
                     and plan.plan.ready_for_execution and current.management_edges != desired.management_edges)
                 if ((first_binding or plan.derivation_profile in (PlanDerivationProfile.RETAINED_IMAGE_DECLARED_CHECKS_V1,
                         PlanDerivationProfile.RETAINED_CONFIGURATION_DECLARED_CHECKS_V1))
