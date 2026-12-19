@@ -529,8 +529,11 @@ class ExecutionAdmissionCommandService:
         edge_lifecycle = explicit and plan.derivation_profile in (
             PlanDerivationProfile.MANAGEMENT_GRAPH_PAIR_V1, PlanDerivationProfile.EXISTING_RUNTIME_BOOTSTRAP_V1,
             PlanDerivationProfile.MANAGED_HTTP_SAMPLE_BOOTSTRAP_V1, PlanDerivationProfile.MANAGED_SQL_HTTP_BOOTSTRAP_V1)
-        edge_update = explicit and plan.derivation_profile in (
-            *PlanDerivationProfile.managed_updates(), PlanDerivationProfile.RETAINED_IMAGE_INGRESS_V1)
+        # Recheck the recorded transport even when an unrelated graph has no
+        # edges. Absence of the required gateway must prevent request creation.
+        edge_update = (plan.derivation_profile is PlanDerivationProfile.RETAINED_MANAGEMENT_INGRESS_V1
+            or (explicit and plan.derivation_profile in (
+                PlanDerivationProfile.MANAGED_UPDATE_V1, PlanDerivationProfile.RETAINED_IMAGE_INGRESS_V1)))
         if edge_lifecycle or edge_update or plan.derivation_profile in (PlanDerivationProfile.MANAGED_HTTP_SAMPLE_BOOTSTRAP_V1,
                 PlanDerivationProfile.MANAGED_SQL_HTTP_BOOTSTRAP_V1,
                 PlanDerivationProfile.RETAINED_IMAGE_DECLARED_CHECKS_V1,
