@@ -60,7 +60,7 @@ def require_verifier_refresh_authority(stores, workspace_id, current, desired, p
     guard neither classifies a new relation nor authorizes effects. It is used
     only for fresh planning/start, never original replay or grant reload.
     """
-    if profile is not PlanDerivationProfile.MANAGED_UPDATE_V1 or not plan.ready_for_execution:
+    if not PlanDerivationProfile.is_managed_update(profile) or not plan.ready_for_execution:
         return
     for selected in plan.activities:
         if type(selected.operation) is not ReconcileNode:

@@ -25,7 +25,7 @@ def require_managed_effect_plan(stores, intent, request):
         if (plan.derivation_profile not in (
                     PlanDerivationProfile.MANAGEMENT_GRAPH_PAIR_V1,
                     PlanDerivationProfile.EXISTING_RUNTIME_BOOTSTRAP_V1,
-                    PlanDerivationProfile.MANAGED_UPDATE_V1,
+                    *PlanDerivationProfile.managed_updates(),
                     PlanDerivationProfile.RETAINED_IMAGE_INGRESS_V1,
                     PlanDerivationProfile.RETAINED_IMAGE_DECLARED_CHECKS_V1,
                     PlanDerivationProfile.RETAINED_CONFIGURATION_DECLARED_CHECKS_V1,

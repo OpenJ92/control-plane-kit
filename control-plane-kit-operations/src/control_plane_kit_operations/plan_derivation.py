@@ -16,6 +16,7 @@ from control_plane_kit_core.planning import (
     compile_http_sample_bootstrap_activity_plan,
     compile_managed_verification_bootstrap_activity_plan,
     compile_managed_update_activity_plan,
+    compile_retained_management_ingress_activity_plan,
     compile_retained_image_ingress_activity_plan,
     compile_retained_image_declared_checks_activity_plan,
     compile_retained_configuration_declared_checks_activity_plan,
@@ -45,11 +46,21 @@ class PlanDerivationProfile(StrEnum):
     MANAGED_SQL_HTTP_BOOTSTRAP_V1 = "managed-sql-http-bootstrap-v1"
     EXISTING_RUNTIME_BOOTSTRAP_V1 = "existing-runtime-bootstrap-v1"
     MANAGED_UPDATE_V1 = "managed-update-v1"
+    RETAINED_MANAGEMENT_INGRESS_V1 = "retained-management-ingress-v1"
     RETAINED_IMAGE_INGRESS_V1 = "retained-image-ingress-v1"
     RETAINED_IMAGE_DECLARED_CHECKS_V1 = "retained-image-declared-checks-v1"
     RETAINED_CONFIGURATION_DECLARED_CHECKS_V1 = "retained-configuration-declared-checks-v1"
     CONFIGURATION_CLEANUP_V1 = "configuration-cleanup-v1"
     CONFIGURATION_CLEANUP_V2 = "configuration-cleanup-v2"
+
+    @classmethod
+    def managed_updates(cls):
+        """Same installation and authority checks, distinct plan derivations."""
+        return (cls.MANAGED_UPDATE_V1, cls.RETAINED_MANAGEMENT_INGRESS_V1)
+
+    @classmethod
+    def is_managed_update(cls, profile):
+        return type(profile) is cls and profile in cls.managed_updates()
 
 
 class HttpVerificationPlanningIntent(StrEnum):
@@ -98,6 +109,8 @@ def derive_activity_plan(
         return compile_http_sample_bootstrap_activity_plan(transition.current, transition.desired)
     if profile is PlanDerivationProfile.MANAGED_SQL_HTTP_BOOTSTRAP_V1:
         return compile_managed_verification_bootstrap_activity_plan(transition.current, transition.desired)
+    if profile is PlanDerivationProfile.RETAINED_MANAGEMENT_INGRESS_V1:
+        return compile_retained_management_ingress_activity_plan(transition.current, transition.desired)
     if profile is PlanDerivationProfile.MANAGED_UPDATE_V1:
         return compile_managed_update_activity_plan(
             transition.current, transition.desired,

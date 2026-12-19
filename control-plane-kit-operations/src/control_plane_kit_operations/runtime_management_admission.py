@@ -105,6 +105,16 @@ def runtime_management_planning_is_unsupported(
     return False
 
 
+def _updates_authored_gateway(current: DeploymentGraph, desired: DeploymentGraph) -> bool:
+    """Select the transport once. Core must still prove the whole update."""
+    gateways = {edge.gateway for edge in desired.management_edges}
+    return any(
+        gateway in current.nodes and gateway in desired.nodes
+        and current.nodes[gateway].configuration_artifacts != desired.nodes[gateway].configuration_artifacts
+        for gateway in gateways
+    )
+
+
 def runtime_management_plan_profile(
     transition: DeploymentTransition,
     *,
@@ -160,9 +170,10 @@ def runtime_management_plan_profile(
         or _managed_selection_nodes(transition.current.graph, transition.desired.graph)
     ):
         return PlanDerivationProfile.MANAGEMENT_GRAPH_PAIR_V1
-    candidate = derive_activity_plan(
-        transition, profile=PlanDerivationProfile.MANAGED_UPDATE_V1,
-    )
+    profile = (PlanDerivationProfile.RETAINED_MANAGEMENT_INGRESS_V1
+        if _updates_authored_gateway(transition.current.graph, transition.desired.graph)
+        else PlanDerivationProfile.MANAGED_UPDATE_V1)
+    candidate = derive_activity_plan(transition, profile=profile)
     if (
         candidate.ready_for_execution
         and _managed_update_shape(
@@ -174,7 +185,7 @@ def runtime_management_plan_profile(
             transition, registered_products=registered_products,
         )
     ):
-        return PlanDerivationProfile.MANAGED_UPDATE_V1
+        return profile
     return None
 
 
@@ -241,6 +252,7 @@ def runtime_management_execution_is_unsupported(
     # This closed recorded profile cannot inherit legacy no-management/empty exemptions.
     # Revalidate its own compiler, never the fresh-preparation profile selector.
     if derivation_profile in (PlanDerivationProfile.RETAINED_IMAGE_INGRESS_V1,
+            PlanDerivationProfile.RETAINED_MANAGEMENT_INGRESS_V1,
             PlanDerivationProfile.RETAINED_IMAGE_DECLARED_CHECKS_V1,
             PlanDerivationProfile.RETAINED_CONFIGURATION_DECLARED_CHECKS_V1):
         if plan is None:
@@ -250,10 +262,15 @@ def runtime_management_execution_is_unsupported(
         if not validated_current.valid or not validated_desired.valid:
             return True
         transition = Deploy(validated_current, validated_desired)
+        if (derivation_profile is PlanDerivationProfile.RETAINED_MANAGEMENT_INGRESS_V1
+                and not _updates_authored_gateway(current, desired)):
+            return True
         canonical = derive_activity_plan(transition, profile=derivation_profile)
         if (type(transition) is not UpdateDeployment or not canonical.activities
                 or not canonical.ready_for_execution or plan != canonical):
             return True
+        if derivation_profile is PlanDerivationProfile.RETAINED_MANAGEMENT_INGRESS_V1:
+            return not _managed_update_shape(current, desired, registered_products=registered_products)
         if derivation_profile is PlanDerivationProfile.RETAINED_CONFIGURATION_DECLARED_CHECKS_V1:
             return not _registered_configuration_successor(current, desired, plan, registered_products)
         return not _registered_retained_image_shape(current, desired, registered_products,

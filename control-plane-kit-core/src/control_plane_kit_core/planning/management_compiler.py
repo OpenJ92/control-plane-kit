@@ -895,6 +895,15 @@ def _compile_retained_reconciliation(current, desired, diff, node_id, *, declare
             or connected.activity_id not in {value.predecessor for value in path.dependencies}):
         return _review_blocked(base, diff)
 
+    return _through_management_ingress(base, local, connected, path, before=reconcile.activity_id)
+
+
+def _through_management_ingress(base, local, connected, path, *, before=None):
+    """Move the local check's prerequisites to connectivity, then prove the new route.
+
+    An unchanged gateway can be checked before replacing a member. A changed
+    gateway must already be installed, so its consumers wait for that proof.
+    """
     local_parents = {value.predecessor for value in local.dependencies}
     ingress = _observation_activity(
         ObserveManagementBootstrap(local.operation.target, ManagementBootstrapStage.GATEWAY_INGRESS_READY),
@@ -913,11 +922,78 @@ def _compile_retained_reconciliation(current, desired, diff, node_id, *, declare
             parents.update(local_parents)
         else:
             parents = {ingress.activity_id if value == local.activity_id else value for value in parents}
-        if activity.activity_id == reconcile.activity_id:
+        if activity.activity_id == before or (
+                before is None and isinstance(activity.operation, ObserveNodeHealth)
+                and activity.operation.target == local.operation.target):
             parents.add(ingress.activity_id)
         finished.append(replace(activity, dependencies=tuple(ActivityDependency(value) for value in sorted(parents))))
     # Existing DAG validation refuses cycles; this interpretation never repairs one.
     return ActivityPlan(tuple(finished))
+
+
+def compile_retained_management_ingress_activity_plan(
+    current: ValidatedGraph, desired: ValidatedGraph,
+) -> ActivityPlan:
+    """Qualify a gateway route update over its retained named management path.
+
+    Start with the closed update algebra. A change of transport cannot make
+    an unrecognized diff executable or reinterpret a saved local plan.
+    """
+    base = compile_managed_update_activity_plan(current, desired)
+    if not base.ready_for_execution or not base.activities:
+        return base
+    diff = diff_graphs(current, desired)
+    local_checks = tuple(
+        item for item in base.activities
+        if isinstance(item.operation, ObserveManagementBootstrap)
+        and item.operation.stage is ManagementBootstrapStage.GATEWAY_LOCAL_READY
+    )
+    if not local_checks:
+        return _review_blocked(base, diff)
+    result = base
+    for local in local_checks:
+        target = local.operation.target
+        runtime_id = target.runtime_id
+        try:
+            previous, old_gateway, old_connector, old_ingress, old_socket = _pin_path(
+                current, runtime_id, PlanGraphSide.BASE_GRAPH)
+            selected, gateway, connector, ingress, socket = _pin_path(
+                desired, runtime_id, PlanGraphSide.DESIRED_GRAPH)
+            # An advertised readiness socket alone does not grant a callable
+            # self-route when the graph explicitly selects management edges.
+            for graph, node, endpoint, route in (
+                (current, old_gateway, old_socket, old_ingress),
+                (desired, gateway, socket, ingress),
+            ):
+                if management_ingress_for_health_read(
+                    graph, node.node_id, endpoint, NodeHealthReadKind.READINESS,
+                ) != route:
+                    return _review_blocked(base, diff)
+            runtime = desired.graph.runtimes[runtime_id]
+            original = current.graph.runtimes[runtime_id]
+        except (KeyError, ValueError, AttributeError, TypeError):
+            return _review_blocked(base, diff)
+        if (target != selected or previous.relation_digest != selected.relation_digest
+                or replace(original, children=runtime.children) != runtime
+                or old_connector != connector or old_ingress != ingress
+                or replace(old_gateway, configuration_artifacts=gateway.configuration_artifacts) != gateway):
+            return _review_blocked(base, diff)
+        install = _matching_activity(result, ReconcileNode,
+            lambda op: op.target.node_id == gateway.node_id)
+        connected, path = (_matching_activity(result, ObserveManagementBootstrap,
+            lambda op, stage=stage: op.target == target and op.stage is stage)
+            for stage in (ManagementBootstrapStage.CONNECTOR_CONNECTED,
+                          ManagementBootstrapStage.AUTHENTICATED_MANAGEMENT_PATH))
+        if (install is None or connected is None or path is None
+                or install.activity_id not in {edge.predecessor for edge in local.dependencies}
+                or local.activity_id not in {edge.predecessor for edge in connected.dependencies}
+                or connected.activity_id not in {edge.predecessor for edge in path.dependencies}):
+            return _review_blocked(base, diff)
+        try:
+            result = _through_management_ingress(result, local, connected, path)
+        except InvalidActivityPlan:
+            return _review_blocked(base, diff)
+    return result
 
 
 def compile_managed_update_activity_plan(current: ValidatedGraph, desired: ValidatedGraph) -> ActivityPlan:

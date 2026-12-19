@@ -804,7 +804,9 @@ def _require_original_observation_plan(original, plan, *, request=None):
                         (original.workspace_id, original.request_id, plan.plan_id, plan.session_id)):
                 raise ValueError
         return plan.derivation_profile in (
-            PlanDerivationProfile.MANAGED_UPDATE_V1, PlanDerivationProfile.RETAINED_IMAGE_INGRESS_V1,
+            PlanDerivationProfile.MANAGED_UPDATE_V1,
+            PlanDerivationProfile.RETAINED_MANAGEMENT_INGRESS_V1,
+            PlanDerivationProfile.RETAINED_IMAGE_INGRESS_V1,
             PlanDerivationProfile.RETAINED_IMAGE_DECLARED_CHECKS_V1,
             PlanDerivationProfile.RETAINED_CONFIGURATION_DECLARED_CHECKS_V1)
     except (ValueError, TypeError, AttributeError, KeyError, RecursionError):
@@ -823,7 +825,9 @@ def _require_replaced_installation(plan, material, receipt):
         raise ValueError
     if type(material.configuration_predecessor) is FirstBindingPredecessor:
         if (plan.derivation_profile is not PlanDerivationProfile.MANAGED_UPDATE_V1
-                or receipt.prior_realization_fingerprint != material.configuration_predecessor.current_realization_fingerprint):
+                and plan.derivation_profile is not PlanDerivationProfile.RETAINED_MANAGEMENT_INGRESS_V1):
+            raise ValueError
+        if receipt.prior_realization_fingerprint != material.configuration_predecessor.current_realization_fingerprint:
             raise ValueError
     if plan.derivation_profile in (PlanDerivationProfile.RETAINED_IMAGE_DECLARED_CHECKS_V1,
             PlanDerivationProfile.RETAINED_CONFIGURATION_DECLARED_CHECKS_V1):

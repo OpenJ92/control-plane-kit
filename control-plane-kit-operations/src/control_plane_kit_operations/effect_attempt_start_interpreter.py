@@ -800,7 +800,7 @@ def _require_fresh_effect_receiver_permission(
     reconcile = type(intent.operation) is ReconcileNode
     image_required = plan.derivation_profile is PlanDerivationProfile.RETAINED_IMAGE_DECLARED_CHECKS_V1 and reconcile
     configuration_required = plan.derivation_profile is PlanDerivationProfile.RETAINED_CONFIGURATION_DECLARED_CHECKS_V1 and reconcile
-    if plan.derivation_profile is PlanDerivationProfile.MANAGED_UPDATE_V1 and reconcile:
+    if PlanDerivationProfile.is_managed_update(plan.derivation_profile) and reconcile:
         before = DEFAULT_GRAPH_CODEC.decode(base.graph_descriptor)
         after = DEFAULT_GRAPH_CODEC.decode(desired.graph_descriptor)
         configuration_required = before.management_edges != after.management_edges

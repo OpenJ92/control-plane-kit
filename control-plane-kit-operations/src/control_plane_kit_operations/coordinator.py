@@ -574,7 +574,7 @@ class ActivityRealizationContext:
                 installation = self.connector_installation
                 if (type(installation) is not CurrentConnectorInstallation
                         or self.plan_record.derivation_profile not in (
-                            PlanDerivationProfile.MANAGED_UPDATE_V1,
+                            *PlanDerivationProfile.managed_updates(),
                             PlanDerivationProfile.RETAINED_IMAGE_INGRESS_V1,
                             PlanDerivationProfile.RETAINED_IMAGE_DECLARED_CHECKS_V1,
                             PlanDerivationProfile.RETAINED_CONFIGURATION_DECLARED_CHECKS_V1)
@@ -1853,7 +1853,7 @@ class ExecutionCoordinator:
         """Join accepted provenance inside fresh admission, never across effects."""
         if realization.plan_record.derivation_profile not in (
                 PlanDerivationProfile.EXISTING_RUNTIME_BOOTSTRAP_V1,
-                PlanDerivationProfile.MANAGED_UPDATE_V1,
+                *PlanDerivationProfile.managed_updates(),
                 PlanDerivationProfile.RETAINED_IMAGE_INGRESS_V1,
                 PlanDerivationProfile.RETAINED_IMAGE_DECLARED_CHECKS_V1,
                 PlanDerivationProfile.RETAINED_CONFIGURATION_DECLARED_CHECKS_V1):
@@ -3624,7 +3624,7 @@ def _admit_managed_installation_result(context, request, result):
     if (
         type(context) is not ActivityRealizationContext
         or context.plan_record.derivation_profile
-        not in (PlanDerivationProfile.MANAGED_UPDATE_V1, PlanDerivationProfile.RETAINED_IMAGE_INGRESS_V1,
+        not in (*PlanDerivationProfile.managed_updates(), PlanDerivationProfile.RETAINED_IMAGE_INGRESS_V1,
             PlanDerivationProfile.RETAINED_IMAGE_DECLARED_CHECKS_V1,
             PlanDerivationProfile.RETAINED_CONFIGURATION_DECLARED_CHECKS_V1)
         or type(request.operation) is not ReconcileNode

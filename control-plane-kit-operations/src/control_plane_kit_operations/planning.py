@@ -777,7 +777,7 @@ class ActivityPlanningCommandService:
                 invalid_receiver = True
             if invalid_receiver:
                 raise ActivityPlanningError("receiver reference admission is unavailable")
-            first_binding = (profile is PlanDerivationProfile.MANAGED_UPDATE_V1
+            first_binding = (PlanDerivationProfile.is_managed_update(profile)
                 and plan.ready_for_execution and transition.current.graph.management_edges != transition.desired.graph.management_edges)
             if ((first_binding or profile in (PlanDerivationProfile.RETAINED_IMAGE_DECLARED_CHECKS_V1,
                     PlanDerivationProfile.RETAINED_CONFIGURATION_DECLARED_CHECKS_V1))
