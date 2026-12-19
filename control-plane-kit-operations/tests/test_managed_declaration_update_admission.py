@@ -324,6 +324,46 @@ class FirstReceiverAdmissionTests(unittest.TestCase):
         desired = with_routes(graph.update_node(instance(new)), (self_edge, target))
         return current, desired, tuple(p for p in products if p != base) + (old, new)
 
+    def test_retained_management_ingress_never_reinterprets_a_saved_local_plan(self):
+        current, desired, products = self.pair()
+        transition = self.transition(current, desired)
+        selected = runtime_management_plan_profile(transition, registered_products=products)
+        self.assertEqual(selected, "retained-management-ingress-v1")
+        previous = derive_activity_plan(transition, profile=PROFILE)
+        fresh = derive_activity_plan(transition, profile=selected)
+        self.assertNotEqual(fresh, previous)
+        for plan, profile, wrong in ((previous, PROFILE, selected), (fresh, selected, PROFILE)):
+            with self.subTest(profile=profile):
+                self.assertTrue(plan.ready_for_execution)
+                saved = encode_stored_activity_plan(plan, profile=profile)
+                loaded, recorded = decode_stored_activity_plan(saved)
+                self.assertIs(recorded, profile)
+                self.assertEqual(loaded, derive_activity_plan(transition, profile=recorded))
+                self.assertFalse(runtime_management_execution_is_unsupported(current, desired,
+                    loaded, registered_products=products, derivation_profile=recorded))
+                self.assertTrue(runtime_management_execution_is_unsupported(current, desired,
+                    loaded, registered_products=products, derivation_profile=wrong))
+                self.assertTrue(runtime_management_execution_is_unsupported(current, desired,
+                    loaded, registered_products=products[:-1], derivation_profile=recorded))
+
+    def test_retained_management_ingress_projects_the_saved_signed_targets(self):
+        from control_plane_kit_operations.runtime_management_targets import (
+            is_signed_management_health_operation, project_management_health_target,
+        )
+        current, desired, products = self.pair()
+        transition = self.transition(current, desired)
+        selected = runtime_management_plan_profile(transition, registered_products=products)
+        self.assertEqual(selected, "retained-management-ingress-v1")
+        plan = derive_activity_plan(transition, profile=selected)
+        loaded, _ = decode_stored_activity_plan(encode_stored_activity_plan(plan, profile=selected))
+        targets = [project_management_health_target(loaded, activity.activity_id, activity.operation,
+            transition.current, transition.desired) for activity in loaded.activities
+            if is_signed_management_health_operation(activity.operation)]
+        self.assertCountEqual([target.target_node_id for target in targets], ["gateway", "gateway", "api"])
+        for target in targets:
+            self.assertEqual(target.gateway_node_id, "gateway")
+            self.assertEqual(target.ingress.target.node_id, "gateway")
+
     def test_first_receiver_keeps_override_and_rechecks_the_recorded_plan(self):
         current, desired, products = self.pair()
         transition = self.transition(current, desired)
