@@ -44,6 +44,16 @@ route, and the signed observation must wait for the verified management path.
 Changing the selected check on the same socket is a distinct graph change
 that requires review. Edges confer no execution authority.
 
+`compile_retained_management_ingress_activity_plan(current, desired)` checks
+whether a gateway route update can use the same named management ingress.
+It checks both graphs for a stable runtime, gateway transit, connector and
+ingress. Where edges are explicit, the gateway must select its own readiness
+socket as a callable route. After installing the changed routes, the plan
+requires connector connectivity, authenticated traversal and gateway readiness
+before checking affected members. Independent prerequisites still apply.
+The original `compile_managed_update_activity_plan` keeps the local gateway
+check for plans derived under that contract.
+
 An instance can explicitly request process authority through
 `ProductInstanceConfiguration.runtime_authority_deliveries`. The tuple defaults
 to empty and compiles into the same named node; sibling nodes sharing its runtime

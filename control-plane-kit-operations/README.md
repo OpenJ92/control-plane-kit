@@ -22,6 +22,18 @@ and receipts written before measurement began have unknown cost.
 The package is pre-alpha. Its durable boundaries and tests are substantial, but
 recovery, fencing, and executable-program hardening remain active roadmap work.
 
+### Planning a change to gateway routes
+
+When an eligible update changes the configuration of a gateway with authored
+management edges, Operations selects `retained-management-ingress-v1` and
+asks Core to prove that the named management path survives. If that proof
+fails, the planner refuses the update. The caller cannot switch transports.
+
+A saved `managed-update-v1` plan still derives its original local check.
+Replaying a plan uses the recorded profile and compares the entire activity
+graph. Using a different route requires a fresh plan and approval. Both
+profiles require the same installation, registration and authority checks.
+
 ### Continuing a pending managed image or configuration replacement
 
 A workspace reader can request a handoff proposal for the original run, activity,
