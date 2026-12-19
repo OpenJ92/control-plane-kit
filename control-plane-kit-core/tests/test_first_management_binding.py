@@ -281,6 +281,25 @@ class FirstManagementBindingTests(unittest.TestCase):
         check, = (a for a in plan.activities if isinstance(a.operation, core.ObserveNodeHealth))
         self.assertIn(check.activity_id, planning.predecessors(plan, stop))
 
+    def test_retained_ingress_requires_a_callable_gateway_self_route(self):
+        current, desired = self.pair()
+        before = self.authored_wire(current)
+        del before["management_edges"]["retained-alias"]
+
+        def membership_only(wire):
+            graph = self.codec.decode(wire)
+            routes = self.fx.routes(graph)
+            graph = replace(graph, management_edges=tuple(
+                replace(edge, socket=None, check=None) if edge.member == "gateway" else edge
+                for edge in graph.management_edges))
+            return self.fx.with_routes(graph, replace(routes, targets=tuple(
+                route for route in routes.targets if route.target_id != "self")))
+
+        old = membership_only(before)
+        new = membership_only(self.authored_wire(desired))
+        self.assertTrue(self.fx.compile(old, new).ready_for_execution)
+        self.assertFalse(self.retained_ingress(old, new).ready_for_execution)
+
     def test_retained_ingress_refuses_other_authority_connector_or_ingress(self):
         from control_plane_kit_core.runtime_authority import RuntimeAuthorityReference
         current, desired = self.pair()
