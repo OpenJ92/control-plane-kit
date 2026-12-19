@@ -955,10 +955,20 @@ def compile_retained_management_ingress_activity_plan(
         target = local.operation.target
         runtime_id = target.runtime_id
         try:
-            previous, old_gateway, old_connector, old_ingress, _ = _pin_path(
+            previous, old_gateway, old_connector, old_ingress, old_socket = _pin_path(
                 current, runtime_id, PlanGraphSide.BASE_GRAPH)
-            selected, gateway, connector, ingress, _ = _pin_path(
+            selected, gateway, connector, ingress, socket = _pin_path(
                 desired, runtime_id, PlanGraphSide.DESIRED_GRAPH)
+            # An advertised readiness socket alone does not grant a callable
+            # self-route when the graph explicitly selects management edges.
+            for graph, node, endpoint, route in (
+                (current, old_gateway, old_socket, old_ingress),
+                (desired, gateway, socket, ingress),
+            ):
+                if management_ingress_for_health_read(
+                    graph, node.node_id, endpoint, NodeHealthReadKind.READINESS,
+                ) != route:
+                    return _review_blocked(base, diff)
             runtime = desired.graph.runtimes[runtime_id]
             original = current.graph.runtimes[runtime_id]
         except (KeyError, ValueError, AttributeError, TypeError):
