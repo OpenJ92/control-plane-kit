@@ -218,6 +218,83 @@ class FirstManagementBindingTests(unittest.TestCase):
         self.assertEqual(edge.subject.key, "retained-alias")
         self.assertTrue(self.fx.compile(explicit, authored).ready_for_execution)
 
+    def retained_ingress(self, current, desired):
+        pair = validate_graph(current), validate_graph(desired)
+        for graph in pair:
+            graph.require_valid()
+        compiler = getattr(core, "compile_retained_management_ingress_activity_plan", None)
+        self.assertTrue(callable(compiler), "missing retained management ingress compiler")
+        return compiler(*pair)
+
+    def assert_ingress_proof(self, current, desired, expected_members):
+        graph = self.retained_ingress(current, desired)
+        self.assertTrue(graph.ready_for_execution)
+        old = self.fx.compile(current, desired)
+        self.assertTrue(old.ready_for_execution)
+        stage = core.ManagementBootstrapStage
+        def stages(plan):
+            return {a.operation.stage: a for a in plan.activities
+                    if isinstance(a.operation, core.ObserveManagementBootstrap)}
+        self.assertIn(stage.GATEWAY_LOCAL_READY, stages(old))
+        by_stage = stages(graph)
+        self.assertEqual(set(by_stage), {stage.CONNECTOR_CONNECTED,
+            stage.AUTHENTICATED_MANAGEMENT_PATH, stage.GATEWAY_INGRESS_READY})
+        connected = by_stage[stage.CONNECTOR_CONNECTED]
+        path = by_stage[stage.AUTHENTICATED_MANAGEMENT_PATH]
+        ready = by_stage[stage.GATEWAY_INGRESS_READY]
+        self.assertEqual(ready.operation, replace(stages(old)[stage.GATEWAY_LOCAL_READY].operation,
+            stage=stage.GATEWAY_INGRESS_READY))
+        gateway, = (a for a in graph.activities if isinstance(a.operation, planning.ReconcileNode)
+                    and a.operation.target.node_id == "gateway")
+        for before, after in ((gateway, connected), (connected, path), (path, ready)):
+            self.assertIn(before.activity_id, planning.predecessors(graph, after))
+        health = {a.operation.node_id: a for a in graph.activities if isinstance(a.operation, core.ObserveNodeHealth)}
+        self.assertEqual(set(health), expected_members)
+        for item in health.values():
+            self.assertIn(ready.activity_id, planning.predecessors(graph, item))
+            self.assertEqual(item.operation.target, ready.operation.target)
+        for item in old.activities:
+            if item != stages(old)[stage.GATEWAY_LOCAL_READY]:
+                self.assertEqual(graph.activity(item.activity_id).operation, item.operation)
+        codec = planning.ActivityPlanDescriptorCodec()
+        self.assertEqual(codec.decode(codec.encode(graph)), graph)
+        self.assertEqual(self.fx.compile(current, desired), old)
+        return graph
+
+    def test_retained_ingress_proves_updated_routes_for_legacy_and_explicit_origins(self):
+        current, desired = self.pair()
+        wire = self.authored_wire(current)
+        del wire["management_edges"]["retained-alias"]
+        authored = self.codec.decode(self.authored_wire(desired))
+        for origin in (current, self.codec.decode(wire)):
+            with self.subTest(explicit=bool(origin.management_edges)):
+                plan = self.assert_ingress_proof(origin, authored, {"workload"})
+                installs = {a.operation.target.node_id: a for a in plan.activities
+                            if isinstance(a.operation, planning.ReconcileNode)}
+                self.assertIn(installs["workload"].activity_id, planning.predecessors(plan, installs["gateway"]))
+
+    def test_retained_ingress_orders_peer_checks_on_add_and_before_removal(self):
+        before, added, removed = planning.managed_update_graphs()
+        self.assert_ingress_proof(before, added, {"workload", "added-workload"})
+        plan = self.assert_ingress_proof(added, removed, {"workload"})
+        stop, = (a for a in plan.activities if isinstance(a.operation, planning.StopNode))
+        check, = (a for a in plan.activities if isinstance(a.operation, core.ObserveNodeHealth))
+        self.assertIn(check.activity_id, planning.predecessors(plan, stop))
+
+    def test_retained_ingress_refuses_other_authority_connector_or_ingress(self):
+        from control_plane_kit_core.runtime_authority import RuntimeAuthorityReference
+        current, desired = self.pair()
+        desired = self.codec.decode(self.authored_wire(desired))
+        ingress, = desired.public_ingresses
+        connector = desired.node(ingress.connector_node_id)
+        for changed in (
+            replace(desired, runtimes={"runtime": replace(desired.runtimes["runtime"],
+                authority_ref=RuntimeAuthorityReference("changed-authority"))}),
+            desired.update_node(replace(connector, metadata={**connector.metadata, "revision": "changed"})),
+            replace(desired, public_ingresses=(replace(ingress, hostname="other.example.invalid"),)),
+        ):
+            self.assertFalse(self.retained_ingress(current, changed).ready_for_execution)
+
     def test_whole_teardown_preserves_the_complete_resource_plan_for_explicit_edges(self):
         from control_plane_kit_core.topology import RemovedChange, StructuralField, diff_graphs
 
