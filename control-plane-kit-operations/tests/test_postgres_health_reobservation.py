@@ -35,6 +35,24 @@ class _HealthReobservationFixture(_OrdinaryHandoffContinuationFixture):
         return command, receipt
 
 class PostgresHealthReobservationTests(_HealthReobservationFixture, unittest.TestCase):
+    def test_renewal_identifies_only_the_linked_first_attempt_after_the_new_success(self):
+        from control_plane_kit_operations.advancement import _require_recorded_health_reobservations
+        command, receipt = self.approved_command()
+        previous = self.historical()[0]
+        adapter = _DeclaredSampleAdapter(self.sample_support()[0], persist_verdict=True)
+        asyncio.run(self.coordinator(adapter).reobserve_health(command, authorization_id=receipt["authorization_id"]))
+        with self.unit_of_work() as uow:
+            stores = uow.stores
+            run = stores.execution.get_run(self.run_id)
+            plan = stores.activity_history.get_plan(run.plan_id)
+            events = stores.execution.events_for_run(self.run_id)
+            proved = _require_recorded_health_reobservations(stores, plan.plan, run, events)
+            self.assertEqual(proved, frozenset((previous.state.identity,)))
+            self.assertEqual(stores.effect_attempts.get(previous.state.identity), previous)
+            # This fixture seeds earlier successes without outcome rows. A valid
+            # observation does not supply those other activities' missing proof.
+            self.assertFalse(stores.execution.effects_settled_for_lease_renewal(self.run_id))
+
     def test_successor_observes_under_its_own_identity_without_rewriting_prior_history(self):
         command, receipt = self.approved_command()
         previous = self.historical()[0]
