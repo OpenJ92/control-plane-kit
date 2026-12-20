@@ -183,6 +183,31 @@ class PostgresCoordinatorPermissionTests(
         self.assertEqual(adapter.runtime_calls, [])
         self.assertEqual(self.attempt_snapshot(), before)
 
+    def test_ordinary_uncertainty_cannot_supply_a_signed_health_reason(self):
+        from control_plane_kit_core.runtime_effects import RuntimeEffectFailure, RuntimeEffectResult
+        from control_plane_kit_operations.postgres.run_graph_read import _outcome_summary
+        owner, adapter, command = self.composition()
+
+        def returned(context, request):
+            return RuntimeEffectResult.uncertain(request.effect_id, RuntimeEffectFailure(
+                "runtime.provider-result-unknown", "private-canary",
+                {"boundary": "managed-health", "reason": "return-outside-grant"}))
+
+        adapter.results.append(returned)
+        result = asyncio.run(owner.execute_managed(command))
+        self.assertEqual(result.status.value, "uncertain")
+        with self.unit_of_work() as uow:
+            attempt = uow.stores.effect_attempts.get(self.start_command().transition.identity)
+            event = attempt.latest_transition_event.event_id
+            retained = uow.stores.effect_outcomes.get(attempt.state.identity, event)
+            plan = uow.stores.activity_history.get_plan(result.run.plan_id)
+            operation = plan.plan.activity(ActivityId(attempt.state.identity.activity_id)).operation
+        self.assertEqual(retained.outcome.result.failure.details["reason"], "return-outside-grant")
+        summary = _outcome_summary(retained, event, operation)
+        self.assertEqual(summary["status"], "uncertain")
+        self.assertNotIn("health_reason", summary)
+        self.assertNotIn("private-canary", str(summary))
+
     def test_already_admitted_result_can_finish_after_current_revocation(self):
         owner, adapter, command = self.composition()
         from control_plane_kit_core.runtime_effects import RuntimeEffectResult
