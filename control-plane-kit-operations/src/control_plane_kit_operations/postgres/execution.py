@@ -390,13 +390,14 @@ class PostgresExecutionStore:
         _require_invocation_owners(self, record)
         return record
 
-    def prepared_handoff_command(self, workspace_id, run_id, activity_id, attempt, dispatch_id):
+    def prepared_handoff_command(self, workspace_id, run_id, activity_id, attempt, dispatch_id, *, health=False):
         """Resolve the immutable parent lock key without adopting a caller-selected key."""
         row = self._connection.execute(
             "SELECT command_key, kind FROM cpk_execution_command_invocations WHERE invocation_id=%s "
             "AND workspace_id=%s AND run_id=%s AND activity_id=%s AND attempt=%s "
-            "AND kind IN ('prepared-runtime-dispatch', 'ordinary-verification-acquisition')",
-            (dispatch_id, workspace_id, run_id, activity_id, attempt),
+            "AND kind IN (%s, 'ordinary-verification-acquisition')",
+            (dispatch_id, workspace_id, run_id, activity_id, attempt,
+             "signed-health-transport" if health else "prepared-runtime-dispatch"),
         ).fetchone()
         return None if row is None else (row[0], ExecutionInvocationKind(row[1]))
 
