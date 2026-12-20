@@ -9,6 +9,7 @@ from control_plane_kit_operations.competing_execution_retirement import load_pub
 from control_plane_kit_operations.effect_attempts import EffectAttemptEventEvidence
 from control_plane_kit_operations.execution_invocations import ExecutionInvocationConflict, ExecutionInvocationKind
 from control_plane_kit_operations.records import execution_command_public_id
+from control_plane_kit_operations.runtime_management_targets import is_signed_management_health_operation
 from control_plane_kit_operations.lifecycle import RunLifecycleError
 from control_plane_kit_operations.receiver_execution_scopes import MAX_EFFECT_ROWS, ReceiverScopeCapacity
 from control_plane_kit_operations.read_services.run_graph import RunGraphReadError, _PublicationClosure, project_run_graph
@@ -109,7 +110,8 @@ class RunGraphSnapshot:
 def _outcome_summary(direct, event_id, operation):
     summary = dict(status=direct.attempt.state.status.value, profile=direct.outcome.profile.value,
                    event_id=event_id)
-    if direct.attempt.state.status is EffectAttemptStatus.UNCERTAIN:
+    if (direct.attempt.state.status is EffectAttemptStatus.UNCERTAIN
+            and is_signed_management_health_operation(operation)):
         # Only the two closed operational reasons may leave the evidence store.
         failure = getattr(getattr(direct.outcome, "result", None), "failure", None)
         if (failure is not None and failure.code == "runtime.provider-result-unknown"
