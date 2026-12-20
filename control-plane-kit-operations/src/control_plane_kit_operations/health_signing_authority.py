@@ -17,7 +17,10 @@ from control_plane_kit_core.receiver_health_reads import verify_workload_receive
 from control_plane_kit_core.receiver_health_transit import verify_gateway_receiver_health_read_transit_grant
 from control_plane_kit_core.operations import EffectAttemptFence, EffectAttemptIdentity, EffectAttemptStatus, RunId
 from control_plane_kit_core.operations.lifecycle import ActivityEventKind, ActivityRunStatus, ExecutionRequestStatus
-from control_plane_kit_core.planning import ActivityId, PlanGraphSide
+from control_plane_kit_core.planning import (
+    ActivityId, ManagementBootstrapStage, ObserveManagementBootstrap, PlanGraphSide,
+)
+from control_plane_kit_core.node_health_read_results import NodeHealthReadOutcome
 from control_plane_kit_core.policies import ApprovalPolicy, PolicyScope
 from control_plane_kit_core.identity import TrustedCommandContext
 from control_plane_kit_core.runtime_effect_observation import runtime_effect_intent_fingerprint
@@ -443,29 +446,29 @@ class HealthSigningAuthorityReloadService:
         """Verify completed dispatch evidence without returning signing authority."""
         prepared = self._prepare_in_unit_of_work(unit_of_work, command, run_prefix=run_prefix)
         preparation = prepared.preparation
-        if transport is not None:
-            stores = unit_of_work.stores
-            _require_execution_binding(stores, EffectCommandContext(command.context, transport.command),
+        stores = unit_of_work.stores
+        marker = stores.execution.original_final_invocation(command.identity,
+            original_event_id=preparation.original_event_id,
+            request_fingerprint=preparation.request_fingerprint,
+            kind=ExecutionInvocationKind.SIGNED_HEALTH_TRANSPORT)
+        if marker != transport:
+            raise ExecutionInvocationConflict()
+        if marker is not None:
+            _require_execution_binding(stores, EffectCommandContext(command.context, marker.command),
                 run_prefix.runs.request, run_prefix.runs.requested_run, command.authority, command.fence)
-            marker = stores.execution.original_final_invocation(command.identity,
-                original_event_id=preparation.original_event_id,
-                request_fingerprint=preparation.request_fingerprint,
-                kind=ExecutionInvocationKind.SIGNED_HEALTH_TRANSPORT)
-            if (marker != transport or marker.workspace_id != preparation.workspace_id
+            if (marker.workspace_id != preparation.workspace_id
                     or marker.target_fingerprint != signed_health_invocation_target_fingerprint(preparation)
-                    or marker.disposition is not ExecutionInvocationDisposition.ADMITTED
-                    or marker.completed_at is None):
+                    or marker.disposition is not ExecutionInvocationDisposition.ADMITTED):
                 raise ExecutionInvocationConflict()
             if result.kind is not EffectResultKind.UNCERTAIN:
-                if not _timely_health_return(marker, preparation):
-                    raise ExecutionInvocationConflict(marker.invocation_id)
-                # The transport disposition is not a verdict. Require the live
-                # result to match the saved request and receiver declaration.
-                ReceiverHealthReadResultCodec(preparation.request, prepared.declaration).decode(
-                    dict(result.evidence["health"]))
+                _require_health_verdict(prepared, marker, result)
         keys, _, observation, now = self._current_checks(unit_of_work, prepared)
-        if transport is not None:
-            if _instant(marker.completed_at) > _instant(observation.observed_at):
+        if marker is not None:
+            # Cancellation can leave an admitted transport pending. Only an
+            # uncertain outcome can accompany it, without claiming a return.
+            decision = _instant(marker.decision_at)
+            completion = _instant(marker.completed_at) if marker.completed_at else decision
+            if not decision <= completion <= _instant(observation.observed_at):
                 raise ExecutionInvocationConflict(marker.invocation_id)
             now = _epoch(marker.decision_at)
         _verify_grants(prepared, keys, now)
@@ -482,8 +485,7 @@ class HealthSigningAuthorityReloadService:
         _require(stores.effect_attempt_intents.get(command.identity) == prepared.evidence
             and stores.health_effect_preparations.get(command.identity) == preparation
             and stores.activity_history.get_plan_for_share(request.identity.plan_id) == plan)
-        selected, target, declaration, gateway, graphs = (
-            prepared.selected, prepared.target, prepared.declaration, prepared.gateway, prepared.graphs)
+        selected, graphs = prepared.selected, prepared.graphs
         keys = []
         for name, purpose, _ in _FAMILIES:
             key = stores.delegation_signing_keys.require_unambiguous_active(preparation.workspace_id, purpose)
@@ -515,6 +517,28 @@ def _instant(value):
 
 def _epoch(value):
     return (_instant(value) - datetime(1970, 1, 1, tzinfo=timezone.utc)) // timedelta(seconds=1)
+
+
+def _health_succeeded(operation, outcome):
+    # An authenticated-path probe establishes reachability even if the node is unhealthy.
+    return ((type(operation) is ObserveManagementBootstrap
+             and operation.stage is ManagementBootstrapStage.AUTHENTICATED_MANAGEMENT_PATH)
+            or outcome is NodeHealthReadOutcome.HEALTHY)
+
+
+def _require_health_verdict(prepared, marker, result):
+    if (result.kind not in (EffectResultKind.SUCCEEDED, EffectResultKind.FAILED)
+            or not _timely_health_return(marker, prepared.preparation)):
+        raise ExecutionInvocationConflict(marker.invocation_id)
+    success = result.kind is EffectResultKind.SUCCEEDED
+    try:
+        evidence = result.evidence if success else result.failure.details
+        reply = ReceiverHealthReadResultCodec(prepared.preparation.request, prepared.declaration).decode(
+            dict(evidence["health"]))
+    except (AttributeError, KeyError, TypeError, ValueError):
+        raise ExecutionInvocationConflict(marker.invocation_id) from None
+    if success != _health_succeeded(prepared.selected.operation, reply.outcome):
+        raise ExecutionInvocationConflict(marker.invocation_id)
 
 
 def _timely_health_return(marker, preparation):

@@ -31,7 +31,6 @@ from control_plane_kit_core.planning import (
     ActivityPlan,
     AddSocketConnection,
     AllocatePublicIngress,
-    ManagementBootstrapStage,
     ObserveManagementBootstrap,
     ObserveNodeHealth,
     PlannedActivity,
@@ -138,7 +137,6 @@ from control_plane_kit_operations.effect_outcome_evidence import (
     effect_outcome_failure,
     effect_outcome_transition,
 )
-from control_plane_kit_core.node_health_read_results import NodeHealthReadOutcome
 from control_plane_kit_core.receiver_health_read_results import ReceiverHealthReadResult
 from control_plane_kit_operations.health_effect_attempt_start import StartHealthEffectAttempt
 from control_plane_kit_operations.execution_invocation_service import (
@@ -160,7 +158,7 @@ from control_plane_kit_operations.prepared_runtime_invocations import (
 from control_plane_kit_operations.runtime_secret_uses import required_prepared_runtime_secret_uses
 from control_plane_kit_operations.health_signing_authority import (
     HealthSigningAuthorityPair, HealthSigningAuthorityReloadService, ReloadHealthSigningAuthority,
-    _timely_health_return,
+    _health_succeeded, _timely_health_return,
 )
 from control_plane_kit_operations.runtime_management_targets import is_native_connection_operation
 from control_plane_kit_operations.execution_leases import ExecutionLeaseFence
@@ -1731,9 +1729,7 @@ class ExecutionCoordinator:
                 observed.__post_init__()
                 if observed.request != authority.preparation.request:
                     raise ValueError("signed health correlation mismatch")
-                path = (type(activity.operation) is ObserveManagementBootstrap
-                    and activity.operation.stage is ManagementBootstrapStage.AUTHENTICATED_MANAGEMENT_PATH)
-                if path or observed.outcome is NodeHealthReadOutcome.HEALTHY:
+                if _health_succeeded(activity.operation, observed.outcome):
                     result = RuntimeEffectResult.succeeded(request.effect_id,
                         evidence={"health": observed.descriptor()})
                 else:
@@ -1759,7 +1755,7 @@ class ExecutionCoordinator:
                     raise ExecutionInvocationPlanned(final.invocation_id)
                 if final.disposition is ExecutionInvocationDisposition.DENIED:
                     raise ExecutionInvocationDenied(final.invocation_id)
-                if final.outcome is ExecutionInvocationOutcome.PENDING:
+                if cancelled is None and final.outcome is ExecutionInvocationOutcome.PENDING:
                     raise ExecutionInvocationConflict(final.invocation_id)
                 if not _timely_health_return(final, preparation):
                     result = _uncertain_runtime_result(request, boundary="managed-health",
