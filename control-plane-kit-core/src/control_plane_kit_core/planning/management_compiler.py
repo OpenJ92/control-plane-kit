@@ -1204,10 +1204,14 @@ def compile_graph_activity_plan(current: ValidatedGraph, desired: ValidatedGraph
     diff = diff_graphs(current, desired)
     before, after = current.graph, desired.graph
     if (before.management_edges and after == DeploymentGraph(after.name)
-            and all(resource.lifecycle == OWNED_EPHEMERAL
-                    for resource in (*before.runtimes.values(), *before.nodes.values()))
+            and all(runtime.lifecycle == OWNED_EPHEMERAL for runtime in before.runtimes.values())
+            and all(node.lifecycle.ownership is ResourceOwnership.OWNED
+                    and node.lifecycle.compute is ResourcePersistence.EPHEMERAL
+                    and all(data.persistence is ResourcePersistence.RETAINED for data in node.lifecycle.data)
+                    for node in before.nodes.values())
             and all(ingress.lifecycle is PublicIngressLifecycle.EPHEMERAL for ingress in before.public_ingresses)):
-        # Both endpoints and their gateway routes retire with the owned runtime.
+        # Both endpoints and their routes retire with the owned runtime.
+        # Node data outlives the compute. No data removal is implied by an edge.
         # Only the structural compiler input changes. Keep the full graph pair
         # for identity, observation and replay, and all resource dependencies.
         diff = replace(diff, changes=tuple(change for change in diff.changes

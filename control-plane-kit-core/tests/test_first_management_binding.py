@@ -343,8 +343,38 @@ class FirstManagementBindingTests(unittest.TestCase):
                 self.assertEqual(plan, expected)
                 self.assertEqual(self.codec.encode(current.graph), wire)
 
-    def test_teardown_cannot_consume_edges_if_any_resource_is_retained(self):
-        from control_plane_kit_core.lifecycle import ResourceLifecycle, ResourceOwnership, ResourcePersistence
+    def test_whole_teardown_preserves_retained_data_and_removes_only_compute_and_ingress(self):
+        from control_plane_kit_core.lifecycle import ResourceLifecycle
+        from control_plane_kit_core.planning import (
+            RemoveNodeResource, RemovePublicIngress, RemoveRuntimeResource, StopNode, StopRuntime,
+        )
+        from control_plane_kit_core.topology import RemovedChange, StructuralField, diff_graphs
+
+        _, legacy = self.pair()
+        empty = validate_graph(planning.empty())
+        for name in ("peer", "other"):
+            legacy = legacy.update_node(replace(legacy.node(name),
+                lifecycle=ResourceLifecycle.owned_with_retained_data(name + "-records")))
+            wire = self.authored_wire(legacy)
+            current = validate_graph(self.codec.decode(wire))
+            current.require_valid()
+            expected = core.compile_graph_activity_plan(validate_graph(legacy), empty)
+            self.assertTrue(expected.ready_for_execution)
+            plan = core.compile_graph_activity_plan(current, empty)
+            with self.subTest(added=name):
+                self.assertTrue(plan.ready_for_execution)
+                self.assertEqual(plan, expected)
+                self.assertEqual({a.operation.target.node_id for a in plan.activities
+                    if isinstance(a.operation, RemoveNodeResource)}, set(legacy.nodes))
+                self.assertEqual({type(a.operation) for a in plan.activities},
+                    {StopNode, RemoveNodeResource, RemovePublicIngress, StopRuntime, RemoveRuntimeResource})
+                self.assertEqual(self.codec.encode(current.graph), wire)
+                self.assertEqual({c.subject.key for c in diff_graphs(current, empty).changes
+                    if isinstance(c, RemovedChange) and getattr(c.subject, "field", None)
+                    is StructuralField.MANAGEMENT_EDGE}, set(wire["management_edges"]))
+
+    def test_teardown_refuses_retained_compute_foreign_resources_and_unsupported_data(self):
+        from control_plane_kit_core.lifecycle import DataResourceSpec, ResourceLifecycle, ResourceOwnership, ResourcePersistence
         from control_plane_kit_core.public_ingress import PublicIngressLifecycle
 
         _, graph = self.pair()
@@ -356,8 +386,12 @@ class FirstManagementBindingTests(unittest.TestCase):
             "runtime": replace(current, runtimes={"runtime": replace(runtime, lifecycle=retained)}),
             "gateway": current.update_node(replace(current.node("gateway"), lifecycle=ResourceLifecycle.external())),
             "member": current.update_node(replace(current.node("workload"), lifecycle=retained)),
-            "data": current.update_node(replace(current.node("peer"),
-                lifecycle=ResourceLifecycle.owned_with_retained_data("state"))),
+            "attached": current.update_node(replace(current.node("peer"), lifecycle=ResourceLifecycle.attached())),
+            "runtime-data": replace(current, runtimes={"runtime": replace(runtime,
+                lifecycle=ResourceLifecycle.owned_with_retained_data("state"))}),
+            "mixed-data": current.update_node(replace(current.node("peer"),
+                lifecycle=ResourceLifecycle(ResourceOwnership.OWNED, ResourcePersistence.EPHEMERAL,
+                    (DataResourceSpec("records"), DataResourceSpec("cache", ResourcePersistence.EPHEMERAL))))),
             "ingress": replace(current, public_ingresses=(replace(ingress, lifecycle=PublicIngressLifecycle.EXTERNAL),)),
         }
         for reason, before in cases.items():

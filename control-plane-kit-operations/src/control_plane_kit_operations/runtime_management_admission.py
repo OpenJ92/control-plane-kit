@@ -316,7 +316,8 @@ def runtime_management_execution_is_unsupported(
         # Creation consumes Desired, teardown consumes Current. Membership-only
         # nodes still require products even though they expose no callable route.
         selected = desired if type(transition) is InitialDeployment else current
-        if not _explicit_lifecycle_products_match(selected, registered_products):
+        if not _explicit_lifecycle_products_match(selected, registered_products,
+                teardown=type(transition) is TeardownDeployment):
             return True
         canonical_plan = derive_activity_plan(transition, profile=derivation_profile)
         return (
@@ -838,7 +839,7 @@ def _gateway_artifact_change_is_exact(before, after) -> bool:
     )
 
 
-def _explicit_lifecycle_products_match(graph, registered_products):
+def _explicit_lifecycle_products_match(graph, registered_products, *, teardown=False):
     """Instance content may vary. Product retention and image pins may not."""
     if not graph.management_edges:
         return True
@@ -848,6 +849,12 @@ def _explicit_lifecycle_products_match(graph, registered_products):
             return False
         declared = product.descriptor_document.product
         if node.lifecycle != declared.runtime_contract.lifecycle:
+            return False
+        # A retention declaration alone does not move writes out of the
+        # container. Require the pinned contract to bind every retained ID.
+        if (teardown and node.lifecycle.data
+                and {mount.resource_id for mount in declared.runtime_contract.retained_data_mounts}
+                    != {resource.resource_id for resource in node.lifecycle.data}):
             return False
         image = declared.image.execution_reference
         if node.metadata.get("oci_image", image) != image:
