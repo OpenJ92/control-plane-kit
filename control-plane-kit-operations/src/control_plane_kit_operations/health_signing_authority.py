@@ -359,7 +359,7 @@ class _PreparedHealthSigning:
 
 
 class HealthSigningAuthorityReloadService:
-    """Check a saved first health attempt at one locked database observation."""
+    """Check an original health attempt or its approved successor under lock."""
 
     def __init__(self, unit_of_work_factory: Callable[[], Any], *,
             health_receiver_decoders: HealthReceiverDecoders = HealthReceiverDecoders(())) -> None:

@@ -905,6 +905,34 @@ class PostgresCoordinatorHealthInvocationTests(_CoordinatorManagementPermissionF
                          [(1, "started", self.member.subject_id), (2, "succeeded", self.successor.subject_id)])
         self.assertEqual(len([i for i in graph["invocations"] if i["attempt"] == 2]), 3)
 
+    async def test_signed_reobservation_reload_requires_the_matching_approval(self):
+        from control_plane_kit_operations.postgres.activity_history import PostgresActivityHistoryStore
+        from control_plane_kit_operations.prepared_replacement_handoff import HandoffIneligible
+
+        owner, original, marker = await self.signed_return()
+        command, aid = self.approve_signed(original, marker)
+        service = owner._health_signing_authority
+        with mock.patch.object(service, "execute", side_effect=InterruptedError) as reload_call, \
+                self.assertRaises(InterruptedError):
+            await owner.reobserve_health(command, authorization_id=aid)
+        reload_command, = reload_call.call_args.args
+        self.assertEqual(reload_command.identity.attempt, 2)
+
+        def snapshot():
+            with self.unit_of_work() as uow:
+                execution = uow.stores.execution
+                return (execution.get_request(self.request_id), execution.events_for_run(self.run_id),
+                        uow.stores.effect_attempts.get(reload_command.identity))
+
+        before = snapshot()
+        with mock.patch.object(PostgresActivityHistoryStore, "prepared_handoff_action", return_value=None) as approval:
+            with self.assertRaisesRegex(HandoffIneligible, "signed approval evidence changed"):
+                service.execute(reload_command)
+        approval.assert_called_once_with(aid)
+        self.assertEqual(snapshot(), before)
+        self.assertEqual(len(self.health.preparation_calls), 2)
+        self.assertEqual(len(self.health.final_calls), 1)
+
     async def test_signed_reobservation_revocation_before_transport_denies_the_send(self):
         owner, original, marker = await self.signed_return()
         command, aid = self.approve_signed(original, marker)

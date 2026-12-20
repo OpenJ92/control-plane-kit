@@ -32,10 +32,10 @@ from control_plane_kit_operations.delegation_signing_keys import (
 )
 from control_plane_kit_operations._health_receiver_trust import require_health_receiver_coverage
 from control_plane_kit_operations.effect_attempt_start import (
-    EffectAttemptStartConflict, EffectAttemptStartDenied,
+    EffectAttemptStartConflict, EffectAttemptStartDenied, HealthReobservationStart,
 )
 from control_plane_kit_operations.health_effect_attempt_start import (
-    HealthEffectAttemptStartResult, StartHealthEffectAttempt,
+    HealthEffectAttemptStartResult, StartHealthEffectAttempt, _valid_health_command,
 )
 from control_plane_kit_operations.health_effect_preparations import (
     HealthEffectPreparationCodec, HealthEffectPreparationRecord, ReceiverHealthEffectPreparationRecord,
@@ -113,8 +113,6 @@ def health_replay(stores: Any, attempt: Any, command: StartHealthEffectAttempt |
 
 def admit_health_start(stores: Any, command: StartHealthEffectAttempt,
         request: Any, plan: Any, event_kind: ActivityEventKind, receiver_decoders) -> _HealthAdmission:
-    from .effect_attempt_start import HealthReobservationStart
-    from .health_effect_attempt_start import _valid_health_command
     successor = type(command.start) is HealthReobservationStart
     workspace = request.identity.workspace_id
     if (workspace != command.context.workspace_id

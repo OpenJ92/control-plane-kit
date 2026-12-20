@@ -325,7 +325,7 @@ class EffectAttemptCoordinatorContractTests(
         with self.assertRaises(InvalidOperationCommand):
             context.realization_context(activity, event)
 
-    def test_realization_rejects_observation_restart_for_signed_bootstrap_stages(self) -> None:
+    def test_realization_allows_signed_restart_only_for_authenticated_path(self) -> None:
         context = self.pinned_runtime_context()
         original = context.plan.activity(ActivityId("activity-a"))
         target = ManagementObservationTarget("docker", PlanGraphSide.DESIRED_GRAPH, "a" * 64, "b" * 64)
@@ -335,13 +335,16 @@ class EffectAttemptCoordinatorContractTests(
             activity_id=original.activity_id.value,
         )
         for stage in (ManagementBootstrapStage.AUTHENTICATED_MANAGEMENT_PATH,
-                ManagementBootstrapStage.GATEWAY_INGRESS_READY):
+                ManagementBootstrapStage.GATEWAY_LOCAL_READY, ManagementBootstrapStage.GATEWAY_INGRESS_READY):
             with self.subTest(stage=stage):
                 activity = replace(original, operation=ObserveManagementBootstrap(target, stage))
                 started = replace(event, kind=ActivityEventKind.STEP_STARTED)
                 self.assertEqual(context.realization_context(activity, started).intent_event, started)
-                with self.assertRaises(InvalidOperationCommand):
-                    context.realization_context(activity, event)
+                if stage is ManagementBootstrapStage.AUTHENTICATED_MANAGEMENT_PATH:
+                    self.assertEqual(context.realization_context(activity, event).intent_event, event)
+                else:
+                    with self.assertRaises(InvalidOperationCommand):
+                        context.realization_context(activity, event)
 
     def test_forward_coordinator_blocks_compensation_before_any_effect_authority(
         self,

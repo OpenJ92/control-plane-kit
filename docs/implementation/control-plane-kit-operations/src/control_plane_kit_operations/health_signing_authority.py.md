@@ -24,7 +24,7 @@ actor needs the four accepted health/key/secret scopes; the worker separately
 needs execution authority and the matching fence. A requester, approver or
 worker cannot replace the saved authorization actor.
 
-The query locks the request, request-scoped run, first attempt, latest request
+The query locks the request, request-scoped run, selected attempt, latest request
 run and plan. It independently validates the saved intent/original event, exact
 approval request/decision and risk tuple, both pinned projections and authored
 graph side. Accepted management projection derives the expected target,
@@ -40,11 +40,14 @@ refuses reload; it remains valid for ordinary first-start history replay, which
 never decodes current receiver trust. This check adds no product-revocation
 policy, schema, time observation or protected-material resolution.
 
-Currentness is owner-local: first-start admits attempt1, while the only inverse
-attempt creator locks and requires a SUCCEEDED source. Reload requires the
-locked original attempt still STARTED with unchanged transition/fence and its
-run RUNNING and latest for the request. A future different retry/dispatch owner
-would require revisiting that proof; this service adds no such owner.
+Reload requires a locked `STARTED` attempt with its original transition and
+matching worker fence. The run must be `RUNNING` and latest for its request.
+The command accepts attempt numbers 1 and 2. Attempt 1 requires a first start
+without a predecessor. Attempt 2 requires an observation restart for the
+authenticated management path. Operations checks the prior returned call,
+the matching approval, the successor worker, current rights and the target.
+An ordinary retry numbered 2 can have readable history without qualifying
+for this signing operation. Missing evidence yields no signing pair.
 
 Both exact health purposes use the existing shared key-purpose locks and the
 private six-row authorization/reference/provider query. The service compares

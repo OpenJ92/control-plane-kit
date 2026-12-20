@@ -14068,7 +14068,7 @@
       ],
       "migration_prerequisites": [],
       "module": "control_plane_kit_operations.health_signing_authority",
-      "motivation": "Owns the query-only current eligibility check and protected reference pair for a retained approved first health attempt.",
+      "motivation": "Checks eligibility and returns protected signing references for an original health attempt or its approved successor.",
       "movement": "remain",
       "optional_external_dependencies": [],
       "owner": "operation",

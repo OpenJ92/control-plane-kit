@@ -45,8 +45,12 @@ with the original intent. Correlation and authorization are reconstructed throug
 the pure existing owner helpers with empty actor scopes. These are historical
 identity checks, not active provider/reference/key admission or caller mapping.
 
-Original health STEP_STARTED ownership remains necessary after the attempt
-settles. Expiry, revocation, rotation and workspace advancement do not erase
+The original event identifies the kind of start even after settlement.
+Ordinary starts and retries retain `STEP_STARTED` at their recorded attempt
+numbers. A signed `STEP_OBSERVATION_RESTARTED` is limited to attempt 2 on
+the authenticated management path. The store verifies the event against the
+intent and attempt. The signing service separately checks approval before use.
+Expiry, revocation, rotation and workspace advancement do not erase
 historical evidence. Missing or corrupt retained owners refuse with bounded,
 detached errors. There is no reverse requirement that unrelated old attempts have
 health preparations, and no replay repair or second attempt state machine.
