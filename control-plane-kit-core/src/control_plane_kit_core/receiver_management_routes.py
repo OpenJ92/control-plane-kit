@@ -192,7 +192,7 @@ class ReceiverManagementRoutesCodec:
         raise failure
 
     def decode_bytes(self, raw: bytes) -> ReceiverManagementRoutes:
-        return _decode_receiver_bytes(self, ReceiverManagementRoutesCodec, raw, "gateway_target")
+        return _decode_receiver_bytes(self, ReceiverManagementRoutesCodec, raw, "gateway_target", _MAX_BYTES)
 
     def _decode_bytes(self, raw: bytes) -> ReceiverManagementRoutes:
         try:

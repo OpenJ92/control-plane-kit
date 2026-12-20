@@ -65,6 +65,37 @@ class ReceiverManagementRoutesTests(unittest.TestCase):
             self.codec.decode_bytes(raw)
             self.assertEqual(parse.call_count, 7)
 
+    def test_changed_route_and_overlapping_workspaces_do_not_share_decisions(self):
+        from contextvars import Context, copy_context
+        from unittest.mock import patch
+        from control_plane_kit_core.receiver_configuration import receiver_decode_scope
+        raw = self.raw()
+        value = self.codec.decode_bytes(raw)
+        workspace = value.gateway_target.workspace_id.value
+        changed = replace(value, targets=(value.targets[0],
+            replace(value.targets[1], origin="http://other-host:80")))
+        alternate = self.codec.encode_bytes(changed)
+
+        def other_workspace():
+            with receiver_decode_scope(workspace + "-other"):
+                for _ in range(2):
+                    self.assertEqual(self.codec.decode_bytes(raw), value)
+
+        with patch.object(self.codec, "decode", wraps=self.codec.decode) as parse:
+            with receiver_decode_scope(workspace):
+                self.assertEqual(self.codec.decode_bytes(raw), value)
+                Context().run(other_workspace)
+                self.assertEqual(self.codec.decode_bytes(alternate), changed)
+                self.assertEqual(self.codec.decode_bytes(raw), value)
+                self.assertEqual(parse.call_count, 4)
+                captured = copy_context()
+            self.assertEqual(captured.run(self.codec.decode_bytes, raw), value)
+            self.assertEqual(parse.call_count, 5)
+            with receiver_decode_scope(workspace, max_entries=0):
+                self.assertEqual(self.codec.decode_bytes(alternate), changed)
+                self.assertEqual(self.codec.decode_bytes(alternate), changed)
+            self.assertEqual(parse.call_count, 7)
+
     def test_receiver_decode_capacity_is_an_optimization_only(self):
         from unittest.mock import patch
         from control_plane_kit_core import receiver_configuration as config

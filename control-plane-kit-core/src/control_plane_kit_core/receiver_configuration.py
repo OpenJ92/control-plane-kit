@@ -90,9 +90,10 @@ def receiver_decode_scope(workspace_id: str, *, max_entries: int = 32, max_bytes
         _DECODES.reset(token)
 
 
-def _decode_receiver_bytes(codec, expected, raw, target_attribute):
+def _decode_receiver_bytes(codec, expected, raw, target_attribute, maximum):
     scope = _DECODES.get()
-    if scope is None or type(codec) is not expected or type(raw) is not bytes or not scope.max_entries:
+    if (scope is None or type(codec) is not expected or type(raw) is not bytes
+            or not 1 <= len(raw) <= maximum or not scope.max_entries):
         return codec._decode_bytes(raw)
     key = (expected, raw)
     if key in scope.entries:
@@ -134,7 +135,8 @@ class ReceiverNodeControlConfigurationCodec:
         return canonical_json_bytes(self.encode(configuration))
 
     def decode_bytes(self, raw: bytes) -> ReceiverNodeControlConfiguration:
-        return _decode_receiver_bytes(self, ReceiverNodeControlConfigurationCodec, raw, "target")
+        return _decode_receiver_bytes(self, ReceiverNodeControlConfigurationCodec,
+            raw, "target", MAX_WRAPPER_CONFIGURATION_BYTES)
 
     def _decode_bytes(self, raw: bytes) -> ReceiverNodeControlConfiguration:
         try:

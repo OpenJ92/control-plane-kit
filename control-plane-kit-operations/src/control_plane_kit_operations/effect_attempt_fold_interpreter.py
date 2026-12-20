@@ -21,6 +21,7 @@ from control_plane_kit_core.operations.lifecycle import (
 )
 from control_plane_kit_core.operations.execution import EffectResultKind
 from control_plane_kit_core.policies import PolicyScope
+from control_plane_kit_core.receiver_configuration import receiver_decode_scope
 from control_plane_kit_core.planning import (
     ActivityId,
     ReconcileNode,
@@ -268,6 +269,8 @@ def _execute_fold_once(
     identity = native.identity if native is not None else command.transition.identity
 
     with self._unit_of_work_factory() as unit_of_work, ExitStack() as evidence_contexts:
+        if health is not None:
+            evidence_contexts.enter_context(receiver_decode_scope(health.context.workspace_id))
         stores = unit_of_work.stores
         from .execution_invocation_service import _SIGNED_RECOVERY_PORTS
         health_handoff = type(handoff) in _SIGNED_RECOVERY_PORTS
