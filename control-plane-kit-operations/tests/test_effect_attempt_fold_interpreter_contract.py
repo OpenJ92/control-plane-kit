@@ -422,6 +422,7 @@ class EffectAttemptFoldInterpreterContractTests(
                 "control_plane_kit_core.operations",
                 "control_plane_kit_core.planning",
                 "control_plane_kit_core.policies",
+                "control_plane_kit_core.receiver_configuration",
                 "control_plane_kit_core.runtime_effect_observation",
                 "control_plane_kit_core.runtime_effects",
                 "control_plane_kit_core.topology",

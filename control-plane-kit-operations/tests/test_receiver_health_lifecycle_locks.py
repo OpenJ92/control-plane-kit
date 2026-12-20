@@ -105,7 +105,7 @@ class ReceiverHealthLifecycleLockTests(LifecycleLockFixture, ReceiverHealthExecu
         await self.prepare_health()
         preparation = self.start_service().execute_health(self.start_command).preparation
         command = self.health_fold(preparation)
-        original = HealthSigningAuthorityReloadService.in_unit_of_work
+        original = HealthSigningAuthorityReloadService.check_recording_in_unit_of_work
         before = self.durable_snapshot()
         class ProbeComplete(RuntimeError):
             pass
@@ -119,9 +119,9 @@ class ReceiverHealthLifecycleLockTests(LifecycleLockFixture, ReceiverHealthExecu
         for sql, arguments in changes:
             reached = []
             def changed(service, uow, reload, **prepared):
-                pair, observation = original(service, uow, reload, **prepared)
-                self.assertEqual(pair.preparation, preparation)
-                self.assertTrue(prepared, "fold must supply complete held-lock evidence")
+                checked, _ = original(service, uow, reload, **prepared)
+                self.assertEqual(checked, preparation)
+                self.assertIsNotNone(prepared.get("run_prefix"), "fold must supply complete held-lock evidence")
                 # Deliberate corruption under the caller transaction; every
                 # case exits by exception and rolls back to the exact premise.
                 self.assertEqual(uow.stores.connection.execute(sql, arguments).rowcount, 1)
@@ -134,7 +134,7 @@ class ReceiverHealthLifecycleLockTests(LifecycleLockFixture, ReceiverHealthExecu
                 reached.append(True)
                 raise ProbeComplete()
             with self.subTest(statement=sql), \
-                    mock.patch.object(HealthSigningAuthorityReloadService, "in_unit_of_work", changed):
+                    mock.patch.object(HealthSigningAuthorityReloadService, "check_recording_in_unit_of_work", changed):
                 with self.assertRaises(ProbeComplete):
                     self.fold(command)
             self.assertEqual(reached, [True])
@@ -143,24 +143,24 @@ class ReceiverHealthLifecycleLockTests(LifecycleLockFixture, ReceiverHealthExecu
     async def test_actual_fold_prefix_cannot_be_reused_after_its_transaction_ends(self):
         await self.prepare_health()
         preparation = self.start_service().execute_health(self.start_command).preparation
-        original = HealthSigningAuthorityReloadService.in_unit_of_work
+        original = HealthSigningAuthorityReloadService.check_recording_in_unit_of_work
         captured = []
         class CapturedBeforeFold(RuntimeError):
             pass
         def capture(service, uow, command, **prepared):
-            pair, _ = original(service, uow, command, **prepared)
-            self.assertEqual(pair.preparation, preparation)
+            checked, _ = original(service, uow, command, **prepared)
+            self.assertEqual(checked, preparation)
             captured.append((command, prepared))
             # Abort before the fold changes the attempt. A terminal attempt
             # would make refusal possible without checking prefix provenance.
             raise CapturedBeforeFold()
-        with mock.patch.object(HealthSigningAuthorityReloadService, "in_unit_of_work", capture):
+        with mock.patch.object(HealthSigningAuthorityReloadService, "check_recording_in_unit_of_work", capture):
             with self.assertRaises(CapturedBeforeFold):
                 self.fold(self.health_fold(preparation))
         self.assertEqual(len(captured), 1)
         self.assertEqual(self.reload_service().execute(self.reload_command()).preparation, preparation)
         command, prepared = captured[0]
-        self.assertTrue(prepared)
+        self.assertIsNotNone(prepared.get("run_prefix"))
         before = self.durable_snapshot()
         with self.unit_of_work() as uow:
             with self.forbid_current_health(), \
@@ -174,15 +174,15 @@ class ReceiverHealthLifecycleLockTests(LifecycleLockFixture, ReceiverHealthExecu
     async def test_actual_prefix_from_another_live_transaction_refuses_before_late_locks(self):
         await self.prepare_health()
         preparation = self.start_service().execute_health(self.start_command).preparation
-        original = HealthSigningAuthorityReloadService.in_unit_of_work
+        original = HealthSigningAuthorityReloadService.check_recording_in_unit_of_work
         reached = []
         before = self.durable_snapshot()
         class LivePrefixChecked(RuntimeError):
             pass
         def another_transaction(service, owner, command, **prepared):
-            pair, _ = original(service, owner, command, **prepared)
-            self.assertEqual(pair.preparation, preparation)
-            self.assertTrue(prepared)
+            checked, _ = original(service, owner, command, **prepared)
+            self.assertEqual(checked, preparation)
+            self.assertIsNotNone(prepared.get("run_prefix"))
             with self.unit_of_work() as foreign:
                 self.assertIsNot(owner, foreign)
                 with self.forbid_current_health(), \
@@ -195,7 +195,7 @@ class ReceiverHealthLifecycleLockTests(LifecycleLockFixture, ReceiverHealthExecu
                 self.assertEqual((lifecycle.call_count, request.call_count), (0, 0))
             reached.append(True)
             raise LivePrefixChecked()
-        with mock.patch.object(HealthSigningAuthorityReloadService, "in_unit_of_work", another_transaction):
+        with mock.patch.object(HealthSigningAuthorityReloadService, "check_recording_in_unit_of_work", another_transaction):
             with self.assertRaises(LivePrefixChecked):
                 self.fold(self.health_fold(preparation))
         self.assertEqual(reached, [True])
