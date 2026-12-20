@@ -36,6 +36,50 @@ class ReceiverManagementRoutesTests(unittest.TestCase):
         self.assertIsNone(caught.exception.__cause__)
         self.assertIsNone(caught.exception.__context__)
 
+    def test_scoped_routes_do_not_share_mutations_failures_or_other_workspaces(self):
+        from unittest.mock import patch
+        from control_plane_kit_core import receiver_configuration as config
+        scope = getattr(config, "receiver_decode_scope", None)
+        self.assertIsNotNone(scope)
+        raw = self.raw()
+        value = self.codec.decode_bytes(raw)
+        workspace = value.gateway_target.workspace_id.value
+        with patch.object(self.codec, "decode", wraps=self.codec.decode) as parse:
+            with scope(workspace):
+                first = self.codec.decode_bytes(raw)
+                object.__setattr__(first.targets[0], "origin", "invalid")
+                self.assertEqual(self.codec.decode_bytes(raw), value)
+                self.assertEqual(parse.call_count, 1)
+                with scope(workspace + "-other"):
+                    self.codec.decode_bytes(raw)
+                    self.codec.decode_bytes(raw)
+                self.assertEqual(parse.call_count, 3)
+                self.assertEqual(self.codec.decode_bytes(raw), value)
+                self.assertEqual(parse.call_count, 3)
+                for _ in range(2):
+                    self.refusal(lambda: self.codec.decode_bytes(b"{}"))
+                self.assertEqual(parse.call_count, 5)
+            with self.assertRaises(RuntimeError), scope(workspace):
+                self.codec.decode_bytes(raw)
+                raise RuntimeError("interrupt")
+            self.codec.decode_bytes(raw)
+            self.assertEqual(parse.call_count, 7)
+
+    def test_receiver_decode_capacity_is_an_optimization_only(self):
+        from unittest.mock import patch
+        from control_plane_kit_core import receiver_configuration as config
+        scope = getattr(config, "receiver_decode_scope", None)
+        self.assertIsNotNone(scope)
+        raw = self.raw()
+        value = self.codec.decode_bytes(raw)
+        workspace = value.gateway_target.workspace_id.value
+        for limits in (dict(max_entries=1), dict(max_bytes=len(raw))):
+            with scope(workspace, **limits), patch.object(self.codec, "decode", wraps=self.codec.decode) as parse:
+                for _ in range(2):
+                    self.assertEqual(self.codec.decode_bytes(raw), value)
+                    self.assertEqual(self.codec.decode_bytes(raw + b" "), value)
+                self.assertEqual(parse.call_count, 3)
+
     def test_frozen_v2_bytes_full_self_x_and_self_x_y_roundtrip(self):
         for name, count in (("a", 2), ("b", 3)):
             raw = self.raw(name)

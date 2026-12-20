@@ -205,6 +205,36 @@ class FirstManagementBindingTests(unittest.TestCase):
             self.assertIn(prior.activity_id, planning.predecessors(plan, later))
         self.assertEqual(self.codec.encode(current), legacy)
 
+    def test_repeat_graph_validation_decodes_each_public_configuration_once_in_scope(self):
+        from unittest.mock import patch
+        from control_plane_kit_core import receiver_configuration as config
+        from control_plane_kit_core.receiver_management_routes import ReceiverManagementRoutesCodec
+        _, desired = self.pair()
+        wire = self.authored_wire(desired)
+        expected = self.codec.decode(wire)
+        receiver = self.fx.wrapper_codec.decode_bytes(
+            desired.node("peer").configuration_artifacts[0].content.encode())
+        scope = getattr(config, "receiver_decode_scope", None)
+        self.assertIsNotNone(scope, "transaction-local receiver decoding is unavailable")
+        wrapper = config.ReceiverNodeControlConfigurationCodec
+        routes = ReceiverManagementRoutesCodec
+        with patch.object(wrapper, "decode", autospec=True, side_effect=wrapper.decode) as members, \
+             patch.object(routes, "decode", autospec=True, side_effect=routes.decode) as gateways:
+            with scope(receiver.target.workspace_id.value):
+                self.assertEqual(self.codec.decode(wire), expected)
+                self.assertEqual(self.codec.decode(wire), expected)
+                def valid_count(calls):
+                    return sum("targets" in args.args[1] for args in calls.call_args_list)
+                self.assertEqual((members.call_count, valid_count(gateways)), (4, 1))
+                # Cached parsing must not mask a changed selection on the same socket.
+                wire["management_edges"]["peer-alias"]["check"] = "liveness"
+                with self.assertRaises(ValueError):
+                    self.codec.decode(wire)
+                wire["management_edges"]["peer-alias"]["check"] = "readiness"
+            with scope(receiver.target.workspace_id.value):
+                self.assertEqual(self.codec.decode(wire), expected)
+                self.assertEqual((members.call_count, valid_count(gateways)), (8, 2))
+
     def test_explicit_predecessor_adds_only_one_edge_and_the_same_dependencies(self):
         from control_plane_kit_core.topology import AddedChange, StructuralField, diff_graphs
         current, desired = self.pair()
