@@ -1,7 +1,10 @@
 """Explicit successor wrapper configuration for a logical receiver target."""
 from __future__ import annotations
 
-from dataclasses import dataclass, replace
+from contextlib import contextmanager
+from contextvars import ContextVar
+from copy import deepcopy
+from dataclasses import dataclass, field, replace
 import json
 
 from control_plane_kit_core._node_control_public_wire import canonical_json_bytes
@@ -58,6 +61,50 @@ class ReceiverNodeControlConfiguration:
         raise failure
 
 
+@dataclass(slots=True)
+class _ReceiverDecodes:
+    workspace: str
+    max_entries: int
+    remaining_bytes: int
+    entries: dict[tuple[type, bytes], object] = field(default_factory=dict, repr=False)
+
+
+_DECODES: ContextVar[_ReceiverDecodes | None] = ContextVar("receiver_decodes", default=None)
+
+
+@contextmanager
+def receiver_decode_scope(workspace_id: str, *, max_entries: int = 32, max_bytes: int = 524288):
+    """Reuse successful public wire parses within one synchronous workspace transaction."""
+    if (type(workspace_id) is not str or not workspace_id
+            or type(max_entries) is not int or not 0 <= max_entries <= 32
+            or type(max_bytes) is not int or not 0 <= max_bytes <= 524288):
+        raise ValueError("invalid receiver decode scope")
+    scope = _ReceiverDecodes(workspace_id, max_entries, max_bytes)
+    token = _DECODES.set(scope)
+    try:
+        yield
+    finally:
+        # A copied context must not keep the transaction's documents alive.
+        scope.max_entries = 0
+        scope.entries.clear()
+        _DECODES.reset(token)
+
+
+def _decode_receiver_bytes(codec, expected, raw, target_attribute):
+    scope = _DECODES.get()
+    if scope is None or type(codec) is not expected or type(raw) is not bytes or not scope.max_entries:
+        return codec._decode_bytes(raw)
+    key = (expected, raw)
+    if key in scope.entries:
+        return deepcopy(scope.entries[key])
+    value = codec._decode_bytes(raw)
+    if (len(scope.entries) < scope.max_entries and len(raw) <= scope.remaining_bytes
+            and getattr(value, target_attribute).workspace_id.value == scope.workspace):
+        scope.entries[key] = deepcopy(value)
+        scope.remaining_bytes -= len(raw)
+    return value
+
+
 class ReceiverNodeControlConfigurationCodec:
     """Closed V2 decoding only; never fall back to the historical profile."""
 
@@ -87,6 +134,9 @@ class ReceiverNodeControlConfigurationCodec:
         return canonical_json_bytes(self.encode(configuration))
 
     def decode_bytes(self, raw: bytes) -> ReceiverNodeControlConfiguration:
+        return _decode_receiver_bytes(self, ReceiverNodeControlConfigurationCodec, raw, "target")
+
+    def _decode_bytes(self, raw: bytes) -> ReceiverNodeControlConfiguration:
         try:
             _require(type(raw) is bytes and 1 <= len(raw) <= MAX_WRAPPER_CONFIGURATION_BYTES)
             return self.decode(json.loads(raw.decode("utf-8"), object_pairs_hook=_unique_object,
@@ -150,6 +200,7 @@ def _receiver_health_declaration_successor(original, updated):
 
 __all__ = [
     "ReceiverNodeControlConfiguration", "ReceiverNodeControlConfigurationCodec",
+    "receiver_decode_scope",
     "select_receiver_node_control_configuration_slot",
     "select_receiver_node_control_configuration_artifact",
 ]

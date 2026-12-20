@@ -1746,6 +1746,7 @@
         "ReceiverManagementRoutesCodec", "ReceiverManagementRoutesError"
       ],
       "internal_dependencies": [
+        "control_plane_kit_core.receiver_configuration",
         "control_plane_kit_core.node_control_surface_reads",
         "control_plane_kit_core.receiver_identity"
       ],
@@ -14219,6 +14220,7 @@
       "canonical_public_exports": [
         "ReceiverNodeControlConfiguration",
         "ReceiverNodeControlConfigurationCodec",
+        "receiver_decode_scope",
         "select_receiver_node_control_configuration_artifact"
       ],
       "destination": "control_plane_kit_core.receiver_configuration",

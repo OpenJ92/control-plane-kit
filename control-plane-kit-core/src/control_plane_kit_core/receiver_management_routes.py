@@ -6,6 +6,8 @@ import json
 import re
 from urllib.parse import urlsplit
 
+from control_plane_kit_core.receiver_configuration import _decode_receiver_bytes
+
 from control_plane_kit_core.receiver_identity import NodeControlReceiverTarget, NodeControlReceiverTargetCodec
 from control_plane_kit_core.node_control_surface_reads import (
     WorkloadNodeControlSurfaceDeclaration, WorkloadNodeControlSurfaceDeclarationCodec,
@@ -190,6 +192,9 @@ class ReceiverManagementRoutesCodec:
         raise failure
 
     def decode_bytes(self, raw: bytes) -> ReceiverManagementRoutes:
+        return _decode_receiver_bytes(self, ReceiverManagementRoutesCodec, raw, "gateway_target")
+
+    def _decode_bytes(self, raw: bytes) -> ReceiverManagementRoutes:
         try:
             return self.decode(_decode_json(raw, _MAX_BYTES))
         except _INPUT_ERRORS:
