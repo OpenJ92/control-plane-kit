@@ -831,7 +831,10 @@ class PostgresCoordinatorHealthInvocationTests(_CoordinatorManagementPermissionF
             workspace = command.context.workspace_id
             reader = principal(scopes=(PolicyScope.INSTANCE_WORKSPACE_READ,)).command_context(workspace)
             self.assertEqual(result.activity_id, marker.activity_id)
-            graph = RunGraphReadService(self.unit_of_work).read(workspace, command.execution.run_id,
+            from control_plane_kit_operations.postgres import PostgresUnitOfWork
+            # The coordinator's tracking wrapper has no run_graph_snapshot port.
+            reader_factory = lambda: PostgresUnitOfWork(self.tracker._connect)
+            graph = RunGraphReadService(reader_factory).read(workspace, command.execution.run_id,
                 activity_id=result.activity_id, context=reader).descriptor()
             attempt_view, = graph["attempts"]
             self.assertEqual(attempt_view["outcome"].get("health_reason"),

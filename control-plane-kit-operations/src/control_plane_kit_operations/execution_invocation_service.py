@@ -553,7 +553,9 @@ class ExecutionInvocationService:
                 _require(current is not None)
                 if current.outcome is Outcome.PENDING:
                     _require(current == permit.record)
-                    completed = current.completed(outcome, self._clock(), verification_verdict=verification_verdict)
+                    completed_at = (stores.execution.signed_transport_time()
+                        if current.kind is Kind.SIGNED_HEALTH_TRANSPORT else self._clock())
+                    completed = current.completed(outcome, completed_at, verification_verdict=verification_verdict)
                     _require(stores.execution.replace_command_invocation(current, completed))
                 else:
                     _require(current == permit.record.completed(outcome, current.completed_at,
