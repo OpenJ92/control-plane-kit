@@ -814,7 +814,7 @@ class PostgresCoordinatorHealthInvocationTests(_CoordinatorManagementPermissionF
             if late_return:
                 def database_time(store):
                     return timestamp(self.health.invocations.started.preparation.transit_grant.expires_at)
-                with mock.patch.object(PostgresExecutionStore, "signed_transport_time", database_time, create=True):
+                with mock.patch.object(PostgresExecutionStore, "signed_transport_time", database_time):
                     result = await owner.execute_managed(command)
             else:
                 result = await owner.execute_managed(command)

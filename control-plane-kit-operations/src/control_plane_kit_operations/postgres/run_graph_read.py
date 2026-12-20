@@ -144,6 +144,13 @@ def _attempts(stores, read, where, params, events, workspace_id, request):
             raise _Unavailable
         summary["outcome"] = dict(status=direct.attempt.state.status.value,
                                   profile=direct.outcome.profile.value, event_id=event_id)
+        if direct.attempt.state.status is EffectAttemptStatus.UNCERTAIN:
+            # Only the two closed operational reasons may leave the evidence store.
+            failure = getattr(getattr(direct.outcome, "result", None), "failure", None)
+            if (failure is not None and failure.code == "runtime.provider-result-unknown"
+                    and failure.details.get("boundary") == "managed-health"
+                    and failure.details.get("reason") in ("return-outside-grant", "read-failed")):
+                summary["outcome"]["health_reason"] = failure.details["reason"]
     for attempt, summary in attempts.values():
         if (summary["outcome"] is None and attempt.state.status is not EffectAttemptStatus.STARTED
                 and attempt.state.recovery_decision is None):
