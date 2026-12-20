@@ -1746,6 +1746,7 @@
         "ReceiverManagementRoutesCodec", "ReceiverManagementRoutesError"
       ],
       "internal_dependencies": [
+        "control_plane_kit_core.receiver_configuration",
         "control_plane_kit_core.node_control_surface_reads",
         "control_plane_kit_core.receiver_identity"
       ],
@@ -2720,7 +2721,8 @@
         "control_plane_kit_operations.postgres.execution",
         "control_plane_kit_operations.postgres.temporal",
         "control_plane_kit_operations.read_services.run_graph",
-        "control_plane_kit_operations.receiver_execution_scopes"
+        "control_plane_kit_operations.receiver_execution_scopes",
+        "control_plane_kit_operations.runtime_management_targets"
       ],
       "known_package_consumers": [
         "control_plane_kit_operations.postgres.unit_of_work"
@@ -12849,6 +12851,7 @@
         "control_plane_kit_operations.effect_attempt_intent_evidence",
         "control_plane_kit_operations.effect_attempts",
         "control_plane_kit_operations.effect_outcome_evidence",
+        "control_plane_kit_operations.execution_invocations",
         "control_plane_kit_operations.execution_leases",
         "control_plane_kit_operations.health_effect_attempt_start",
         "control_plane_kit_operations.health_effect_preparations",
@@ -12887,6 +12890,7 @@
       ],
       "destination": "control_plane_kit_operations.effect_attempt_fold_interpreter",
       "internal_dependencies": [
+        "control_plane_kit_core.receiver_configuration",
         "control_plane_kit_operations.managed_effect_plan",
         "control_plane_kit_core.runtime_effect_observation",
         "control_plane_kit_operations._configuration_preparation",
@@ -13994,6 +13998,10 @@
       ],
       "destination": "control_plane_kit_operations.health_signing_authority",
       "internal_dependencies": [
+        "control_plane_kit_core.node_health_read_results",
+        "control_plane_kit_core.operations.execution",
+        "control_plane_kit_core.receiver_health_read_results",
+        "control_plane_kit_operations.execution_invocations",
         "control_plane_kit_operations.effect_run_prefix",
         "control_plane_kit_core.approval_subjects",
         "control_plane_kit_core.delegation_keys",
@@ -14219,6 +14227,7 @@
       "canonical_public_exports": [
         "ReceiverNodeControlConfiguration",
         "ReceiverNodeControlConfigurationCodec",
+        "receiver_decode_scope",
         "select_receiver_node_control_configuration_artifact"
       ],
       "destination": "control_plane_kit_core.receiver_configuration",

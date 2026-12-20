@@ -9,6 +9,7 @@ from control_plane_kit_operations.competing_execution_retirement import load_pub
 from control_plane_kit_operations.effect_attempts import EffectAttemptEventEvidence
 from control_plane_kit_operations.execution_invocations import ExecutionInvocationConflict, ExecutionInvocationKind
 from control_plane_kit_operations.records import execution_command_public_id
+from control_plane_kit_operations.runtime_management_targets import is_signed_management_health_operation
 from control_plane_kit_operations.lifecycle import RunLifecycleError
 from control_plane_kit_operations.receiver_execution_scopes import MAX_EFFECT_ROWS, ReceiverScopeCapacity
 from control_plane_kit_operations.read_services.run_graph import RunGraphReadError, _PublicationClosure, project_run_graph
@@ -73,7 +74,7 @@ class RunGraphSnapshot:
         if (request.identity.workspace_id != workspace_id or session.workspace_id != workspace_id
                 or plan.plan_id != run.plan_id or plan.session_id != session.session_id):
             raise _Unavailable
-        planned = {activity.activity_id.value for activity in plan.plan.activities}
+        planned = {activity.activity_id.value: activity.operation for activity in plan.plan.activities}
         if activity_id is not None and activity_id not in planned:
             raise RunGraphReadError("missing")
         latest = read.bounded_rows("cpk_activity_runs", (("run_id", "text", 200), ("plan_id", "text", 2048)),
@@ -89,7 +90,7 @@ class RunGraphSnapshot:
         if activity_id is not None:
             where += " AND activity_id=%s"
             params += (activity_id,)
-        attempts = _attempts(stores, read, where, params, events, workspace_id, request)
+        attempts = _attempts(stores, read, where, params, events, workspace_id, request, planned)
         _require_attempt_events(events, attempts, activity_id)
         commands = _commands(read, run, planned, events)
         calls = _invocations(stores.execution, read, where, params, request, planned, attempts, commands)
@@ -106,7 +107,21 @@ class RunGraphSnapshot:
         return graph
 
 
-def _attempts(stores, read, where, params, events, workspace_id, request):
+def _outcome_summary(direct, event_id, operation):
+    summary = dict(status=direct.attempt.state.status.value, profile=direct.outcome.profile.value,
+                   event_id=event_id)
+    if (direct.attempt.state.status is EffectAttemptStatus.UNCERTAIN
+            and is_signed_management_health_operation(operation)):
+        # Only the two closed operational reasons may leave the evidence store.
+        failure = getattr(getattr(direct.outcome, "result", None), "failure", None)
+        if (failure is not None and failure.code == "runtime.provider-result-unknown"
+                and failure.details.get("boundary") == "managed-health"
+                and failure.details.get("reason") in ("return-outside-grant", "read-failed")):
+            summary["health_reason"] = failure.details["reason"]
+    return summary
+
+
+def _attempts(stores, read, where, params, events, workspace_id, request, planned):
     # Reuse the owner decoder against events already loaded for the journal.
     numbers = {"attempt", "fence_generation", "prior_attempt", "original_event_ordinal", "latest_event_ordinal"}
     columns = tuple((name, "int" if name in numbers else "text", 2048)
@@ -142,8 +157,7 @@ def _attempts(stores, read, where, params, events, workspace_id, request):
                 raise _Unavailable
         elif decision.uncertain_fingerprint != direct.attempt.state.outcome_fingerprint:
             raise _Unavailable
-        summary["outcome"] = dict(status=direct.attempt.state.status.value,
-                                  profile=direct.outcome.profile.value, event_id=event_id)
+        summary["outcome"] = _outcome_summary(direct, event_id, planned[step_id])
     for attempt, summary in attempts.values():
         if (summary["outcome"] is None and attempt.state.status is not EffectAttemptStatus.STARTED
                 and attempt.state.recovery_decision is None):

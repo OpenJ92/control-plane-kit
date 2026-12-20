@@ -37,6 +37,7 @@ from control_plane_kit_operations.effect_outcome_evidence import (
     effect_outcome_transition,
 )
 from control_plane_kit_operations.execution_leases import ExecutionLeaseFence
+from control_plane_kit_operations.execution_invocations import ExecutionInvocationRecord
 from control_plane_kit_operations.health_effect_attempt_start import _valid_context
 from control_plane_kit_operations.health_effect_preparations import HealthEffectPreparationRecord, ReceiverHealthEffectPreparationRecord
 from control_plane_kit_operations.lifecycle import ExecutionWorkerAuthority
@@ -133,6 +134,7 @@ class GuardedHealthEffectFold:
     intent_record: EffectAttemptIntentRecord = field(repr=False)
     preparation: HealthEffectPreparationRecord | ReceiverHealthEffectPreparationRecord = field(repr=False)
     runtime_authority: RegisteredRuntimeAuthority = field(repr=False)
+    transport: ExecutionInvocationRecord | None = field(default=None, kw_only=True, repr=False)
 
     def __post_init__(self):
         if not _valid_health_fold(self):
@@ -151,6 +153,7 @@ def _valid_health_fold(command):
             and _valid_context(command.context)
             and intent is not None and runtime is not None
             and type(preparation) in (HealthEffectPreparationRecord, ReceiverHealthEffectPreparationRecord)
+            and (command.transport is None or type(command.transport) is ExecutionInvocationRecord)
             and is_signed_management_health_operation(intent.intent.operation)
             and command.fold.transition.identity == intent.identity == preparation.identity
             and command.fold.request_id == intent.request_id

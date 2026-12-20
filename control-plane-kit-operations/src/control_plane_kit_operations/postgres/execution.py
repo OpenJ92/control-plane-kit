@@ -356,6 +356,15 @@ class PostgresExecutionStore:
             raise ExecutionInvocationConflict(record.invocation_id) from None
         return record
 
+    def signed_transport_time(self) -> str:
+        """Use the admission clock again after locking the pending transport."""
+        from .configuration_evidence import _active_read
+        if (read := _active_read(self._connection)) is not None:
+            rows = read.query("SELECT clock_timestamp()::text", (), records=1, octets=64, cells=1)
+            return decode_postgres_timestamp(datetime.fromisoformat(rows[0][0]))
+        return decode_postgres_timestamp(
+            self._connection.execute("SELECT clock_timestamp()").fetchone()[0])
+
     def command_invocation(self, command: ExecutionCommandReference, invocation_id: str, *, for_update=False):
         _invocation_reference(command)
         _invocation_id(invocation_id)

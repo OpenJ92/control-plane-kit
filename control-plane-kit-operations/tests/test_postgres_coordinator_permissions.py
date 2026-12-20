@@ -183,6 +183,31 @@ class PostgresCoordinatorPermissionTests(
         self.assertEqual(adapter.runtime_calls, [])
         self.assertEqual(self.attempt_snapshot(), before)
 
+    def test_ordinary_uncertainty_cannot_supply_a_signed_health_reason(self):
+        from control_plane_kit_core.runtime_effects import RuntimeEffectFailure, RuntimeEffectResult
+        from control_plane_kit_operations.postgres.run_graph_read import _outcome_summary
+        owner, adapter, command = self.composition()
+
+        def returned(context, request):
+            return RuntimeEffectResult.uncertain(request.effect_id, RuntimeEffectFailure(
+                "runtime.provider-result-unknown", "private-canary",
+                {"boundary": "managed-health", "reason": "return-outside-grant"}))
+
+        adapter.results.append(returned)
+        result = asyncio.run(owner.execute_managed(command))
+        self.assertEqual(result.status.value, "uncertain")
+        with self.unit_of_work() as uow:
+            attempt = uow.stores.effect_attempts.get(self.start_command().transition.identity)
+            event = attempt.latest_transition_event.event_id
+            retained = uow.stores.effect_outcomes.get(attempt.state.identity, event)
+            plan = uow.stores.activity_history.get_plan(result.run.plan_id)
+            operation = plan.plan.activity(ActivityId(attempt.state.identity.activity_id)).operation
+        self.assertEqual(retained.outcome.result.failure.details["reason"], "return-outside-grant")
+        summary = _outcome_summary(retained, event, operation)
+        self.assertEqual(summary["status"], "uncertain")
+        self.assertNotIn("health_reason", summary)
+        self.assertNotIn("private-canary", str(summary))
+
     def test_already_admitted_result_can_finish_after_current_revocation(self):
         owner, adapter, command = self.composition()
         from control_plane_kit_core.runtime_effects import RuntimeEffectResult
@@ -774,6 +799,103 @@ class PostgresCoordinatorHealthInvocationTests(_CoordinatorManagementPermissionF
         self.assertEqual(marker.original_event_id, attempt.original_start_event.event_id)
         self.assertEqual(marker.request_fingerprint, attempt.state.request_fingerprint)
         return marker, attempt, receipt
+
+    async def delayed_health_recording(self, *, missing_reply=False, unhealthy=False, late_return=False):
+        from control_plane_kit_operations.postgres import PostgresExecutionStore
+        from control_plane_kit_core.node_health_read_results import NodeHealthReadOutcome
+        from tests.health_signing_authority_fixture import timestamp
+        stage = (ManagementBootstrapStage.GATEWAY_INGRESS_READY if unhealthy else
+                 ManagementBootstrapStage.AUTHENTICATED_MANAGEMENT_PATH)
+        owner, command = await self.invocation_case(stage=stage)
+        self.assertIs(self.health_activity.operation.stage, stage)
+        if missing_reply:
+            self.health.transform_result = lambda _: None
+        if unhealthy:
+            self.health.transform_result = lambda reply: replace(reply, outcome=NodeHealthReadOutcome.UNHEALTHY)
+        if late_return:
+            def completion_time():
+                if self.health.final_calls:
+                    # A skewed worker clock still considers the grant usable.
+                    return timestamp(self.health.invocations.started.preparation.transit_grant.expires_at - 2)
+                return now()
+            owner = self.permission_coordinator(invocation_service=operations.ExecutionInvocationService(
+                self.unit_of_work, permission_policy=self.policy, clock=completion_time,
+                health_receiver_decoders=self.registry))
+        original = PostgresExecutionStore.observe_request_lease_for_update
+        delayed = []
+
+        def observe(store, request_id):
+            observed = original(store, request_id)
+            if not self.health.final_calls:
+                return observed
+            preparation = self.health.invocations.started.preparation
+            after = timestamp(max(preparation.transit_grant.expires_at,
+                                  preparation.workload_grant.expires_at) + 1)
+            self.assertLess(after, observed.request.claim.lease_expires_at)
+            delayed.append(after)
+            return replace(observed, observed_at=after)
+
+        with mock.patch.object(PostgresExecutionStore, "observe_request_lease_for_update", observe):
+            if late_return:
+                def database_time(store):
+                    return timestamp(self.health.invocations.started.preparation.transit_grant.expires_at)
+                with mock.patch.object(PostgresExecutionStore, "signed_transport_time", database_time):
+                    result = await owner.execute_managed(command)
+            else:
+                result = await owner.execute_managed(command)
+        self.assertTrue(delayed)
+        marker, attempt, receipt = self.actual_final(command)
+        self.assertEqual(marker.outcome.value, "returned")
+        expected = "uncertain" if missing_reply or late_return else "failed" if unhealthy else "succeeded"
+        self.assertEqual(attempt.state.status.value, expected)
+        if late_return:
+            self.assertEqual(marker.completed_at, database_time(None))
+        if missing_reply or late_return:
+            from control_plane_kit_operations.read_services.run_graph import RunGraphReadService
+            from tests.draft_catalogue_fixture import principal
+            workspace = command.context.workspace_id
+            reader = principal(scopes=(PolicyScope.INSTANCE_WORKSPACE_READ,)).command_context(workspace)
+            self.assertEqual(result.activity_id, marker.activity_id)
+            from control_plane_kit_operations.postgres import PostgresUnitOfWork
+            # The coordinator's tracking wrapper has no run_graph_snapshot port.
+            reader_factory = lambda: PostgresUnitOfWork(self.tracker._connect)
+            graph = RunGraphReadService(reader_factory).read(workspace, command.execution.run_id,
+                activity_id=result.activity_id, context=reader).descriptor()
+            attempt_view, = graph["attempts"]
+            self.assertEqual(attempt_view["outcome"].get("health_reason"),
+                "return-outside-grant" if late_return else "read-failed")
+        self.assertIs(receipt.status, ExecutionCommandReceiptStatus.COMPLETED)
+        self.assertEqual(await owner.execute_managed(command), result)
+        self.assertEqual(self.actual_final(command), (marker, attempt, receipt))
+        self.assertEqual(len(self.health.final_calls), 1)
+
+    async def test_delayed_health_recording_keeps_verified_result_without_redispatch(self):
+        await self.delayed_health_recording()
+
+    async def test_delayed_health_recording_return_without_verdict_is_uncertain(self):
+        await self.delayed_health_recording(missing_reply=True)
+
+    async def test_delayed_health_recording_keeps_authenticated_failure(self):
+        await self.delayed_health_recording(unhealthy=True)
+
+    async def test_delayed_health_recording_return_at_expiry_stays_uncertain(self):
+        await self.delayed_health_recording(late_return=True)
+
+    async def test_registered_health_fold_cannot_omit_transport_evidence(self):
+        from control_plane_kit_operations.execution_invocations import ExecutionInvocationConflict
+        owner, command = await self.invocation_case()
+        original = EffectAttemptFoldService.execute_health
+
+        def omit(service, guarded, **options):
+            return original(service, replace(guarded, transport=None), **options)
+
+        with mock.patch.object(EffectAttemptFoldService, "execute_health", omit):
+            with self.assertRaises(ExecutionInvocationConflict):
+                await owner.execute_managed(command)
+        marker, attempt, _ = self.actual_final(command)
+        self.assertEqual(marker.outcome.value, "returned")
+        self.assertEqual(attempt.state.status.value, "started")
+        self.assertEqual(len(self.health.final_calls), 1)
 
     async def test_original_bound_invocations_reach_signed_adapter_after_actual_start(self):
         from control_plane_kit_operations.execution_invocations import ExecutionInvocationOutcome

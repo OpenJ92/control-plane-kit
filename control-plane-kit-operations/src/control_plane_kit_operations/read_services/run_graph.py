@@ -84,6 +84,7 @@ class _Outcome:
     event_id: str
     status: str
     profile: str
+    health_reason: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -96,6 +97,12 @@ class _Attempt:
     original_event_id: str
     latest_event_id: str
     outcome: _Outcome | None
+
+    def descriptor(self):
+        value = asdict(self)
+        if self.outcome is not None and self.outcome.health_reason is None:
+            del value["outcome"]["health_reason"]
+        return value
 
 
 @dataclass(frozen=True, slots=True)
@@ -206,7 +213,7 @@ class RunGraph:
             "last_event_ordinal": self.last_event_ordinal, "activity_id": self.activity_id,
             "claim": asdict(self.claim) if self.claim is not None else None,
             "activities": [activity.descriptor() for activity in self.activities],
-            "attempts": [asdict(attempt) for attempt in self.attempts],
+            "attempts": [attempt.descriptor() for attempt in self.attempts],
             "commands": [command.descriptor() for command in self.commands],
             "evidence_reads": self.evidence_reads.descriptor(),
             "invocations": [asdict(invocation) for invocation in self.invocations],
