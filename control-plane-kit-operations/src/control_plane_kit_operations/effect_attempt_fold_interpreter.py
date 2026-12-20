@@ -487,10 +487,11 @@ def _execute_fold_once(
                     raise EffectAttemptFoldDenied(_AUTHORITY_ERROR) from None
                 if current_runtime != health.runtime_authority:
                     raise EffectAttemptFoldDenied(_AUTHORITY_ERROR)
-                authority, health_clock = signing_authority.in_unit_of_work(unit_of_work,
-                    ReloadHealthSigningAuthority(command.request_id, attempt.state.identity,
-                        health.context, command.authority, command.fence), run_prefix=run_prefix)
-                if authority.preparation != health.preparation:
+                preparation, health_clock = signing_authority.check_recording_in_unit_of_work(
+                    unit_of_work, ReloadHealthSigningAuthority(command.request_id, attempt.state.identity,
+                        health.context, command.authority, command.fence), run_prefix=run_prefix,
+                    transport=health.transport, result=command.outcome.result)
+                if preparation != health.preparation:
                     raise EffectAttemptFoldConflict(_INVALID_TRUTH_ERROR)
             if not invalid_truth:
                 observation = (native_clock if native is not None else health_clock

@@ -775,14 +775,26 @@ class PostgresCoordinatorHealthInvocationTests(_CoordinatorManagementPermissionF
         self.assertEqual(marker.request_fingerprint, attempt.state.request_fingerprint)
         return marker, attempt, receipt
 
-    async def delayed_health_recording(self, *, missing_reply=False):
+    async def delayed_health_recording(self, *, missing_reply=False, unhealthy=False, late_return=False):
         from control_plane_kit_operations.postgres import PostgresExecutionStore
+        from control_plane_kit_core.node_health_read_results import NodeHealthReadOutcome
         from tests.health_signing_authority_fixture import timestamp
-        owner, command = await self.invocation_case()
-        self.assertIs(self.health_activity.operation.stage,
-                      ManagementBootstrapStage.AUTHENTICATED_MANAGEMENT_PATH)
+        stage = (ManagementBootstrapStage.GATEWAY_INGRESS_READY if unhealthy else
+                 ManagementBootstrapStage.AUTHENTICATED_MANAGEMENT_PATH)
+        owner, command = await self.invocation_case(stage=stage)
+        self.assertIs(self.health_activity.operation.stage, stage)
         if missing_reply:
             self.health.transform_result = lambda _: None
+        if unhealthy:
+            self.health.transform_result = lambda reply: replace(reply, outcome=NodeHealthReadOutcome.UNHEALTHY)
+        if late_return:
+            def completion_time():
+                if self.health.final_calls:
+                    return timestamp(self.health.invocations.started.preparation.transit_grant.expires_at)
+                return now()
+            owner = self.permission_coordinator(invocation_service=operations.ExecutionInvocationService(
+                self.unit_of_work, permission_policy=self.policy, clock=completion_time,
+                health_receiver_decoders=self.registry))
         original = PostgresExecutionStore.observe_request_lease_for_update
         delayed = []
 
@@ -802,7 +814,8 @@ class PostgresCoordinatorHealthInvocationTests(_CoordinatorManagementPermissionF
         self.assertTrue(delayed)
         marker, attempt, receipt = self.actual_final(command)
         self.assertEqual(marker.outcome.value, "returned")
-        self.assertEqual(attempt.state.status.value, "uncertain" if missing_reply else "succeeded")
+        expected = "uncertain" if missing_reply or late_return else "failed" if unhealthy else "succeeded"
+        self.assertEqual(attempt.state.status.value, expected)
         self.assertIs(receipt.status, ExecutionCommandReceiptStatus.COMPLETED)
         self.assertEqual(await owner.execute_managed(command), result)
         self.assertEqual(self.actual_final(command), (marker, attempt, receipt))
@@ -813,6 +826,28 @@ class PostgresCoordinatorHealthInvocationTests(_CoordinatorManagementPermissionF
 
     async def test_delayed_health_recording_return_without_verdict_is_uncertain(self):
         await self.delayed_health_recording(missing_reply=True)
+
+    async def test_delayed_health_recording_keeps_authenticated_failure(self):
+        await self.delayed_health_recording(unhealthy=True)
+
+    async def test_delayed_health_recording_return_at_expiry_stays_uncertain(self):
+        await self.delayed_health_recording(late_return=True)
+
+    async def test_registered_health_fold_cannot_omit_transport_evidence(self):
+        from control_plane_kit_operations.execution_invocations import ExecutionInvocationConflict
+        owner, command = await self.invocation_case()
+        original = EffectAttemptFoldService.execute_health
+
+        def omit(service, guarded, **options):
+            return original(service, replace(guarded, transport=None), **options)
+
+        with mock.patch.object(EffectAttemptFoldService, "execute_health", omit):
+            with self.assertRaises(ExecutionInvocationConflict):
+                await owner.execute_managed(command)
+        marker, attempt, _ = self.actual_final(command)
+        self.assertEqual(marker.outcome.value, "returned")
+        self.assertEqual(attempt.state.status.value, "started")
+        self.assertEqual(len(self.health.final_calls), 1)
 
     async def test_original_bound_invocations_reach_signed_adapter_after_actual_start(self):
         from control_plane_kit_operations.execution_invocations import ExecutionInvocationOutcome

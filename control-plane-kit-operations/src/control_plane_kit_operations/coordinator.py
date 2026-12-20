@@ -160,6 +160,7 @@ from control_plane_kit_operations.prepared_runtime_invocations import (
 from control_plane_kit_operations.runtime_secret_uses import required_prepared_runtime_secret_uses
 from control_plane_kit_operations.health_signing_authority import (
     HealthSigningAuthorityPair, HealthSigningAuthorityReloadService, ReloadHealthSigningAuthority,
+    _timely_health_return,
 )
 from control_plane_kit_operations.runtime_management_targets import is_native_connection_operation
 from control_plane_kit_operations.execution_leases import ExecutionLeaseFence
@@ -1750,6 +1751,7 @@ class ExecutionCoordinator:
             cancelled = error
         except Exception:
             pass
+        final = None
         if invocations is not None:
             try:
                 final = self._invocation_service.inspect_health_dispatch(invocations)
@@ -1757,8 +1759,12 @@ class ExecutionCoordinator:
                     raise ExecutionInvocationPlanned(final.invocation_id)
                 if final.disposition is ExecutionInvocationDisposition.DENIED:
                     raise ExecutionInvocationDenied(final.invocation_id)
-                if cancelled is None and final.outcome is ExecutionInvocationOutcome.PENDING:
+                if final.outcome is ExecutionInvocationOutcome.PENDING:
                     raise ExecutionInvocationConflict(final.invocation_id)
+                if not _timely_health_return(final, preparation):
+                    result = _uncertain_runtime_result(request, boundary="managed-health",
+                        reason="return-outside-grant" if final.outcome is ExecutionInvocationOutcome.RETURNED
+                        else "read-failed")
             except ExecutionInvocationDenied:
                 if cancelled is not None:
                     raise cancelled from None
@@ -1774,7 +1780,7 @@ class ExecutionCoordinator:
                 FoldEffectAttempt(context.request.identity.request_id,
                     effect_outcome_transition(outcome), execution.authority, execution.fence,
                     effect_outcome_failure(outcome), outcome), command.context, intent_record,
-                preparation, runtime), signing_authority=self._health_signing_authority)
+                preparation, runtime, transport=final), signing_authority=self._health_signing_authority)
         except Exception:
             if cancelled is not None:
                 raise cancelled from None

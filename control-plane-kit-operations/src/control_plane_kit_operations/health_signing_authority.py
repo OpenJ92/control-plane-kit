@@ -3,7 +3,7 @@ from __future__ import annotations
 
 from collections.abc import Callable
 from dataclasses import dataclass, field, fields, replace
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 import re
 from typing import Any
 
@@ -36,7 +36,15 @@ from control_plane_kit_operations.effect_run_prefix import (
     EffectRunPrefixConflict, PreparedEffectRunPrefix, _lock_effect_run_prefix,
 )
 from control_plane_kit_operations.execution_leases import ExecutionLeaseFence
-from control_plane_kit_operations.effect_permissions import ExecutionCommandReference
+from control_plane_kit_operations.effect_permissions import (
+    EffectCommandContext, ExecutionCommandReference, _require_execution_binding,
+)
+from control_plane_kit_operations.execution_invocations import (
+    ExecutionInvocationConflict, ExecutionInvocationDisposition, ExecutionInvocationKind,
+    ExecutionInvocationOutcome, signed_health_invocation_target_fingerprint,
+)
+from control_plane_kit_core.operations.execution import EffectResultKind
+from control_plane_kit_core.receiver_health_read_results import ReceiverHealthReadResultCodec
 from control_plane_kit_operations.health_effect_attempt_start import _valid_context
 from control_plane_kit_operations.health_receiver_trust import HealthReceiverDecoders, HealthReceiverTrustError
 from control_plane_kit_operations.health_effect_preparations import (
@@ -423,7 +431,48 @@ class HealthSigningAuthorityReloadService:
             selected, target, declaration, gateway, graphs, unit_of_work)
 
     def _reload_prepared_in_unit_of_work(self, unit_of_work, prepared):
-        """Current key/provider/interval suffix; caller owns policy and commit."""
+        """Only the dispatch path produces a signing capability, always at current time."""
+        keys, resolutions, observation, now = self._current_checks(unit_of_work, prepared)
+        _verify_grants(prepared, keys, now)
+        result = HealthSigningAuthorityPair(prepared.preparation,
+            GatewayNodeHealthReadTransitSigningAuthority(keys[0].public_key, resolutions[0]),
+            WorkloadNodeHealthReadSigningAuthority(keys[1].public_key, resolutions[1]))
+        return result, observation
+
+    def check_recording_in_unit_of_work(self, unit_of_work, command, *, run_prefix, transport, result):
+        """Verify completed dispatch evidence without returning signing authority."""
+        prepared = self._prepare_in_unit_of_work(unit_of_work, command, run_prefix=run_prefix)
+        preparation = prepared.preparation
+        if transport is not None:
+            stores = unit_of_work.stores
+            _require_execution_binding(stores, EffectCommandContext(command.context, transport.command),
+                run_prefix.runs.request, run_prefix.runs.requested_run, command.authority, command.fence)
+            marker = stores.execution.original_final_invocation(command.identity,
+                original_event_id=preparation.original_event_id,
+                request_fingerprint=preparation.request_fingerprint,
+                kind=ExecutionInvocationKind.SIGNED_HEALTH_TRANSPORT)
+            if (marker != transport or marker.workspace_id != preparation.workspace_id
+                    or marker.target_fingerprint != signed_health_invocation_target_fingerprint(preparation)
+                    or marker.disposition is not ExecutionInvocationDisposition.ADMITTED
+                    or marker.completed_at is None):
+                raise ExecutionInvocationConflict()
+            if result.kind is not EffectResultKind.UNCERTAIN:
+                if not _timely_health_return(marker, preparation):
+                    raise ExecutionInvocationConflict(marker.invocation_id)
+                # The transport disposition is not a verdict. Require the live
+                # result to match the saved request and receiver declaration.
+                ReceiverHealthReadResultCodec(preparation.request, prepared.declaration).decode(
+                    dict(result.evidence["health"]))
+        keys, _, observation, now = self._current_checks(unit_of_work, prepared)
+        if transport is not None:
+            if _instant(marker.completed_at) > _instant(observation.observed_at):
+                raise ExecutionInvocationConflict(marker.invocation_id)
+            now = _epoch(marker.decision_at)
+        _verify_grants(prepared, keys, now)
+        return preparation, observation
+
+    def _current_checks(self, unit_of_work, prepared):
+        """Keep the worker lease, locks, current keys and provider checks fresh for both paths."""
         _require(type(prepared) is _PreparedHealthSigning and prepared._owner is unit_of_work)
         command, prefix = prepared.command, prepared.prefix
         stores = unit_of_work.stores
@@ -457,21 +506,38 @@ class HealthSigningAuthorityReloadService:
             for (name, _, intent_kind), key in zip(_FAMILIES, keys))
         observation = stores.execution.observe_request_lease_for_update(command.request_id)
         now = _observed_epoch(observation, request)
-        transit = verify_gateway_receiver_health_read_transit_grant(preparation.transit_grant, preparation.request,
-            expected_issuer=keys[0].issuer, expected_key_id=keys[0].key_id,
-            expected_attempt_id=health_effect_attempt_wire_id(command.identity), expected_gateway_target=gateway,
-            expected_target=target, expected_declaration=declaration,
-            expected_kind=selected.target_health_kind, now=now)
-        _require(transit.is_accepted)
-        workload = verify_workload_receiver_health_read_grant(preparation.workload_grant, preparation.request,
-            expected_issuer=keys[1].issuer, expected_key_id=keys[1].key_id,
-            expected_target=target, expected_declaration=declaration,
-            expected_kind=selected.target_health_kind, expected_audience=receiver_node_control_audience(target), now=now)
-        _require(workload.is_accepted)
-        result = HealthSigningAuthorityPair(preparation,
-            GatewayNodeHealthReadTransitSigningAuthority(keys[0].public_key, resolutions[0]),
-            WorkloadNodeHealthReadSigningAuthority(keys[1].public_key, resolutions[1]))
-        return result, observation
+        return keys, resolutions, observation, now
+
+
+def _instant(value):
+    return datetime.fromisoformat(validate_canonical_utc_timestamp(value).replace("Z", "+00:00"))
+
+
+def _epoch(value):
+    return (_instant(value) - datetime(1970, 1, 1, tzinfo=timezone.utc)) // timedelta(seconds=1)
+
+
+def _timely_health_return(marker, preparation):
+    return (marker.outcome is ExecutionInvocationOutcome.RETURNED
+        and all(grant.not_before <= _epoch(marker.decision_at) <= _epoch(marker.completed_at) < grant.expires_at
+                for grant in (preparation.transit_grant, preparation.workload_grant)))
+
+
+def _verify_grants(prepared, keys, now):
+    command, preparation = prepared.command, prepared.preparation
+    selected, target, declaration, gateway = (
+        prepared.selected, prepared.target, prepared.declaration, prepared.gateway)
+    transit = verify_gateway_receiver_health_read_transit_grant(preparation.transit_grant, preparation.request,
+        expected_issuer=keys[0].issuer, expected_key_id=keys[0].key_id,
+        expected_attempt_id=health_effect_attempt_wire_id(command.identity), expected_gateway_target=gateway,
+        expected_target=target, expected_declaration=declaration,
+        expected_kind=selected.target_health_kind, now=now)
+    _require(transit.is_accepted)
+    workload = verify_workload_receiver_health_read_grant(preparation.workload_grant, preparation.request,
+        expected_issuer=keys[1].issuer, expected_key_id=keys[1].key_id,
+        expected_target=target, expected_declaration=declaration,
+        expected_kind=selected.target_health_kind, expected_audience=receiver_node_control_audience(target), now=now)
+    _require(workload.is_accepted)
 
 
 def _approval(stores, request, plan):
