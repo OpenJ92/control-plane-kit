@@ -44,6 +44,14 @@ route, and the signed observation must wait for the verified management path.
 Changing the selected check on the same socket is a distinct graph change
 that requires review. Edges confer no execution authority.
 
+For a complete teardown to an empty graph, retiring both endpoints also
+retires their management edges. The runtime must be owned and ephemeral,
+and all ingress must be ephemeral. Each node must have owned ephemeral
+compute. Its named data resources, if any, must all be retained. The plan
+stops and removes compute while leaving those volumes in place. The original
+graph and diff still identify the retired edges. This rule does not authorize
+partial removal or deleting data.
+
 `compile_retained_management_ingress_activity_plan(current, desired)` checks
 whether a gateway route update can use the same named management ingress.
 It checks both graphs for a stable runtime, gateway transit, connector and
