@@ -50,6 +50,45 @@ class ManagedTeardownAdmissionTests(unittest.TestCase):
                     revoked = replace(selected, status=RegisteredProductStatus.REVOKED)
                     self.assertTrue(refused(available=tuple(revoked if item == selected else item for item in products)))
 
+    def test_explicit_teardown_preserves_the_registered_retained_mount_contract(self):
+        from control_plane_kit_core.lifecycle import ResourceLifecycle
+        from control_plane_kit_core.products import ProductDescriptorCodec, RetainedDataMount
+        from control_plane_kit_operations.plan_derivation import decode_stored_activity_plan, encode_stored_activity_plan
+        from control_plane_kit_operations.products import RegisteredProduct
+
+        graph, empty, _, products = managed_teardown(self, explicit=True)
+        member = graph.node("api")
+        original, = (p for p in products if p.reference.identity.key == member.metadata["product_identity"])
+        product = original.descriptor_document.product
+        lifecycle = ResourceLifecycle.owned_with_retained_data("records")
+        contract = replace(product.runtime_contract, lifecycle=lifecycle,
+            retained_data_mounts=(RetainedDataMount("records", "/var/lib/records"),))
+        registered = RegisteredProduct.from_document(workspace_id=original.workspace_id,
+            descriptor_document=ProductDescriptorCodec().encode_document(replace(product, runtime_contract=contract)),
+            source=original.source, imported_by=original.imported_by, imported_at=original.imported_at)
+        available = tuple(registered if p == original else p for p in products)
+        node = replace(member, lifecycle=lifecycle, metadata={**member.metadata,
+            "product_descriptor_digest": registered.reference.descriptor_sha256.value})
+        current = graph.update_node(node)
+        transition = Deploy(validate_graph(current), validate_graph(empty))
+        plan = derive_activity_plan(transition, profile=PROFILE)
+        self.assertTrue(plan.ready_for_execution)
+        stored = encode_stored_activity_plan(plan, profile=PROFILE)
+        self.assertEqual(decode_stored_activity_plan(stored), (plan, PROFILE))
+
+        def refused(base=current, candidate=plan, catalogue=available):
+            return runtime_management_execution_is_unsupported(base, empty, candidate,
+                registered_products=catalogue, derivation_profile=PROFILE)
+
+        self.assertFalse(refused())
+        self.assertTrue(refused(catalogue=products))
+        self.assertTrue(refused(catalogue=tuple(p for p in available if p != registered)))
+        self.assertTrue(refused(candidate=replace(plan, activities=plan.activities[:-1])))
+        changed = current.update_node(replace(node, lifecycle=ResourceLifecycle.owned_with_retained_data("other")))
+        changed_plan = derive_activity_plan(Deploy(validate_graph(changed), validate_graph(empty)), profile=PROFILE)
+        self.assertTrue(changed_plan.ready_for_execution)
+        self.assertTrue(refused(changed, changed_plan))
+
     def test_explicit_lifecycle_rejects_removal_of_registered_retained_compute(self):
         from control_plane_kit_core.products import ProductDescriptorCodec
         from control_plane_kit_operations.products import RegisteredProduct
