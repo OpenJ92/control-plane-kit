@@ -955,6 +955,14 @@ class SagaJournalProjection:
     compensation_uncertain: tuple[ActivityJournalEvent, ...] = ()
 
 
+def is_health_reobservation_operation(operation: object) -> bool:
+    """Journal shape only. Operations must prove a returned read and a linked approval."""
+    return type(operation) is WaitForHealthy or (
+        type(operation) is ObserveManagementBootstrap
+        and operation.stage is ManagementBootstrapStage.AUTHENTICATED_MANAGEMENT_PATH
+    )
+
+
 def project_activity_journal(
     plan: ActivityPlan,
     events: tuple[ActivityJournalEvent, ...],
@@ -984,7 +992,10 @@ def project_activity_journal(
         if type(activity.operation) is ObserveManagementBootstrap
         and activity.operation.stage is ManagementBootstrapStage.CONNECTOR_CONNECTED
     }
-    health_ids = {item.activity_id.value for item in plan.activities if type(item.operation) is WaitForHealthy}
+    health_ids = {
+        item.activity_id.value for item in plan.activities
+        if is_health_reobservation_operation(item.operation)
+    }
     native_attempts: dict[str, int | None] = {}
     waiting_observations: set[str] = set()
 
