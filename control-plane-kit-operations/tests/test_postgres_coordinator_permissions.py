@@ -790,7 +790,8 @@ class PostgresCoordinatorHealthInvocationTests(_CoordinatorManagementPermissionF
         if late_return:
             def completion_time():
                 if self.health.final_calls:
-                    return timestamp(self.health.invocations.started.preparation.transit_grant.expires_at)
+                    # A skewed worker clock still considers the grant usable.
+                    return timestamp(self.health.invocations.started.preparation.transit_grant.expires_at - 2)
                 return now()
             owner = self.permission_coordinator(invocation_service=operations.ExecutionInvocationService(
                 self.unit_of_work, permission_policy=self.policy, clock=completion_time,
@@ -810,12 +811,31 @@ class PostgresCoordinatorHealthInvocationTests(_CoordinatorManagementPermissionF
             return replace(observed, observed_at=after)
 
         with mock.patch.object(PostgresExecutionStore, "observe_request_lease_for_update", observe):
-            result = await owner.execute_managed(command)
+            if late_return:
+                def database_time(store):
+                    return timestamp(self.health.invocations.started.preparation.transit_grant.expires_at)
+                with mock.patch.object(PostgresExecutionStore, "signed_transport_time", database_time, create=True):
+                    result = await owner.execute_managed(command)
+            else:
+                result = await owner.execute_managed(command)
         self.assertTrue(delayed)
         marker, attempt, receipt = self.actual_final(command)
         self.assertEqual(marker.outcome.value, "returned")
         expected = "uncertain" if missing_reply or late_return else "failed" if unhealthy else "succeeded"
         self.assertEqual(attempt.state.status.value, expected)
+        if late_return:
+            self.assertEqual(marker.completed_at, database_time(None))
+        if missing_reply or late_return:
+            from control_plane_kit_operations.read_services.run_graph import RunGraphReadService
+            from tests.draft_catalogue_fixture import principal
+            workspace = command.context.workspace_id
+            reader = principal(scopes=(PolicyScope.INSTANCE_WORKSPACE_READ,)).command_context(workspace)
+            self.assertEqual(result.activity_id, marker.activity_id)
+            graph = RunGraphReadService(self.unit_of_work).read(workspace, command.execution.run_id,
+                activity_id=result.activity_id, context=reader).descriptor()
+            attempt_view, = graph["attempts"]
+            self.assertEqual(attempt_view["outcome"].get("health_reason"),
+                "return-outside-grant" if late_return else "read-failed")
         self.assertIs(receipt.status, ExecutionCommandReceiptStatus.COMPLETED)
         self.assertEqual(await owner.execute_managed(command), result)
         self.assertEqual(self.actual_final(command), (marker, attempt, receipt))
