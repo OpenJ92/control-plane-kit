@@ -133,6 +133,13 @@ def _attempts(stores, read, where, params, events, workspace_id, request, planne
     for row in rows:
         record = effect_attempt_store._record_from_events(row, by_event[row[15]], by_event[row[18]])
         state = record.state
+        if state.identity.attempt > 1 and is_signed_management_health_operation(planned[state.identity.activity_id]):
+            from control_plane_kit_operations.health_reobservation import signed_successor_approval
+            intent = stores.effect_attempt_intents.get(state.identity)
+            marker = stores.execution.original_final_invocation(state.identity,
+                original_event_id=record.original_start_event.event_id, request_fingerprint=state.request_fingerprint,
+                kind=ExecutionInvocationKind.SIGNED_HEALTH_TRANSPORT)
+            signed_successor_approval(stores, record, intent.intent, marker)
         summary = dict(activity_id=state.identity.activity_id, attempt=state.identity.attempt,
                        status=state.status.value, worker_id=state.fence.worker_id,
                        claim_generation=state.fence.generation, original_event_id=record.original_start_event.event_id,

@@ -17,7 +17,6 @@ from control_plane_kit_core.operations.lifecycle import (
 )
 from control_plane_kit_core.planning import (
     ActivityPlan,
-    WaitForHealthy,
     SagaJournalError,
     SagaStateError,
     ScheduleEvidenceError,
@@ -938,12 +937,14 @@ def _require_worker_owns(
 
 def _require_recorded_health_reobservations(stores, plan, run, events):
     """A restarted health check must have a retained, approved signed outcome."""
+    from control_plane_kit_core.planning.saga import is_health_reobservation_operation
     health = {activity.activity_id.value for activity in plan.activities
-              if type(activity.operation) is WaitForHealthy}
+              if is_health_reobservation_operation(activity.operation)}
     restarted = {event.activity_id: event for event in events
                  if event.kind is ActivityEventKind.STEP_OBSERVATION_RESTARTED and event.activity_id in health}
+    covered = set()
     if not restarted:
-        return
+        return frozenset()
     for event in events:
         if event.kind is not ActivityEventKind.STEP_SUCCEEDED or event.activity_id not in restarted:
             continue
@@ -956,13 +957,17 @@ def _require_recorded_health_reobservations(stores, plan, run, events):
             recorded = stores.effect_outcomes.get(identity, event.event_id)
             if (recorded.attempt.original_start_event == start
                     and recorded.attempt.latest_transition_event == event
-                    and recorded.outcome.status.value == "succeeded"):
+                    and recorded.outcome.status.value == "succeeded"
+                    and number == 2 and recorded.attempt.state.prior_attempt == EffectAttemptIdentity(
+                        identity.run_id, identity.activity_id, 1)):
+                covered.add(recorded.attempt.state.prior_attempt)
                 continue
         except (KeyError, ValueError):
             pass
         raise CurrentGraphAdvancementIncomplete("restarted health check lacks its signed outcome")
     if restarted:
         raise CurrentGraphAdvancementIncomplete("restarted health check lacks its success event")
+    return frozenset(covered)
 
 
 def _require_complete_success(

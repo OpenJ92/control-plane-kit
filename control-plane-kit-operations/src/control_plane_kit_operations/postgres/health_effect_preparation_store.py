@@ -202,10 +202,13 @@ def _check_owners(connection, record, *, lock_attempt=False):
     # reconstruction and schema checks never request it.
     attempt = _load_owner(connection, EffectAttemptStore,
         "get_for_update" if lock_attempt else "get", record.identity)
+    from control_plane_kit_core.planning.saga import is_health_reobservation_operation
     intent, source = evidence.intent, evidence.intent.source
     if (evidence.identity != record.identity or evidence.request_fingerprint != record.request_fingerprint
             or evidence.original_start_event.event_id != record.original_event_id
-            or evidence.original_start_event.kind is not ActivityEventKind.STEP_STARTED
+            or not ((record.identity.attempt == 1 and evidence.original_start_event.kind is ActivityEventKind.STEP_STARTED)
+                or (record.identity.attempt == 2 and is_health_reobservation_operation(intent.operation)
+                    and evidence.original_start_event.kind is ActivityEventKind.STEP_OBSERVATION_RESTARTED))
             or attempt.original_start_event != evidence.original_start_event
             or attempt.state.request_fingerprint != record.request_fingerprint
             or source.workspace_id != record.workspace_id or source.run_id != record.identity.run_id

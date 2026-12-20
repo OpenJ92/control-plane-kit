@@ -86,12 +86,12 @@ EXACT_IMPORT_SURFACE = (
     ),
     architecture_testing.ImportSurfaceEntry(
         "control_plane_kit_core.planning",
-        "WaitForHealthy",
+        "activity_operation_from_descriptor",
         None,
     ),
     architecture_testing.ImportSurfaceEntry(
-        "control_plane_kit_core.planning",
-        "activity_operation_from_descriptor",
+        "control_plane_kit_core.planning.saga",
+        "is_health_reobservation_operation",
         None,
     ),
     architecture_testing.ImportSurfaceEntry(
@@ -205,6 +205,9 @@ EXACT_CALL_SURFACE = (
         "control_plane_kit_core.planning.activity_operation_from_descriptor"
     ),
     architecture_testing.ResolvedCallTarget(
+        "control_plane_kit_core.planning.saga.is_health_reobservation_operation"
+    ),
+    architecture_testing.ResolvedCallTarget(
         "control_plane_kit_core.runtime_authority.RuntimeAuthorityAccessDeliveryCodec"
     ),
     architecture_testing.ResolvedCallTarget(
@@ -268,7 +271,6 @@ EXACT_CALL_SURFACE = (
     architecture_testing.ResolvedCallTarget("len"),
     architecture_testing.ResolvedCallTarget("len"),
     architecture_testing.ResolvedCallTarget("rfc8785.dumps"),
-    architecture_testing.ResolvedCallTarget("type"),
     architecture_testing.ResolvedCallTarget("type"),
     architecture_testing.ResolvedCallTarget("type"),
     architecture_testing.ResolvedCallTarget("type"),
@@ -830,6 +832,7 @@ class EffectAttemptIntentContractTests(
                 "control_plane_kit_core.configuration_instances",
                 "control_plane_kit_core.operations",
                 "control_plane_kit_core.planning",
+                "control_plane_kit_core.planning.saga",
                 "control_plane_kit_core.runtime_authority",
                 "control_plane_kit_core.runtime_effect_observation",
                 "control_plane_kit_core.runtime_effects",

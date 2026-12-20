@@ -150,7 +150,7 @@ def _valid_command(command: object) -> bool:
                 or type(identity.run_id) is not RunId
                 or type(identity.run_id.value) is not str
                 or type(identity.activity_id) is not str or type(identity.attempt) is not int
-                or identity.attempt != 1 or not _valid_context(command.context)
+                or identity.attempt not in (1, 2) or not _valid_context(command.context)
                 or re.fullmatch(r"[a-z][a-z0-9._-]{0,127}", command.context.actor_id) is None
                 or type(authority) is not ExecutionWorkerAuthority
                 or type(authority.worker_id) is not str or type(authority.scopes) is not tuple
@@ -355,6 +355,7 @@ class _PreparedHealthSigning:
     gateway: object
     graphs: tuple
     _owner: object
+    successor_approval: dict | None = None
 
 
 class HealthSigningAuthorityReloadService:
@@ -404,10 +405,12 @@ class HealthSigningAuthorityReloadService:
             and run.run_id == command.identity.run_id.value and run.admission.request_id == command.request_id
             and run.plan_id == request.identity.plan_id and run.status is ActivityRunStatus.RUNNING and latest == run
             and attempt.state.identity == command.identity and attempt.state.status is EffectAttemptStatus.STARTED
-            and attempt.state.prior_attempt is None
             and attempt.state.fence == EffectAttemptFence(command.fence.worker_id, command.fence.generation)
             and attempt.original_start_event == attempt.latest_transition_event
-            and attempt.original_start_event.kind is ActivityEventKind.STEP_STARTED)
+            and ((command.identity.attempt == 1 and attempt.state.prior_attempt is None
+                  and attempt.original_start_event.kind is ActivityEventKind.STEP_STARTED)
+                 or (command.identity.attempt == 2 and attempt.state.prior_attempt is not None
+                     and attempt.original_start_event.kind is ActivityEventKind.STEP_OBSERVATION_RESTARTED)))
         evidence = _record(stores.effect_attempt_intents.get(command.identity), EffectAttemptIntentRecord)
         preparation = stores.health_effect_preparations.get(command.identity)
         _require(_valid_preparation(preparation))
@@ -428,13 +431,28 @@ class HealthSigningAuthorityReloadService:
             and (plan.base_graph_id, plan.desired_graph_id) == (source.base_graph_id, source.desired_graph_id)
             and (plan.base_realized_projection_id, plan.desired_realized_projection_id)
                 == (preparation.base_realized_projection_id, preparation.desired_realized_projection_id))
+        link = None
+        if command.identity.attempt == 2:
+            from .health_reobservation import signed_successor_approval
+            marker = stores.execution.original_final_invocation(command.identity,
+                original_event_id=preparation.original_event_id, request_fingerprint=preparation.request_fingerprint,
+                kind=ExecutionInvocationKind.SIGNED_HEALTH_TRANSPORT)
+            link = signed_successor_approval(stores, attempt, intent, marker)
+            _require(link["next_worker_identity"] == command.context.principal.identity.descriptor()
+                     and marker.target_fingerprint == signed_health_invocation_target_fingerprint(preparation))
         _approval(stores, request, plan)
         selected, target, runtime, declaration, gateway, graphs = _target(stores, plan, intent, preparation)
         return _PreparedHealthSigning(command, run_prefix, evidence, preparation, plan,
-            selected, target, declaration, gateway, graphs, unit_of_work)
+            selected, target, declaration, gateway, graphs, unit_of_work, link)
 
     def _reload_prepared_in_unit_of_work(self, unit_of_work, prepared):
         """Only the dispatch path produces a signing capability, always at current time."""
+        _require(type(prepared) is _PreparedHealthSigning and prepared._owner is unit_of_work)
+        if prepared.command.identity.attempt == 2:
+            from .health_reobservation import require_successor_rights
+            _require(prepared.successor_approval is not None)
+            require_successor_rights(unit_of_work.stores, prepared.successor_approval,
+                                     prepared.prefix.runs.request, lock=True)
         keys, resolutions, observation, now = self._current_checks(unit_of_work, prepared)
         _verify_grants(prepared, keys, now)
         result = HealthSigningAuthorityPair(prepared.preparation,
@@ -527,17 +545,21 @@ def _health_succeeded(operation, outcome):
 
 
 def _require_health_verdict(prepared, marker, result):
+    _require_health_verdict_for_result(prepared.preparation, prepared.declaration, prepared.selected.operation, marker, result)
+
+
+def _require_health_verdict_for_result(preparation, declaration, operation, marker, result):
     if (result.kind not in (EffectResultKind.SUCCEEDED, EffectResultKind.FAILED)
-            or not _timely_health_return(marker, prepared.preparation)):
+            or not _timely_health_return(marker, preparation)):
         raise ExecutionInvocationConflict(marker.invocation_id)
     success = result.kind is EffectResultKind.SUCCEEDED
     try:
         evidence = result.evidence if success else result.failure.details
-        reply = ReceiverHealthReadResultCodec(prepared.preparation.request, prepared.declaration).decode(
+        reply = ReceiverHealthReadResultCodec(preparation.request, declaration).decode(
             dict(evidence["health"]))
     except (AttributeError, KeyError, TypeError, ValueError):
         raise ExecutionInvocationConflict(marker.invocation_id) from None
-    if success != _health_succeeded(prepared.selected.operation, reply.outcome):
+    if success != _health_succeeded(operation, reply.outcome):
         raise ExecutionInvocationConflict(marker.invocation_id)
 
 

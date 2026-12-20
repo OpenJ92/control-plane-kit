@@ -24,6 +24,7 @@ from control_plane_kit_core.operations import (
     FailureCategory,
     RunId,
 )
+from control_plane_kit_core.receiver_health_read_results import ReceiverHealthReadResultProfile
 from control_plane_kit_core.probe_intents import (
     EndpointContext,
     LiteralEndpointMaterial,
@@ -898,6 +899,23 @@ def _require_original_installation_outcome(original, attempt, outcome, *, origin
     return receipt
 
 
+def _signed_path_result(outcome):
+    # The store binds this shape to the approved request and decodes its exact reply.
+    if (outcome.identity.attempt != 2 or outcome.status is not EffectAttemptStatus.SUCCEEDED
+            or outcome.endpoint_observations):
+        return False
+    evidence = outcome.result.evidence
+    if type(evidence) is not dict or len(evidence) != 1:
+        return False
+    (key, reply), = evidence.items()
+    if type(key) is not str or key != "health" or type(reply) is not dict:
+        return False
+    for name, value in reply.items():
+        if type(name) is not str or type(value) is not str:
+            return False
+    return reply.get("profile") == ReceiverHealthReadResultProfile.V2.value
+
+
 def _require_correlated_outcome(workspace_id, outcome, attempt_value):
     """Validate complete result and original/direct history, independently of projection memberships."""
     valid = (
@@ -949,6 +967,7 @@ def _require_correlated_outcome(workspace_id, outcome, attempt_value):
                     and outcome.__class__ is ExecutionEffectOutcome
                     and ((outcome.status in (EffectAttemptStatus.UNSUPPORTED, EffectAttemptStatus.UNCERTAIN)
                           and not outcome.endpoint_observations)
+                         or _signed_path_result(outcome)
                          or (state.identity.attempt == 2 and outcome.endpoint_observations
                              and all(type(item) is VerificationCompleted
                                      and item.capability is VerificationCapability.HTTP

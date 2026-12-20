@@ -10,7 +10,7 @@ from control_plane_kit_core.identity import (
 )
 from control_plane_kit_core.policies import PolicyScope
 from control_plane_kit_operations.effect_attempt_start import (
-    ExistingAttempt, NewlyStarted, StartEffectAttempt, _valid_start_command,
+    ExistingAttempt, HealthReobservationStart, NewlyStarted, StartEffectAttempt, _valid_start_command,
 )
 from control_plane_kit_operations.effect_attempts import EffectAttemptRecord
 from control_plane_kit_operations.health_effect_preparations import (
@@ -29,7 +29,7 @@ class StartHealthEffectAttempt:
     context: TrustedCommandContext = field(repr=False)
 
     def __post_init__(self) -> None:
-        if not _valid_health_command(self):
+        if not _valid_health_command(self, successor=type(self.start) is HealthReobservationStart):
             raise InvalidOperationCommand("health effect start command is invalid")
 
 
@@ -62,11 +62,13 @@ class HealthEffectAttemptStartResult:
             raise OperationsRecordError("health effect start result is invalid")
 
 
-def _valid_health_command(command: object) -> bool:
+def _valid_health_command(command: object, *, successor=False) -> bool:
     if type(command) is not StartHealthEffectAttempt:
         return False
     try:
-        return (_valid_start_command(command.start)
+        from control_plane_kit_core.planning.saga import is_health_reobservation_operation
+        return (_valid_start_command(command.start, reobservation=successor)
+            and (not successor or is_health_reobservation_operation(command.start.intent.operation))
             and is_signed_management_health_operation(command.start.intent.operation)
             and _valid_context(command.context)
             and command.context.workspace_id == command.start.intent.source.workspace_id

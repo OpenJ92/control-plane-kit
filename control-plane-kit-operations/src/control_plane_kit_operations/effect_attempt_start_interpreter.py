@@ -129,6 +129,17 @@ class EffectAttemptStartService:
                 return self._execute(command, None, command_context, managed_target)
         return self._execute(command, None, command_context, managed_target)
 
+    def _prepare_signed_successor(self, uow, command, request, plan, started, clock):
+        """The recovery coordinator owns the approval, fence and atomic attempt insertion."""
+        from .effect_attempt_start import HealthReobservationStart
+        if type(command.start) is not HealthReobservationStart:
+            raise EffectAttemptStartDenied(_AUTHORITY_ERROR)
+        admission = admit_health_start(uow.stores, command, request, plan,
+            ActivityEventKind.STEP_OBSERVATION_RESTARTED, self._health_receiver_decoders)
+        write = build_health_start(admission, command, started, health_interval(clock),
+            self._id_factory(), self._id_factory(), self._id_factory())
+        return retain_health_start(uow, write, started)
+
     def execute_health(
         self,
         command: StartHealthEffectAttempt,

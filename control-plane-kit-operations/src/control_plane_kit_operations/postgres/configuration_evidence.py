@@ -95,7 +95,13 @@ def _active_read(connection):
             raise _Unavailable
         composed = _COMPOSED_READ.get()
         if composed is not None:
-            if composed.connection is not connection or composed.accounting is not current:
+            if composed.connection is not connection:
+                # The preparation owner wraps this same connection solely to
+                # distinguish adapter exceptions from invalid stored evidence.
+                from .health_effect_preparation_store import _OwnerReadBoundary
+                if type(connection) is not _OwnerReadBoundary or connection.connection is not composed.connection:
+                    raise _Unavailable
+            if composed.accounting is not current:
                 raise _Unavailable
             return composed
         return _EvidenceRead(connection)

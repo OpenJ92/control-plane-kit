@@ -650,6 +650,22 @@ def _require_signed_reobservation(connection, original, attempt, outcome):
     from .stores import PostgresStoreBundle
 
     stores = PostgresStoreBundle(connection)
+    from control_plane_kit_core.planning import WaitForHealthy
+    if type(original.intent.operation) is not WaitForHealthy:
+        from control_plane_kit_operations.health_reobservation import signed_family, signed_successor_approval
+        from control_plane_kit_operations.health_signing_authority import _target, _require_health_verdict_for_result
+        marker = stores.execution.original_final_invocation(original.identity,
+            original_event_id=attempt.original_start_event.event_id, request_fingerprint=original.request_fingerprint,
+            kind=Kind.SIGNED_HEALTH_TRANSPORT)
+        link = signed_successor_approval(stores, attempt, original.intent, marker)
+        if type(outcome) is not ExecutionEffectOutcome or outcome.effect_id != marker.original_event_id:
+            raise OperationsRecordError("signed observation outcome changed")
+        if outcome.status.value != "uncertain":
+            preparation, _ = signed_family(stores, original.identity, marker)
+            plan = stores.activity_history.get_plan(link["plan_id"])
+            selected, _, _, declaration, _, _ = _target(stores, plan, original.intent, preparation)
+            _require_health_verdict_for_result(preparation, declaration, selected.operation, marker, outcome.result)
+        return
     marker = stores.execution.original_final_invocation(original.identity,
         original_event_id=attempt.original_start_event.event_id, request_fingerprint=original.request_fingerprint,
         kind=Kind.ORDINARY_VERIFICATION_ACQUISITION)
@@ -677,10 +693,10 @@ def _require_intent_membership(outcome, attempt, observations, workspace_id, req
         raise OperationsRecordError("effect attempt outcome membership is invalid")
     _require_original_installation_outcome(intent_record, attempt, outcome,
         original_plan=original_plan, request=request)
-    from control_plane_kit_core.planning import WaitForHealthy
+    from control_plane_kit_core.planning.saga import is_health_reobservation_operation
     restarted = attempt.original_start_event.kind.value == "step_observation_restarted"
     native = (type(outcome) is NativeConnectionEffectOutcome
-              or (restarted and type(intent_record.intent.operation) is not WaitForHealthy))
+              or (restarted and not is_health_reobservation_operation(intent_record.intent.operation)))
     if not native and not any(type(item) is VerificationCompleted for item in outcome.endpoint_observations):
         return
     expected = effect_outcome_observation_records(outcome, attempt, workspace_id=workspace_id,

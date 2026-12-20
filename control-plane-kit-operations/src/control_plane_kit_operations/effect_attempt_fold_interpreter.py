@@ -386,8 +386,8 @@ def _execute_fold_once(
             raise EffectAttemptFoldConflict(_REPLAY_ERROR)
         if handoff is None:
             if attempt.original_start_event.kind is ActivityEventKind.STEP_OBSERVATION_RESTARTED:
-                from control_plane_kit_core.planning import WaitForHealthy
-                if type(stores.effect_attempt_intents.get(identity).intent.operation) is WaitForHealthy:
+                from control_plane_kit_core.planning.saga import is_health_reobservation_operation
+                if health is None and is_health_reobservation_operation(stores.effect_attempt_intents.get(identity).intent.operation):
                     raise EffectAttemptFoldDenied("fresh health observation requires its signed check evidence")
             _require_transition_authority(command, fence, attempt, guarded is not None)
         elif health_handoff:
