@@ -5,13 +5,13 @@ import re
 
 from control_plane_kit_core.identity import PrincipalIdentity, PrincipalKind, TrustedCommandContext
 from control_plane_kit_core.operations import EffectAttemptIdentity, EffectAttemptStatus, RunId
-from control_plane_kit_core.operations.lifecycle import ActivityEventKind, LifecycleOperationKind
-from control_plane_kit_core.planning import WaitForHealthy
+from control_plane_kit_core.operations.lifecycle import ActivityEventKind, ActivityRunStatus, LifecycleOperationKind
+from control_plane_kit_core.planning import WaitForHealthy, derive_schedule
 from control_plane_kit_core.planning.saga import is_health_reobservation_operation, project_activity_journal
 from control_plane_kit_operations.activity_journal import activity_journal_events
 from control_plane_kit_operations._execution_lease_recovery_support import locked_recovery_approval
 from control_plane_kit_operations.execution_invocations import (
-    ExecutionInvocationDisposition as Disposition, ExecutionInvocationKind as Kind,
+    ExecutionInvocationConflict, ExecutionInvocationDisposition as Disposition, ExecutionInvocationKind as Kind,
     ExecutionInvocationOutcome as Outcome, SIGNED_CHECK_SCOPES, signed_health_invocation_target_fingerprint,
 )
 from control_plane_kit_operations.execution_leases import ExecutionLeaseFence
@@ -21,7 +21,7 @@ from control_plane_kit_operations.prepared_replacement_handoff import (
     _ordinary_route, _ordinary_slot_is_exclusive, _require, _target,
 )
 from control_plane_kit_operations.prepared_replacement_handoff_approval import _require_permission
-from control_plane_kit_operations.records import ExecutionCommandReceiptStatus, OperationActionRecord
+from control_plane_kit_operations.records import CoordinatorStatus, ExecutionCommandReceiptStatus, OperationActionRecord
 from control_plane_kit_operations.runtime_authorities import RegisteredRuntimeAuthorityStatus
 from control_plane_kit_operations.workspace_permissions import WorkspacePermissionDenied, permission_fingerprint
 
@@ -180,6 +180,101 @@ def _require_original_signed_start(stores, plan, start):
              and projection.in_flight == activity_journal_events((start,))
              and not projection.uncertain and not projection.compensation_in_flight
              and not projection.compensation_uncertain, "journal does not identify the original signed start")
+
+
+def verified_observation_links(stores, request, run, plan, events):
+    """Reconstruct authorized worker changes using only this journal prefix."""
+    from control_plane_kit_operations.advancement import (
+        CurrentGraphAdvancementIncomplete, _recorded_health_successors,
+    )
+    from control_plane_kit_operations.lifecycle import RunLifecycleConflict
+
+    if not any(e.kind is ActivityEventKind.STEP_OBSERVATION_RESTARTED for e in events):
+        return {}
+    try:
+        successors = _recorded_health_successors(stores, plan.plan, run, events)
+        return {attempt.state.identity.activity_id: _renewal_fences(stores, request, plan, attempt, events)
+                for attempt in successors}
+    except (CurrentGraphAdvancementIncomplete, ExecutionInvocationConflict, KeyError, ValueError):
+        raise RunLifecycleConflict("run still has unresolved execution work") from None
+
+
+def _renewal_fences(stores, request, plan, second, events):
+    """Recover the worker chain for an already verified terminal second read."""
+    from control_plane_kit_operations.prepared_replacement_handoff_approval import load_handoff
+
+    prior = second.state.prior_attempt
+    first = stores.effect_attempts.get(prior)
+    original = stores.effect_attempt_intents.get(prior)
+    intent = original.intent
+    _require(first.state.identity == prior and first.state.status is EffectAttemptStatus.STARTED
+             and first.latest_transition_event == first.original_start_event and first.state.recovery_decision is None
+             and second.state.prior_attempt == prior and first.state.request_fingerprint == original.request_fingerprint
+             and second.state.request_fingerprint == original.request_fingerprint
+             and original.original_start_event == first.original_start_event
+             and original.request_id == request.identity.request_id and intent.source.plan_id == plan.plan_id
+             and plan.plan.activity(intent.activity_id).operation == intent.operation,
+             "observation predecessor changed")
+    http = type(intent.operation) is WaitForHealthy
+    marker = stores.execution.original_final_invocation(prior,
+        original_event_id=first.original_start_event.event_id, request_fingerprint=original.request_fingerprint,
+        kind=Kind.ORDINARY_VERIFICATION_ACQUISITION if http else Kind.SIGNED_HEALTH_TRANSPORT)
+    _require(marker is not None, "original observation missing")
+    link = load_health_reobservation(stores, _authorization_id(marker.invocation_id))
+    worker = ExecutionLeaseFence(first.state.fence.worker_id, first.state.fence.generation)
+    successor = ExecutionLeaseFence(second.state.fence.worker_id, second.state.fence.generation)
+    receipt = stores.execution.command_receipt_for_idempotency(prior.run_id.value, "reobservation-" + marker.invocation_id)
+    _require(link is not None and link["status"] == "approved" and link["workspace_id"] == request.identity.workspace_id
+             and link["request_id"] == request.identity.request_id and link["plan_id"] == plan.plan_id
+             and link["session_id"] == plan.session_id and link["run_id"] == prior.run_id.value
+             and link["activity_id"] == prior.activity_id and link["attempt"] == prior.attempt == 1
+             and link["original_event_id"] == marker.original_event_id
+             and link["original_request_fingerprint"] == marker.request_fingerprint
+             and link["approval_request_id"] == request.approval_request_id
+             and link["approval_decision_id"] == request.approval_decision_id
+             and receipt is not None and receipt.status is ExecutionCommandReceiptStatus.COMPLETED
+             and receipt.managed_intent is not None and receipt.max_effects == 1
+             and receipt.result.effects_attempted == 1 and receipt.initial_run.plan_id == plan.plan_id
+             and receipt.initial_run.admission.request_id == request.identity.request_id
+             and link["next_worker_identity"] == receipt.managed_intent.actor.descriptor()
+             and link["next_worker_id"] == receipt.worker_id == successor.worker_id
+             and link["next_generation"] == receipt.claim_generation == successor.generation,
+             "observation command or authorization changed")
+    # The receipt describes the instant of the second return. A later failure
+    # elsewhere in this run cannot change the result at that boundary.
+    prefix = tuple(e for e in events if e.ordinal <= second.latest_transition_event.ordinal)
+    state = project_activity_journal(plan.plan, activity_journal_events(prefix)).state
+    schedule = derive_schedule(plan.plan, state)
+    result = receipt.result
+    _require(result.run.run_id == prior.run_id.value and (
+        (schedule.failed and second.latest_transition_event.kind is ActivityEventKind.STEP_FAILED
+         and result.status is CoordinatorStatus.FAILED and result.run.status is ActivityRunStatus.FAILED
+         and result.activity_id is None)
+        or (schedule.successful and result.status is CoordinatorStatus.COMPLETED
+         and result.run.status is ActivityRunStatus.SUCCEEDED and result.activity_id is None)
+        or (not schedule.failed and schedule.ready and result.status is CoordinatorStatus.PROGRESSED
+            and result.run.status is ActivityRunStatus.RUNNING
+            and result.activity_id == schedule.ready[0].activity_id.value)),
+        "observation receipt contradicts its journal checkpoint")
+    sender = ExecutionLeaseFence(link["original_worker_id"], link["original_generation"])
+    if http:
+        # Acquisition may belong to A while the checks were transferred to B.
+        # The original family verifies B's actual calls against that handoff.
+        runtime = stores.runtime_authorities.get_registration(marker.workspace_id, intent.authority_ref,
+                                                              marker.runtime_registration_id)
+        profile = ordinary_verification_invocation_profile(intent, original_event_id=marker.original_event_id,
+                                                          runtime_authority=runtime, plan=plan)
+        rows = stores.execution.ordinary_verification_invocations(marker, profile)
+        _require(permission_fingerprint({"rows": [r.descriptor() for r in rows]}) == link["family_fingerprint"],
+                 "approved HTTP observation changed")
+        handoff = load_handoff(stores, marker.invocation_id)
+        if handoff is not None:
+            _require(handoff["original_worker_id"] == worker.worker_id and handoff["original_generation"] == worker.generation
+                     and handoff["next_worker_id"] == sender.worker_id and handoff["next_generation"] == sender.generation,
+                     "original HTTP worker handoff changed")
+            return worker, sender, successor
+    _require(worker == sender, "observation worker changed")
+    return worker, successor
 
 
 def _signed_route(stores, request, intent, marker, preparation, *, lock):

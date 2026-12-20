@@ -81,7 +81,7 @@ class PostgresExecutionStore:
     def __init__(self, connection: PostgresConnection) -> None:
         self._connection = connection
 
-    def effects_settled_for_lease_renewal(self, run_id: str) -> bool:
+    def effects_settled_for_lease_renewal(self, run_id: str, *, allocations=frozenset(), covered=frozenset()) -> bool:
         """Called under the request and run locks, after validating the journal."""
         # A late reply to a credential read cannot itself authorize dispatch. It
         # must belong to the very attempt whose effect and return were recorded.
@@ -89,7 +89,7 @@ class PostgresExecutionStore:
             """
             WITH settled AS (
                 SELECT a.activity_id, a.attempt, a.original_event_id, a.request_fingerprint,
-                       a.latest_event_id
+                       a.latest_event_id, a.prior_run_id, a.prior_activity_id, a.prior_attempt
                 FROM cpk_effect_attempts a
                 JOIN cpk_effect_attempt_outcomes o USING (run_id, activity_id, attempt)
                 WHERE a.run_id = %s AND a.status = 'succeeded' AND o.status = a.status
@@ -101,10 +101,19 @@ class PostgresExecutionStore:
             SELECT NOT EXISTS (
                 SELECT 1 FROM cpk_effect_attempts a WHERE a.run_id = %s AND NOT EXISTS (
                     SELECT 1 FROM settled s WHERE (s.activity_id,s.attempt) = (a.activity_id,a.attempt))
+                -- The original read stays open in history. Never use it to
+                -- excuse a pending invocation in the independent check below.
+                AND NOT (a.activity_id = ANY(%s::text[]) AND a.attempt = 1 AND a.status = 'started'
+                    AND a.original_event_id = a.latest_event_id
+                    AND NOT EXISTS (SELECT 1 FROM cpk_effect_attempt_outcomes o
+                        WHERE (o.run_id,o.activity_id,o.attempt) = (a.run_id,a.activity_id,a.attempt))
+                    AND EXISTS (SELECT 1 FROM settled s WHERE s.attempt = 2
+                        AND (s.prior_run_id,s.prior_activity_id,s.prior_attempt) = (a.run_id,a.activity_id,a.attempt)
+                        AND s.activity_id = a.activity_id AND s.request_fingerprint = a.request_fingerprint))
             ) AND NOT EXISTS (
                 SELECT 1 FROM cpk_activity_events e WHERE e.run_id = %s AND (
                     e.event_type = 'step_uncertainty_resolved_succeeded' OR (
-                        e.event_type = 'step_succeeded' AND NOT EXISTS (
+                        e.event_type = 'step_succeeded' AND e.event_id <> ALL(%s::text[]) AND NOT EXISTS (
                             SELECT 1 FROM settled s WHERE s.latest_event_id = e.event_id
                               AND s.activity_id = (e.payload ->> 'activity_id')
                         )
@@ -119,7 +128,7 @@ class PostgresExecutionStore:
                                AND s.request_fingerprint = i.request_fingerprint))
             )
             """,
-            (run_id, run_id, run_id, run_id),
+            (run_id, run_id, list(covered), run_id, list(allocations), run_id),
         ).fetchone()
         return row[0]
 

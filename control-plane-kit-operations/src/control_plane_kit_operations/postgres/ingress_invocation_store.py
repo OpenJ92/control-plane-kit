@@ -12,9 +12,10 @@ from control_plane_kit_operations.execution_invocations import (
 )
 from control_plane_kit_operations.ingress_invocations import (
     IngressInvocationContextRecord, IngressInvocationResultRecord, INGRESS_KINDS,
-    validate_ingress_result, require, _canonical,
+    validate_ingress_result, require, _canonical, custody_receipt_from_descriptor,
 )
 from control_plane_kit_operations.records import ExecutionCommandReceiptStatus, OperationsRecordError
+from control_plane_kit_operations.secret_providers import generated_secret_reference_candidate
 from .temporal import encode_postgres_timestamp, decode_postgres_timestamp
 
 _CONTEXT_COLUMNS = (
@@ -168,6 +169,68 @@ class IngressInvocationStore:
                 purpose=original.purpose, source_run_id=original.source_run_id,
                 source_activity_id=original.source_activity_id, source_event_id=original.source_event_id) == original)
         return authorization
+
+    def require_allocation_fold(self, context, facts, resource, secret):
+        """Shared custody and provider evidence for history and renewal."""
+        require(resource is not None and secret is not None and set(facts) == {"provider-created", "custody-write-returned"})
+        provider, custody = facts["provider-created"], facts["custody-write-returned"]
+        receipt = custody_receipt_from_descriptor(custody["receipt"])
+        require(resource.workspace_id == context.workspace_id and resource.ingress_id == context.ingress_id
+            and resource.authority_ref == context.ingress.authority_ref
+            and resource.hostname == context.ingress.hostname and resource.zone_id == context.authority.zone_id
+            and resource.lifecycle == context.ingress.lifecycle and resource.tunnel_id == provider["tunnel_id"]
+            and resource.dns_record_id == provider["dns_record_id"]
+            and (secret.custody_id, secret.provider_registration_id, secret.secret_ref,
+                secret.provider_version_id, secret.provider_version_number) == (receipt.custody_id,
+                receipt.provider_registration_id, receipt.reference, receipt.version_id, receipt.version_number))
+        # Rebuild the original create-only admission. A later registration can
+        # have the same provider and reference but belong to a different receipt.
+        expected = generated_secret_reference_candidate(grant=context.custody_grant,
+            receipt=receipt, admitted_at=secret.recorded_at)
+        require(secret.reference_registration_id == expected.registration_id)
+        rows = bounded_rows(self._connection, "cpk_secret_references", (("status", "text", 64),),
+            "registration_id=%s AND workspace_id=%s AND secret_reference=%s AND provider_registration_id=%s "
+            "AND allowed_intents=%s AND admitted_by=%s AND admitted_at=%s "
+            "AND supersedes_registration_id IS NULL AND metadata=%s",
+            (expected.registration_id, expected.workspace_id, expected.reference.reference_id,
+             expected.provider_registration_id, Jsonb([intent.value for intent in expected.allowed_intents]),
+             expected.admitted_by, encode_postgres_timestamp(expected.admitted_at), Jsonb(dict(expected.metadata))))
+        require(len(rows) == 1 and rows[0][0] in ("active", "revoked", "superseded"))
+        return rows[0][0]
+
+    def require_settled_allocation(self, stores, workspace_id, start, terminal):
+        """Join an allocation's success to its own admitted calls and persisted resources."""
+        from control_plane_kit_operations.ingress_authorities import GeneratedSecretPurpose
+
+        context = self.context_for_original_event(workspace_id, start.run_id, start.event_id)
+        require(context is not None and context.operation == "allocate")
+        self.require_owners(context)
+        receipt = stores.execution.command_receipt_for_idempotency(start.run_id, context.command.idempotency_key)
+        generation = start.evidence.descriptor().get("claim_generation")
+        require(receipt.status is ExecutionCommandReceiptStatus.COMPLETED
+                and type(generation) is int and generation == receipt.claim_generation
+                and start.activity_id == context.activity_id == terminal.activity_id
+                and start.ordinal < terminal.ordinal)
+        calls = self.invocations(context)
+        require(len(calls) == len(context.sequence) and all(
+            call.disposition is Disposition.ADMITTED and call.outcome is Outcome.RETURNED for call in calls))
+        facts = {r.descriptor()["tag"]: r.descriptor() for r in self.results_for_context(context)}
+        resource = stores.ingress_resources.require_active_cloudflare(workspace_id, context.ingress_id)
+        require((resource.source_run_id, resource.source_activity_id, resource.source_event_id)
+                == (start.run_id, start.activity_id, start.event_id))
+        secret = stores.generated_ingress_secrets.get_by_source(workspace_id=workspace_id,
+            purpose=GeneratedSecretPurpose.CLOUDFLARED_TUNNEL_TOKEN, source_run_id=start.run_id,
+            source_activity_id=start.activity_id, source_event_id=start.event_id)
+        require(self.require_allocation_fold(context, facts, resource, secret) == "active"
+                and secret.recorded_at == calls[-1].completed_at)
+        desired = DEFAULT_GRAPH_CODEC.decode(stores.realized_graphs.get(context.desired_projection_id).graph_descriptor)
+        require(resource.runtime_id == desired.node(context.ingress.connector_node_id).runtime_id)
+        details = dict(provider_kind=resource.provider_kind.value, ingress_id=context.ingress_id,
+            runtime_id=resource.runtime_id, hostname=resource.hostname, tunnel_id=resource.tunnel_id,
+            dns_record_id=resource.dns_record_id, lifecycle=resource.lifecycle.value,
+            connector_material_recorded=True)
+        require(terminal.evidence.canonical_json == type(terminal.evidence).from_mapping(
+            dict(claim_generation=generation, details=details)).canonical_json)
 
     def invocations(self, context):
         from .execution import _INVOCATION_COLUMNS, _invocation_row

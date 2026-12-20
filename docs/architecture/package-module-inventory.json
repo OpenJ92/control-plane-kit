@@ -300,7 +300,9 @@
         "control_plane_kit_core.planning.saga",
         "control_plane_kit_operations.managed_effect_plan",
         "control_plane_kit_operations.managed_runtime_assignments",
-        "control_plane_kit_operations.activity_journal"
+        "control_plane_kit_operations.activity_journal",
+        "control_plane_kit_operations.advancement",
+        "control_plane_kit_operations.lifecycle"
       ],
       "known_package_consumers": [
         "control_plane_kit_operations.cpk_server",
@@ -862,12 +864,14 @@
         "control_plane_kit_core.secrets",
         "control_plane_kit_core.topology",
         "control_plane_kit_operations.execution_invocations",
+        "control_plane_kit_operations.ingress_authorities",
         "control_plane_kit_operations.ingress_invocations",
         "control_plane_kit_operations.postgres.current_data_validation",
         "control_plane_kit_operations.postgres.execution",
         "control_plane_kit_operations.postgres.stores",
         "control_plane_kit_operations.postgres.temporal",
-        "control_plane_kit_operations.records"
+        "control_plane_kit_operations.records",
+        "control_plane_kit_operations.secret_providers"
       ],
       "known_package_consumers": [
 
@@ -13269,7 +13273,8 @@
         "control_plane_kit_operations.activity_run_retry",
         "control_plane_kit_operations.execution_leases",
         "control_plane_kit_operations.lifecycle",
-        "control_plane_kit_operations.records"
+        "control_plane_kit_operations.records",
+        "control_plane_kit_core.planning.saga"
       ],
       "known_package_consumers": [
         "control_plane_kit_operations.activity_run_retry_interpreter",
@@ -13306,7 +13311,8 @@
         "control_plane_kit_operations._execution_lease_recovery_support",
         "control_plane_kit_operations.activity_run_retry",
         "control_plane_kit_operations.lifecycle",
-        "control_plane_kit_operations.records"
+        "control_plane_kit_operations.records",
+        "control_plane_kit_operations.health_reobservation"
       ],
       "known_package_consumers": [
         "control_plane_kit_operations"
@@ -13348,7 +13354,9 @@
         "control_plane_kit_operations.lifecycle",
         "control_plane_kit_operations.records",
         "control_plane_kit_operations.workflows",
-        "control_plane_kit_operations.workspace_permissions"
+        "control_plane_kit_operations.workspace_permissions",
+        "control_plane_kit_operations.execution_invocations",
+        "control_plane_kit_operations.health_reobservation"
       ],
       "known_package_consumers": [
         "control_plane_kit_operations",
@@ -13878,7 +13886,8 @@
         "control_plane_kit_operations.postgres.secret_provider_store",
         "control_plane_kit_operations.runtime_management_targets",
         "control_plane_kit_operations.secret_providers",
-        "control_plane_kit_core.planning.saga"
+        "control_plane_kit_core.planning.saga",
+        "control_plane_kit_operations.postgres.configuration_evidence"
       ],
       "known_package_consumers": [
         "control_plane_kit_operations.postgres.stores",
@@ -14635,7 +14644,9 @@
         "control_plane_kit_operations.postgres.configuration_cleanup_read_ceilings",
         "control_plane_kit_operations.configuration_preparation",
         "control_plane_kit_operations.postgres.",
-        "control_plane_kit_operations.postgres.configuration_evidence"
+        "control_plane_kit_operations.postgres.configuration_evidence",
+        "control_plane_kit_operations.health_reobservation",
+        "control_plane_kit_operations.postgres.stores"
       ],
       "known_package_consumers": [
         "control_plane_kit_operations.postgres.execution",

@@ -13,4 +13,10 @@ B1 source integration is implemented. The full owning Docker gate and independen
 
 ## Evidence accounting in #2174
 
+When another reader also has a returned-value limit, `limit_returned_values`
+can constrain nested fetches. The tighter remaining ceiling applies before
+SQL, including length probes. Exiting the scope restores the previous
+ceiling and retains actual charges on the command ledger. See the cancelled
+receiver history check in #2210.
+
 A query reserves a byte footprint for its projected values, identities, scalar markers and statement. The length probe uses the smaller of its declared row bound and the rows that fit the remaining bytes. Fetching the maximum of a shortened prefix cannot establish completeness. Repeated reads continue to consume accounted bytes.

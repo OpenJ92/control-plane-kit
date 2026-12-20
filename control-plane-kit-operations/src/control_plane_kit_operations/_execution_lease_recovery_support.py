@@ -134,6 +134,8 @@ def require_recovery_eligible_journal(
     run: ActivityRunRecord,
     plan: ActivityPlanRecord,
     events: tuple[ActivityEventRecord, ...],
+    *,
+    observation_fences: Mapping[str, tuple[ExecutionLeaseFence, ...]] | None = None,
 ) -> ExecutionSchedule | None:
     if (
         type(decision_kind) is not RecoveryDecisionKind
@@ -144,7 +146,7 @@ def require_recovery_eligible_journal(
         != tuple(range(1, len(events) + 1))
     ):
         raise RunLifecycleConflict("retained run journal is invalid")
-    base_events = _journal_without_recovery_pairs(events, expected_fence, plan)
+    base_events = _journal_without_recovery_pairs(events, expected_fence, plan, observation_fences)
     if base_events is None:
         raise RunLifecycleConflict("retained run journal is invalid")
     try:
@@ -371,8 +373,9 @@ def _journal_without_recovery_pairs(
     events: tuple[ActivityEventRecord, ...],
     expected_fence: ExecutionLeaseFence,
     plan: ActivityPlanRecord,
+    observation_fences=None,
 ) -> tuple[ActivityEventRecord, ...] | None:
-    historical = _historical_recovery_journal(events, plan)
+    historical = _historical_recovery_journal(events, plan, observation_fences)
     if historical is None:
         return None
     base_events, has_prior_recovery, prior_replacement = historical
@@ -381,8 +384,12 @@ def _journal_without_recovery_pairs(
     return base_events
 
 
-def _historical_recovery_journal(events, plan):
+def _historical_recovery_journal(events, plan, observation_fences=None):
     """Retained pair association only, without requiring today's lease fence."""
+    from control_plane_kit_core.planning.saga import is_health_reobservation_operation
+
+    health = {a.activity_id.value for a in plan.plan.activities if is_health_reobservation_operation(a.operation)}
+    remaining = dict(observation_fences or {})
     base_events: list[ActivityEventRecord] = []
     has_prior_recovery = False
     prior_replacement: ExecutionLeaseFence | None = None
@@ -395,6 +402,17 @@ def _historical_recovery_journal(events, plan):
         if decision.kind is not ActivityEventKind.RECOVERY_DECISION_RECORDED:
             if decision.kind in _RECOVERY_EVENT_KINDS:
                 return None
+            if (decision.kind is ActivityEventKind.STEP_OBSERVATION_RESTARTED
+                    and decision.activity_id in health):
+                # Approval changes the claim without writing a lease-renewal pair.
+                # Splice only a validated change at this exact journal position.
+                link = remaining.pop(decision.activity_id, None)
+                if not link or (has_prior_recovery and link[0] != prior_replacement):
+                    return None
+                if any(b.generation != a.generation + 1 for a, b in zip(link, link[1:])) or len(link) < 2:
+                    return None
+                has_prior_recovery = True
+                prior_replacement = link[-1]
             base_events.append(decision)
             run_opened = (
                 run_opened or decision.kind is ActivityEventKind.RUN_OPENED
@@ -443,6 +461,8 @@ def _historical_recovery_journal(events, plan):
         has_prior_recovery = True
         prior_replacement = recovery.replacement_fence
         index += 2
+    if remaining:
+        return None
     return tuple(base_events), has_prior_recovery, prior_replacement
 
 

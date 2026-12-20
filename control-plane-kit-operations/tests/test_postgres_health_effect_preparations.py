@@ -67,6 +67,32 @@ class RecordingConnection:
 
 
 class PostgresHealthEffectPreparationTests(PostgresHealthEffectPreparationFixture, unittest.TestCase):
+    def test_recovery_refuses_preparation_before_fetching_its_payload(self):
+        from control_plane_kit_operations.postgres.configuration_evidence import _joined_read, _ValueLimitExceeded
+
+        record = self.persist_health()
+        connection = RecordingConnection(self.connection)
+        with _joined_read(connection) as read:
+            with self.assertRaises(_ValueLimitExceeded), read.limit_returned_values(512):
+                self.health_store(connection).get(record.identity)
+            self.assertEqual(len(connection.queries), 1)
+            self.assertIn("octet_length", connection.queries[0])
+            self.assertEqual(connection.byte_lengths, [])
+            self.assertEqual(read.used.statements, 1)
+
+    def test_recovery_accounts_for_every_original_preparation_owner(self):
+        from control_plane_kit_operations.postgres.configuration_evidence import _joined_read
+
+        record = self.persist_health()
+        connection = RecordingConnection(self.connection)
+        with _joined_read(connection) as read, read.limit_returned_values(16 * 1024 * 1024):
+            self.assertEqual(self.health_store(connection).get(record.identity), record)
+            for table in ("cpk_delegation_signing_keys", "cpk_secret_use_authorizations",
+                          "cpk_secret_references", "cpk_secret_providers"):
+                self.assertTrue(any(table in sql for sql in connection.queries), table)
+            self.assertEqual(read.used.statements, len(connection.queries))
+            self.assertGreaterEqual(read.used.value_octets, sum(connection.byte_lengths) + sum(connection.text_lengths))
+
     def test_restart_exact_bytes_bundle_and_duplicate_attempt_do_not_renew(self):
         record = self.persist_health()
         codec = self.api().HealthEffectPreparationCodec()

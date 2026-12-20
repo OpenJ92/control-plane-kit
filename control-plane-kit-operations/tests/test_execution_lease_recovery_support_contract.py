@@ -44,6 +44,7 @@ class ExecutionLeaseRecoverySupportContractTests(unittest.TestCase):
                 "run",
                 "plan",
                 "events",
+                "observation_fences",
             ),
             "require_replay_run_evolution": (
                 "stores",

@@ -119,12 +119,16 @@ class ActivityRunRetryCommandService:
             )
             _, _, plan = locked_recovery_approval(stores, request)
             _require_receiver_execution_permission(stores, request, guard)
+            from control_plane_kit_operations.health_reobservation import verified_observation_links
+
+            events = _events_for_run(stores, prior_run.run_id)
             require_recovery_eligible_journal(
                 RecoveryDecisionKind.RETRY_AS_NEW_RUN,
                 command.expected_fence,
                 prior_run,
                 plan,
-                _events_for_run(stores, prior_run.run_id),
+                events,
+                observation_fences=verified_observation_links(stores, request, prior_run, plan, events),
             )
 
             observation = stores.execution.observe_request_lease_for_update(

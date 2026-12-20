@@ -6,7 +6,7 @@ from control_plane_kit_core.secrets import SecretUseIntent
 from control_plane_kit_core.topology import DEFAULT_GRAPH_CODEC
 from control_plane_kit_operations.execution_invocations import ExecutionInvocationOutcome as Outcome
 from control_plane_kit_operations.ingress_authorities import CloudflareZoneIngressAuthorityCodec, OwnedIngressResourceStatus
-from control_plane_kit_operations.ingress_invocations import require, _canonical, custody_receipt_from_descriptor
+from control_plane_kit_operations.ingress_invocations import require, _canonical
 from control_plane_kit_operations.records import ManagedExecutionCommandIntent
 from control_plane_kit_operations.read_pages import ReadPage, ReadPageCandidate, OrdinalReadCursor, ReadCollection
 from control_plane_kit_operations.read_services.errors import ReadModelError
@@ -262,22 +262,7 @@ class RunEventsSnapshot:
                 else "not-folded-by-this-command"), resource.status.value
         if resource is None and secret is None:
             return "not-recorded", "absent"
-        require(resource is not None and secret is not None and set(facts) == {"provider-created", "custody-write-returned"})
-        provider, custody = facts["provider-created"], facts["custody-write-returned"]
-        receipt = custody_receipt_from_descriptor(custody["receipt"])
-        require(resource.workspace_id == context.workspace_id and resource.ingress_id == context.ingress_id
-            and resource.authority_ref == context.ingress.authority_ref
-            and resource.hostname == context.ingress.hostname and resource.zone_id == context.authority.zone_id
-            and resource.lifecycle == context.ingress.lifecycle and resource.tunnel_id == provider["tunnel_id"]
-            and resource.dns_record_id == provider["dns_record_id"]
-            and (secret.custody_id, secret.provider_registration_id, secret.secret_ref,
-                secret.provider_version_id, secret.provider_version_number) == (receipt.custody_id,
-                receipt.provider_registration_id, receipt.reference, receipt.version_id, receipt.version_number))
-        rows = self._rows("cpk_secret_references", (("workspace_id", "text", 2048),
-            ("secret_reference", "text", 1024), ("provider_registration_id", "identifier", 200),
-            ("status", "text", 64)), "registration_id=%s", (secret.reference_registration_id,))
-        require(len(rows) == 1 and rows[0][:3] == (context.workspace_id, receipt.reference.reference_id,
-            receipt.provider_registration_id) and rows[0][3] in ("active", "revoked", "superseded"))
+        self._ingress.require_allocation_fold(context, facts, resource, secret)
         return resource.status.value, resource.status.value
 
     def _summary(self, workspace_id, event):

@@ -36,6 +36,8 @@ from control_plane_kit_operations.execution_lease_recovery import (
     TakeOverExpiredExecutionClaim,
 )
 from control_plane_kit_operations.execution_leases import ExecutionLeaseFence
+from control_plane_kit_operations.execution_invocations import ExecutionInvocationConflict
+from control_plane_kit_operations.health_reobservation import verified_observation_links
 from control_plane_kit_operations.lifecycle import (
     _require_receiver_execution_permission,
     ExecutionLeaseDuration,
@@ -424,6 +426,24 @@ class _RecoveryCheckpoint:
     observed_at: str
 
 
+def _settled_allocations(stores, workspace_id, plan, events):
+    """Only provider-backed successes from the already verified journal count."""
+    from control_plane_kit_core.planning import AllocatePublicIngress
+
+    allocations = {a.activity_id.value for a in plan.plan.activities if type(a.operation) is AllocatePublicIngress}
+    successes = set()
+    for event in events:
+        if event.kind is not ActivityEventKind.STEP_SUCCEEDED or event.activity_id not in allocations:
+            continue
+        try:
+            start, = (e for e in events if e.activity_id == event.activity_id and e.kind is ActivityEventKind.STEP_STARTED)
+            stores.ingress_invocations.require_settled_allocation(stores, workspace_id, start, event)
+        except (ExecutionInvocationConflict, KeyError, ValueError):
+            raise RunLifecycleConflict("run still has unresolved execution work") from None
+        successes.add(event.event_id)
+    return frozenset(successes)
+
+
 def _inspect_claim(stores, locator, run_id, fence, kind):
     guard = (stores.graphs.lock_receiver_lifecycle(locator.identity.workspace_id)
              if kind is not RecoveryDecisionKind.ABANDON_EXPIRED_CLAIM else None)
@@ -439,14 +459,8 @@ def _inspect_claim(stores, locator, run_id, fence, kind):
     if guard is not None:
         _require_receiver_execution_permission(stores, request, guard)
     events = _events_for_run(stores, run.run_id)
-    schedule = require_recovery_eligible_journal(
-        kind,
-        fence,
-        run,
-        plan,
-        events,
-    )
-
+    links = verified_observation_links(stores, request, run, plan, events)
+    schedule = require_recovery_eligible_journal(kind, fence, run, plan, events, observation_fences=links)
     if kind is RecoveryDecisionKind.RENEW_EXPIRED_CLAIM and run.status is ActivityRunStatus.RUNNING:
         workspace = stores.workspaces.get(request.identity.workspace_id)
         if (plan.base_lineage is None or plan.desired_lineage is None
@@ -454,7 +468,9 @@ def _inspect_claim(stores, locator, run_id, fence, kind):
                 or workspace.desired_lineage != plan.desired_lineage
                 or workspace.desired_graph_revision != plan.desired_graph_revision):
             raise RunLifecycleConflict("the approved graph selection changed")
-        if not stores.execution.effects_settled_for_lease_renewal(run.run_id):
+        allocations = _settled_allocations(stores, request.identity.workspace_id, plan, events)
+        if not stores.execution.effects_settled_for_lease_renewal(
+                run.run_id, allocations=allocations, covered=frozenset(links)):
             raise RunLifecycleConflict("run still has unresolved execution work")
     observation = stores.execution.observe_request_lease_for_update(
         request.identity.request_id
@@ -511,8 +527,9 @@ def _replay(
             # Today's run may have completed. Validate the exact running prefix
             # that authorized the renewal, without consulting later successes.
             checkpoint = dataclasses.replace(run, status=ActivityRunStatus.RUNNING, settled_at=None)
+            links = verified_observation_links(stores, request, checkpoint, plan, before)
             require_recovery_eligible_journal(_decision_kind(command), command.expected_fence,
-                                              checkpoint, plan, before)
+                                              checkpoint, plan, before, observation_fences=links)
     result = _result(
         request,
         run,

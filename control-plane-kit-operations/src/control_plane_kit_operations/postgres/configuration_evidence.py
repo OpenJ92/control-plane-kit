@@ -27,6 +27,10 @@ class _Unavailable(ValueError):
     pass
 
 
+class _ValueLimitExceeded(RuntimeError):
+    """Keep a caller's transport refusal distinct from invalid stored evidence."""
+
+
 _COMPOSED_READ = ContextVar("cpk_configuration_composed_read", default=None)
 _INVOCATION_INPUTS = ContextVar("cpk_immutable_invocation_inputs", default=None)
 
@@ -108,6 +112,12 @@ def _active_read(connection):
     return None
 
 
+def _value_limited_read(connection):
+    """Select the joined reader when its caller also limits returned bytes."""
+    read = _active_read(connection)
+    return read if read is not None and read._value_ceiling is not None else None
+
+
 class _EvidenceRead:
     def __init__(self, connection, *, standalone=False):
         self.connection = connection
@@ -121,6 +131,18 @@ class _EvidenceRead:
             self.accounting = _ConfigurationAccounting()
         self.sources = {}
         self.refs = {}
+        self._value_ceiling = None
+
+    @contextmanager
+    def limit_returned_values(self, remaining):
+        """Apply a caller's additional byte ceiling to nested reads on this ledger."""
+        previous = self._value_ceiling
+        end = self.used.value_octets + remaining
+        self._value_ceiling = end if previous is None else min(previous, end)
+        try:
+            yield
+        finally:
+            self._value_ceiling = previous
 
     @property
     def used(self):
@@ -134,6 +156,8 @@ class _EvidenceRead:
         # Maxima are fixed by each owner's SQL projection/CASE/LIMIT. A nested
         # source read shares this same ledger; cache hits execute no statement.
         reserve = ConfigurationEvidenceFootprint(records * identities, octets, records * cells, 1)
+        if self._value_ceiling is not None and self.used.value_octets + octets > self._value_ceiling:
+            raise _ValueLimitExceeded
         decision = configuration_evidence_capacity(self.used.plus(reserve))
         if decision is not ConfigurationCapacityDecision.WITHIN_LIMITS:
             self.accounting.refused_limit = decision.value

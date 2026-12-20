@@ -51,6 +51,47 @@ class RunningLeaseBoundaryTests(unittest.TestCase):
         with self.assertRaises(RunLifecycleConflict):
             require_recovery_eligible_journal(*self.observation_checkpoint())
 
+    def test_only_the_exact_handoff_connects_renewals(self):
+        kind, original, run, plan, events = self.observation_checkpoint()
+        successor = ExecutionLeaseFence("successor", 3)
+        links = {"check": (original, successor)}
+        schedule = require_recovery_eligible_journal(kind, successor, run, plan, events, observation_fences=links)
+        self.assertEqual([a.activity_id.value for a in schedule.ready], ["last"])
+        wrong = ExecutionLeaseFence("somebody-else", 3)
+        gap = ExecutionLeaseFence("successor", 4)
+        for current, evidence in (
+            (original, links), (wrong, links), (gap, {"check": (original, gap)}),
+            (successor, {"check": (ExecutionLeaseFence("other", 2), successor)}),
+            (successor, {"first": (original, successor)}),
+        ):
+            with self.subTest(current=current, evidence=evidence), self.assertRaises(RunLifecycleConflict):
+                require_recovery_eligible_journal(kind, current, run, plan, events, observation_fences=evidence)
+
+    def test_later_failure_retains_the_proven_worker_change(self):
+        from dataclasses import replace
+
+        kind, original, run, plan, prefix = self.observation_checkpoint()
+        successor = ExecutionLeaseFence("successor", 3)
+        renewed = ExecutionLeaseFence("successor", 4)
+        decision = ExecutionLeaseRecoveryEvidence(kind, RunId("run"), successor, renewed)
+        events = list(prefix)
+        at = prefix[-1].occurred_at
+        for event, fields in (
+            (Event.RECOVERY_DECISION_RECORDED, {"recovery": decision}),
+            (Event.REQUEST_CLAIM_RENEWED, {}),
+            (Event.STEP_STARTED, {"activity_id": "last"}),
+            (Event.STEP_FAILED, {"activity_id": "last"}),
+            (Event.RUN_FAILED, {}),
+        ):
+            ordinal = len(events) + 1
+            events.append(ActivityEventRecord(str(ordinal), run.run_id, ordinal, event, at, **fields))
+        failed = replace(run, status=ActivityRunStatus.FAILED)
+        args = RecoveryDecisionKind.RETRY_AS_NEW_RUN, renewed, failed, plan, tuple(events)
+        require_recovery_eligible_journal(*args, observation_fences={"check": (original, successor)})
+        for missing in ({}, {"check": (original, ExecutionLeaseFence("other", 3))}):
+            with self.assertRaises(RunLifecycleConflict):
+                require_recovery_eligible_journal(*args, observation_fences=missing)
+
     def check_history(self, renewal_after_success, *, resolved=False):
         at = "2026-08-15T03:59:10Z"
         first = PlannedActivity(ActivityId("first"), StartRuntime(RuntimeTarget("one")))

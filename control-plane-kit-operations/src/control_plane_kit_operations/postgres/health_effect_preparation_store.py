@@ -61,9 +61,16 @@ class HealthEffectPreparationStore:
 
     def get(self, identity: EffectAttemptIdentity) -> HealthEffectPreparationRecord | ReceiverHealthEffectPreparationRecord:
         health_effect_attempt_wire_id(identity)  # exact nominal validation before SQL
-        row = self._connection.execute(_SELECT +
-            " WHERE run_id=%s AND activity_id=%s AND attempt=%s",
-            (identity.run_id.value, identity.activity_id, identity.attempt)).fetchone()
+        from .configuration_evidence import _value_limited_read
+        where = "run_id=%s AND activity_id=%s AND attempt=%s"
+        params = (identity.run_id.value, identity.activity_id, identity.attempt)
+        if (read := _value_limited_read(self._connection)) is not None:
+            columns = tuple((name, "bytes" if name == "preimage" else "int" if name == "attempt" else "text",
+                             16384 if name == "preimage" else 2048) for name in _COLUMNS)
+            rows = read.bounded_rows("cpk_health_effect_preparations", columns, where, params)
+            row = rows[0] if rows else None
+        else:
+            row = self._connection.execute(_SELECT + " WHERE " + where, params).fetchone()
         if row is None:
             raise KeyError("health effect preparation was not found")
         return _reconstruct(self._connection, row)
