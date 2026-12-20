@@ -61,15 +61,20 @@ class ManagedTeardownAdmissionTests(unittest.TestCase):
         original, = (p for p in products if p.reference.identity.key == member.metadata["product_identity"])
         product = original.descriptor_document.product
         lifecycle = ResourceLifecycle.owned_with_retained_data("records")
-        contract = replace(product.runtime_contract, lifecycle=lifecycle,
-            retained_data_mounts=(RetainedDataMount("records", "/var/lib/records"),))
-        registered = RegisteredProduct.from_document(workspace_id=original.workspace_id,
-            descriptor_document=ProductDescriptorCodec().encode_document(replace(product, runtime_contract=contract)),
-            source=original.source, imported_by=original.imported_by, imported_at=original.imported_at)
-        available = tuple(registered if p == original else p for p in products)
-        node = replace(member, lifecycle=lifecycle, metadata={**member.metadata,
-            "product_descriptor_digest": registered.reference.descriptor_sha256.value})
-        current = graph.update_node(node)
+        mounts = (RetainedDataMount("records", "/var/lib/records"),)
+
+        def selected(retention, bindings):
+            contract = replace(product.runtime_contract, lifecycle=retention, retained_data_mounts=bindings)
+            document = ProductDescriptorCodec().encode_document(replace(product, runtime_contract=contract))
+            registration = RegisteredProduct.from_document(workspace_id=original.workspace_id,
+                descriptor_document=document, source=original.source,
+                imported_by=original.imported_by, imported_at=original.imported_at)
+            candidate = graph.update_node(replace(member, lifecycle=retention, metadata={**member.metadata,
+                "product_descriptor_digest": registration.reference.descriptor_sha256.value}))
+            return candidate, tuple(registration if p == original else p for p in products)
+
+        current, available = selected(lifecycle, mounts)
+        node = current.node("api")
         transition = Deploy(validate_graph(current), validate_graph(empty))
         plan = derive_activity_plan(transition, profile=PROFILE)
         self.assertTrue(plan.ready_for_execution)
@@ -82,12 +87,20 @@ class ManagedTeardownAdmissionTests(unittest.TestCase):
 
         self.assertFalse(refused())
         self.assertTrue(refused(catalogue=products))
-        self.assertTrue(refused(catalogue=tuple(p for p in available if p != registered)))
+        self.assertTrue(refused(catalogue=tuple(p for p in products if p != original)))
         self.assertTrue(refused(candidate=replace(plan, activities=plan.activities[:-1])))
         changed = current.update_node(replace(node, lifecycle=ResourceLifecycle.owned_with_retained_data("other")))
         changed_plan = derive_activity_plan(Deploy(validate_graph(changed), validate_graph(empty)), profile=PROFILE)
         self.assertTrue(changed_plan.ready_for_execution)
         self.assertTrue(refused(changed, changed_plan))
+        for retention, bindings in ((lifecycle, ()),
+                (ResourceLifecycle.owned_with_retained_data("records", "unmapped"), mounts)):
+            with self.subTest(mounts=len(bindings)):
+                # The registered digest, image and lifecycle all match the graph.
+                base, catalogue = selected(retention, bindings)
+                candidate = derive_activity_plan(Deploy(validate_graph(base), validate_graph(empty)), profile=PROFILE)
+                self.assertTrue(candidate.ready_for_execution)
+                self.assertTrue(refused(base, candidate, catalogue))
 
     def test_explicit_lifecycle_rejects_removal_of_registered_retained_compute(self):
         from control_plane_kit_core.products import ProductDescriptorCodec
