@@ -775,6 +775,45 @@ class PostgresCoordinatorHealthInvocationTests(_CoordinatorManagementPermissionF
         self.assertEqual(marker.request_fingerprint, attempt.state.request_fingerprint)
         return marker, attempt, receipt
 
+    async def delayed_health_recording(self, *, missing_reply=False):
+        from control_plane_kit_operations.postgres import PostgresExecutionStore
+        from tests.health_signing_authority_fixture import timestamp
+        owner, command = await self.invocation_case()
+        self.assertIs(self.health_activity.operation.stage,
+                      ManagementBootstrapStage.AUTHENTICATED_MANAGEMENT_PATH)
+        if missing_reply:
+            self.health.transform_result = lambda _: None
+        original = PostgresExecutionStore.observe_request_lease_for_update
+        delayed = []
+
+        def observe(store, request_id):
+            observed = original(store, request_id)
+            if not self.health.final_calls:
+                return observed
+            preparation = self.health.invocations.started.preparation
+            after = timestamp(max(preparation.transit_grant.expires_at,
+                                  preparation.workload_grant.expires_at) + 1)
+            self.assertLess(after, observed.request.claim.lease_expires_at)
+            delayed.append(after)
+            return replace(observed, observed_at=after)
+
+        with mock.patch.object(PostgresExecutionStore, "observe_request_lease_for_update", observe):
+            result = await owner.execute_managed(command)
+        self.assertTrue(delayed)
+        marker, attempt, receipt = self.actual_final(command)
+        self.assertEqual(marker.outcome.value, "returned")
+        self.assertEqual(attempt.state.status.value, "uncertain" if missing_reply else "succeeded")
+        self.assertIs(receipt.status, ExecutionCommandReceiptStatus.COMPLETED)
+        self.assertEqual(await owner.execute_managed(command), result)
+        self.assertEqual(self.actual_final(command), (marker, attempt, receipt))
+        self.assertEqual(len(self.health.final_calls), 1)
+
+    async def test_delayed_health_recording_keeps_verified_result_without_redispatch(self):
+        await self.delayed_health_recording()
+
+    async def test_delayed_health_recording_return_without_verdict_is_uncertain(self):
+        await self.delayed_health_recording(missing_reply=True)
+
     async def test_original_bound_invocations_reach_signed_adapter_after_actual_start(self):
         from control_plane_kit_operations.execution_invocations import ExecutionInvocationOutcome
         owner, command = await self.invocation_case()
