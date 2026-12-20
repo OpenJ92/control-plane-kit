@@ -98,6 +98,28 @@ class PostgresLifecycleHealthFoldLockTests(
             future.result(timeout=1)
         self.assert_history_unchanged(before)
 
+    def test_health_fold_reuses_only_valid_receiver_bytes_until_transaction_exit(self):
+        from control_plane_kit_core.receiver_configuration import ReceiverNodeControlConfigurationCodec
+        codec = ReceiverNodeControlConfigurationCodec
+        parse = codec._decode_bytes
+        decoded = []
+
+        def record(instance, raw):
+            value = parse(instance, raw)
+            if value.target.workspace_id.value == self.runtime.workspace_id:
+                decoded.append(raw)
+            return value
+
+        command = self.health_fold()
+        with mock.patch.object(codec, "_decode_bytes", record):
+            result = self.fold(self.unit_of_work, command)
+            self.assertEqual(result.attempt.state.status.value, "succeeded")
+            self.assertGreater(len(decoded), 0)
+            self.assertEqual(len(decoded), len(set(decoded)))
+            before = len(decoded)
+            codec().decode_bytes(decoded[0])
+            self.assertEqual(len(decoded), before + 1)
+
     def test_terminal_health_replay_never_reads_latest_runtime_or_current_signing_authority(self):
         command = self.health_fold()
         result = self.fold(self.unit_of_work, command)
