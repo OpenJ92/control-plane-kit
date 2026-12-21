@@ -108,8 +108,15 @@ check. If every declared signed check returned and none has a recorded
 verdict, an operator can request fresh samples on the same run and activity.
 The original attempt retains its history.
 
+The same commands apply to a returned signed transport with no verdict at
+the `AUTHENTICATED_MANAGEMENT_PATH` stage of `ObserveManagementBootstrap`.
+Use the original signed transport dispatch ID for that stage and the
+acquisition dispatch ID for HTTP samples. The saved plan selects the check.
+A valid signed reply from the selected receiver can prove traversal even
+when the receiver reports unhealthy. Readiness remains a separate question.
+
 1. Use `read.health-reobservation` with the workspace, run, activity, original
-   attempt, acquisition dispatch ID and proposed worker. The proposal identifies
+   attempt, dispatch ID and proposed worker. The proposal identifies
    the exact checks, route, graph revision and successor generation. The old
    lease must have expired and the approved plan must still match Current and
    Desired.
@@ -123,7 +130,16 @@ The original attempt retains its history.
    declared on the product. Each recorded verdict belongs to this attempt.
    An incomplete command requires inspection. Repeating the worker request
    cannot send the same observation again.
-4. Read the run to inspect both attempts. Once the run succeeds, submit the
+4. Read the run to inspect both attempts. If the lease expires between
+   activities, use `read.execution-lease-renewal` and review the proposal
+   before `command.execution-lease-renewal.confirm`. For example, an operator
+   can renew the original lease, later approve a successor for a lost check,
+   then renew the successor's expired lease after a successful check when
+   more work is ready. The recorded
+   approval connects the two workers. A failed check still identifies the
+   worker, but cannot count as a success. An unanswered invocation blocks
+   renewal even when the original attempt has a successful successor.
+5. Once the run succeeds, submit the
    ordinary `command.graph.advance-current` against the verified graph revision.
    The separate command records when the deployment became Current.
 

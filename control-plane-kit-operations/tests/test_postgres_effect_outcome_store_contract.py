@@ -379,6 +379,9 @@ class PostgresEffectOutcomeStoreContractTests(
                 "control_plane_kit_operations.records",
                 "control_plane_kit_operations.runtime_management_targets",
                 "control_plane_kit_operations.postgres.configuration_evidence",
+                "control_plane_kit_operations.health_reobservation",
+                "control_plane_kit_operations.health_signing_authority",
+                "control_plane_kit_core.planning.saga",
             ),
         )
         self.assertNotIn("dependencies", row)

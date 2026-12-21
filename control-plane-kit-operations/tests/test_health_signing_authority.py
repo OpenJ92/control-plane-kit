@@ -71,14 +71,15 @@ class HealthSigningAuthorityContractTests(HealthEffectStartValues, unittest.Test
             dict(authority=forged_copy(valid.authority, scopes=("execution:operate",))),
             dict(fence=forged_copy(valid.fence, generation=True)),
             dict(identity=forged_copy(valid.identity, attempt=True)),
-            dict(identity=replace(valid.identity, attempt=2)),
+            dict(identity=replace(valid.identity, attempt=3)),
             dict(authority=replace(valid.authority, worker_id="other-worker")),
         )
         service = api.HealthSigningAuthorityReloadService(self.no_uow)
         for changes in cases:
-            with self.subTest(changes=tuple(changes)), self.assertRaises(api.HealthSigningAuthorityError) as caught:
-                service.execute(forged_copy(valid, **changes))
-            self.assert_safe(caught.exception, "credential-canary", "Invalid-Secret-Actor/Canary")
+            with self.subTest(changes=tuple(changes)):
+                with self.assertRaises(api.HealthSigningAuthorityError) as caught:
+                    service.execute(forged_copy(valid, **changes))
+                self.assert_safe(caught.exception, "credential-canary", "Invalid-Secret-Actor/Canary")
 
     def test_new_module_has_no_external_effect_imports(self):
         self.health_start_value()

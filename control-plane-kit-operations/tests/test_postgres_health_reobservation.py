@@ -35,6 +35,47 @@ class _HealthReobservationFixture(_OrdinaryHandoffContinuationFixture):
         return command, receipt
 
 class PostgresHealthReobservationTests(_HealthReobservationFixture, unittest.TestCase):
+    def test_renewal_identifies_only_the_linked_first_attempt_after_the_new_success(self):
+        from control_plane_kit_operations.advancement import _require_recorded_health_reobservations
+        command, receipt = self.approved_command()
+        previous = self.historical()[0]
+        adapter = _DeclaredSampleAdapter(self.sample_support()[0], persist_verdict=True)
+        asyncio.run(self.coordinator(adapter).reobserve_health(command, authorization_id=receipt["authorization_id"]))
+        with self.unit_of_work() as uow:
+            stores = uow.stores
+            run = stores.execution.get_run(self.run_id)
+            plan = stores.activity_history.get_plan(run.plan_id)
+            events = stores.execution.events_for_run(self.run_id)
+            proved = _require_recorded_health_reobservations(stores, plan.plan, run, events)
+            self.assertEqual(proved, frozenset((previous.state.identity,)))
+            from control_plane_kit_operations.health_reobservation import verified_observation_links
+            request = stores.execution.get_request(run.admission.request_id)
+            chain = verified_observation_links(stores, request, run, plan, events)[previous.state.identity.activity_id]
+            self.assertEqual([(f.worker_id, f.generation) for f in chain], [
+                (previous.state.fence.worker_id, previous.state.fence.generation),
+                (self.b.subject_id, receipt["original_generation"]),
+                (self.c.subject_id, receipt["next_generation"]),
+            ])
+            self.assertEqual(stores.effect_attempts.get(previous.state.identity), previous)
+            # This fixture seeds earlier successes without outcome rows. A valid
+            # observation does not supply those other activities' missing proof.
+            self.assertFalse(stores.execution.effects_settled_for_lease_renewal(
+                self.run_id, covered=frozenset(i.activity_id for i in proved)))
+            from unittest.mock import patch
+            from control_plane_kit_operations.records import CoordinatorStatus
+            from control_plane_kit_operations.lifecycle import RunLifecycleConflict
+
+            saved = stores.execution.command_receipt_for_idempotency(self.run_id, command.execution.idempotency_key.value)
+            inconsistent = replace(saved, result=replace(saved.result, status=CoordinatorStatus.UNCERTAIN))
+            real_read = type(stores.execution).command_receipt_for_idempotency
+            def contradict_success(store, run_id, key, **kwargs):
+                if (run_id, key) == (self.run_id, command.execution.idempotency_key.value):
+                    return inconsistent
+                return real_read(store, run_id, key, **kwargs)
+            with patch.object(type(stores.execution), "command_receipt_for_idempotency", contradict_success):
+                with self.assertRaisesRegex(RunLifecycleConflict, "unresolved execution work"):
+                    verified_observation_links(stores, request, run, plan, events)
+
     def test_successor_observes_under_its_own_identity_without_rewriting_prior_history(self):
         command, receipt = self.approved_command()
         previous = self.historical()[0]
@@ -130,3 +171,24 @@ class PostgresHealthReobservationFailureTests(_HealthReobservationFixture, unitt
             recorded = uow.stores.effect_outcomes.get(attempt.state.identity, attempt.latest_transition_event.event_id)
             observation, = recorded.outcome.result.observations
             self.assertEqual((observation.identity.check_id, observation.evidence.status_code), ("live", 503))
+            from control_plane_kit_core.operations.lifecycle import RecoveryDecisionKind
+            from control_plane_kit_operations._execution_lease_recovery_support import require_recovery_eligible_journal
+            from control_plane_kit_operations.advancement import (
+                CurrentGraphAdvancementIncomplete, _require_recorded_health_reobservations,
+            )
+            from control_plane_kit_operations.execution_leases import ExecutionLeaseFence
+            from control_plane_kit_operations.health_reobservation import verified_observation_links
+
+            stores = uow.stores
+            run = stores.execution.get_run(self.run_id)
+            request = stores.execution.get_request(run.admission.request_id)
+            plan = stores.activity_history.get_plan(run.plan_id)
+            events = stores.execution.events_for_run(self.run_id)
+            # A real failure establishes the worker's identity without proving success.
+            with self.assertRaises(CurrentGraphAdvancementIncomplete):
+                _require_recorded_health_reobservations(stores, plan.plan, run, events)
+            links = verified_observation_links(stores, request, run, plan, events)
+            successor = ExecutionLeaseFence(self.c.subject_id, receipt["next_generation"])
+            self.assertEqual(links[attempt.state.identity.activity_id][-1], successor)
+            require_recovery_eligible_journal(RecoveryDecisionKind.RETRY_AS_NEW_RUN, successor, run, plan,
+                                              events, observation_fences=links)

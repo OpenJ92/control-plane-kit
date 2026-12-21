@@ -647,6 +647,29 @@ class _ExecutionScopeStorage:
                   if attempt.original_start_event.kind is ActivityEventKind.STEP_COMPENSATION_STARTED})
         return ((record, program),), bindings
 
+    def observation_links(self, request, run, plan, events):
+        from control_plane_kit_core.operations import ActivityEventKind
+        from control_plane_kit_operations.health_reobservation import verified_observation_links
+        from control_plane_kit_operations.lifecycle import RunLifecycleConflict
+        from .configuration_evidence import _joined_read, _ValueLimitExceeded
+        from .stores import PostgresStoreBundle
+
+        if not any(e.kind is ActivityEventKind.STEP_OBSERVATION_RESTARTED for e in events):
+            return {}
+        # Use the bounded store projections even on a standalone receiver
+        # lookup. Reserve each fetch before SQL and carry actual bytes forward.
+        with _joined_read(self.connection) as read:
+            before = read.used.value_octets
+            try:
+                with read.limit_returned_values(self.transport.remaining):
+                    return verified_observation_links(PostgresStoreBundle(self.connection), request, run, plan, events)
+            except _ValueLimitExceeded:
+                raise ReceiverScopeCapacity("receiver scope evidence exceeds capacity") from None
+            except RunLifecycleConflict:
+                raise ReceiverScopeUnavailable("invalid observation history") from None
+            finally:
+                self.transport.used += read.used.value_octets - before
+
     def evidence(self, workspace_id, requested_scopes, guard):
         from control_plane_kit_core.operations import ActivityEventKind, ActivityRunStatus
         from control_plane_kit_operations.receiver_execution_scopes import ReceiverScopeEvidence, _RequestEvidence, _RunEvidence
@@ -668,7 +691,8 @@ class _ExecutionScopeStorage:
                 programs, bindings = self.compensations(request, original, run, events, attempts, intents, outcomes)
                 if run.status is ActivityRunStatus.CANCELLED:
                     _require(bool(events) and events[-1].kind is ActivityEventKind.RUN_CANCELLED)
-                    historical = _historical_recovery_journal(events, plan)
+                    links = self.observation_links(request, run, plan, events)
+                    historical = _historical_recovery_journal(events, plan, links)
                     _require(historical is not None)
                     _require(all(encode_postgres_timestamp(left.occurred_at) <= encode_postgres_timestamp(right.occurred_at)
                                  for left, right in zip(events, events[1:])))

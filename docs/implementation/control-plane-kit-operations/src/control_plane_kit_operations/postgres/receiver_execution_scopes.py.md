@@ -18,3 +18,12 @@ same command ledger; a fresh storage instance does not reset accounting.
 Candidate discovery intersects its native candidate cardinality with the remaining transport bytes and the shared accounted-byte allowance. A full shortened prefix refuses before deduplication so a partial candidate list cannot authorize execution.
 
 Candidate discovery permits up to 4,096 candidates. A receiver lookup has its own 16 MiB returned-value limit. When it joins a command, it also reserves against that command’s remaining 40 MiB accounted-byte allowance.
+
+## Cancelled runs in #2210
+
+After an approved observation changes the worker, a cancellation still needs
+the original worker sequence to identify retained work. Reconstruct that
+sequence under the same lifecycle guard. The nested store reads use the
+receiver's remaining byte allowance. A refusal yields `capacity` with no
+partial request list. A valid cancellation after dispatch still identifies
+the conflicting request and run.

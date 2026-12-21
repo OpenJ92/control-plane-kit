@@ -347,7 +347,11 @@ class ExecutionInvocationService:
     def bind_health(self, *, command_context, start, started, managed_target):
         failed = False
         try:
-            _require(type(command_context) is EffectCommandContext and _valid_health_command(start)
+            successor = type(start.start) is HealthReobservationStart
+            if successor:
+                from .coordinator import health_reobservation_command_key
+                _require(command_context.receipt.idempotency_key == health_reobservation_command_key(start.start.authorization_id))
+            _require(type(command_context) is EffectCommandContext and _valid_health_command(start, successor=successor)
                 and type(started) is HealthEffectAttemptStartResult and type(started.start) is NewlyStarted
                 and type(started.preparation) is ReceiverHealthEffectPreparationRecord
                 and type(managed_target) is ManagedRuntimeSelection)

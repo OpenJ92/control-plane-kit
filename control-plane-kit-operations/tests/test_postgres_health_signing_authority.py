@@ -91,6 +91,17 @@ class PostgresHealthSigningAuthorityTests(PostgresHealthSigningAuthorityFixture,
                 self.reload(candidate)
             self.assert_history_unchanged(before)
 
+    def test_attempt_two_cannot_borrow_the_first_attempt_signing_authority(self):
+        command = self.reload_command()
+        second = replace(command, identity=replace(command.identity, attempt=2))
+        before = self.health_snapshot()
+        # The signing query preserves the attempt store's missing-owner error.
+        with self.assertRaisesRegex(KeyError, "effect attempt was not found") as caught:
+            self.reload(second)
+        self.assert_safe(caught.exception, command.request_id, command.authority.worker_id)
+        self.assert_history_unchanged(before)
+        self.assertEqual(self.reload(command).preparation, self.preparation)
+
     def test_progressed_attempt_refuses_while_historical_preparation_remains_readable(self):
         original = self.started.start.attempt
         state = replace(original.state, status=EffectAttemptStatus.SUCCEEDED,

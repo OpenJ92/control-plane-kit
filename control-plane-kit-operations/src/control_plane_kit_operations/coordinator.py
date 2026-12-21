@@ -52,6 +52,7 @@ from control_plane_kit_core.planning.saga import (
     SagaStepId,
     SagaStepStatus,
     derive_schedule,
+    is_health_reobservation_operation,
     project_activity_journal,
 )
 from control_plane_kit_core.policies import PolicyScope
@@ -539,7 +540,7 @@ class ActivityRealizationContext:
                 pass
             case candidate if (
                 candidate is ActivityEventKind.STEP_OBSERVATION_RESTARTED
-                and (is_native_connection_operation(self.activity.operation) or type(self.activity.operation) is WaitForHealthy)
+                and (is_native_connection_operation(self.activity.operation) or is_health_reobservation_operation(self.activity.operation))
             ):
                 pass
             case _:
@@ -1187,11 +1188,24 @@ class ExecutionCoordinator:
             raise ExecutionCoordinatorDenied("one authorized health observation is required")
         execution = command.execution
         provenance = self._managed_provenance(command)
-        with _configuration_accounting(execution.run_id, active=True):
+        with _configuration_accounting(execution.run_id, active=True) as accounting:
             admitted = self._admit_health_reobservation(command, authorization_id, provenance)
             if type(admitted) is ExecutionCoordinatorResult:
                 return admitted
-            context, start, attempt, realization = admitted
+            context, start, attempt, realization, signed = admitted
+            if signed is not None:
+                work, target, health = signed
+                accounting.active = False
+                try:
+                    folded = await self._execute_health(command, work, admitted_attempt=attempt, managed_target=target,
+                        command_context=context, successor=(StartHealthEffectAttempt(start, command.context), health))
+                finally:
+                    accounting.active = True
+                if type(folded) is ExecutionCoordinatorResult:
+                    return folded
+                observed = self._classify_health_reobservation(command, realization)
+                self._complete_command(execution, observed, provenance)
+                return observed
             bound = self._invocation_service.bind_runtime(command_context=context, start=start,
                 started=NewlyStarted(attempt))
             effect = runtime_effect_request_for_intent(start.intent, effect_id=attempt.original_start_event.event_id)
@@ -1291,14 +1305,6 @@ class ExecutionCoordinator:
             command_receipt = ExecutionCommandReceiptRecord(run.run_id, key, fingerprint, execution.authority.worker_id,
                 execution.authority.scopes, execution.fence.generation, 1, clock.observed_at, run, managed_intent=provenance)
             context = EffectCommandContext(command.context, ExecutionCommandReference(run.run_id, key, fingerprint))
-            runtime = stores.runtime_authorities.get_registration(marker.workspace_id, intent.authority_ref,
-                marker.runtime_registration_id)
-            profile = ordinary_verification_invocation_profile(intent, original_event_id=event.event_id,
-                runtime_authority=runtime, plan=plan)
-            planned = ExecutionInvocationRecord(context.receipt, marker.workspace_id, prior.activity_id,
-                ExecutionInvocationKind.ORDINARY_VERIFICATION_ACQUISITION, profile.target_fingerprint,
-                event.occurred_at, attempt=identity.attempt, original_event_id=event.event_id,
-                request_fingerprint=marker.request_fingerprint, runtime_registration_id=runtime.registration_id)
             start = HealthReobservationStart(request.identity.request_id, transition, intent,
                 execution.authority, execution.fence, authorization_id)
             realization = ActivityRealizationContext(activity, request, run, plan, base, desired,
@@ -1310,11 +1316,49 @@ class ExecutionCoordinator:
             if (stores.execution.add_event(event) != event
                     or stores.effect_attempt_intents.insert(saved_intent) != saved_intent
                     or stores.effect_attempts.insert_absent(attempt) != attempt
-                    or stores.execution.add_command_receipt(command_receipt) != command_receipt
-                    or stores.execution.add_command_invocation(planned) != planned):
+                    or stores.execution.add_command_receipt(command_receipt) != command_receipt):
                 raise ExecutionCoordinatorConflict("health observation admission acknowledgement changed")
+            signed = None
+            if marker.kind is ExecutionInvocationKind.SIGNED_HEALTH_TRANSPORT:
+                from .execution_invocations import signed_health_invocation_target_fingerprint
+                view = _CoordinatorContext(request, run, plan, base, desired, material.registered_products,
+                    material.image_pull_authorities, material.runtime_authorities, material.runtime_authority_deliveries,
+                    material.ingress_authorities, material.ingress_resources, material.generated_ingress_secrets,
+                    (*events, event), projection, derive_schedule(plan.plan, projection.state), execution.authority, execution.fence)
+                if (self._managed_health_registration is None
+                        or self._managed_health_registration.invocation_profile != _SIGNED_INVOCATION_PROFILE
+                        or self._managed_preflight(view, command.context) is not None):
+                    raise ExecutionCoordinatorDenied("signed health dispatch is unavailable")
+                runtime = self._selected_managed_runtime(view, intent)
+                target = stores.managed_runtime_assignments.select(workspace_id=marker.workspace_id,
+                    runtime_id=intent.operation.target.runtime_id, authority=runtime,
+                    capability_policy=self._permission_policy.capability_policy)
+                if (target is None or runtime.registration_id != receipt["runtime_registration_id"]
+                        or target.assignment_id != marker.decision.assignment_id
+                        or target.revision != marker.decision.assignment_revision
+                        or not self._permission_policy.evaluate_in_unit_of_work(uow, command.context,
+                            required_scopes=SIGNED_CHECK_SCOPES, managed_target=target).allowed):
+                    raise ExecutionCoordinatorDenied("approved management selection changed")
+                health = self._start_service._prepare_signed_successor(uow, StartHealthEffectAttempt(start, command.context),
+                    request, plan, NewlyStarted(attempt), clock)
+                planned = ExecutionInvocationRecord(context.receipt, marker.workspace_id, prior.activity_id,
+                    ExecutionInvocationKind.SIGNED_HEALTH_TRANSPORT,
+                    signed_health_invocation_target_fingerprint(health.preparation), event.occurred_at,
+                    attempt=identity.attempt, original_event_id=event.event_id, request_fingerprint=marker.request_fingerprint)
+                signed = _HealthExecution(view, activity), target, health
+            else:
+                runtime = stores.runtime_authorities.get_registration(marker.workspace_id, intent.authority_ref,
+                    marker.runtime_registration_id)
+                profile = ordinary_verification_invocation_profile(intent, original_event_id=event.event_id,
+                    runtime_authority=runtime, plan=plan)
+                planned = ExecutionInvocationRecord(context.receipt, marker.workspace_id, prior.activity_id,
+                    ExecutionInvocationKind.ORDINARY_VERIFICATION_ACQUISITION, profile.target_fingerprint,
+                    event.occurred_at, attempt=identity.attempt, original_event_id=event.event_id,
+                    request_fingerprint=marker.request_fingerprint, runtime_registration_id=runtime.registration_id)
+            if stores.execution.add_command_invocation(planned) != planned:
+                raise ExecutionCoordinatorConflict("health observation dispatch marker changed")
             uow.commit()
-        return context, start, attempt, realization
+        return context, start, attempt, realization, signed
 
     @measured_execution
     async def execute_handoff(self, command: ExecuteManagedActivityRun, *,
@@ -1612,7 +1656,7 @@ class ExecutionCoordinator:
         return None
 
     async def _execute_health(self, command, work, *, admitted_attempt=None, command_context=None,
-            managed_target=None):
+            managed_target=None, successor=None):
         execution, context, activity = command.execution, work.context, work.activity
         select_evidence_activity(activity.activity_id.value)
         native = is_native_connection_operation(activity.operation)
@@ -1665,6 +1709,11 @@ class ExecutionCoordinator:
             attempt = started.attempt
         else:
             attempt = admitted_attempt
+            if not native:
+                health_start, health = successor
+                preparation = health.preparation
+                invocations = self._invocation_service.bind_health(command_context=command_context,
+                    start=health_start, started=health, managed_target=managed_target)
         realization = context.realization_context(activity, attempt.original_start_event)
         request = runtime_effect_request_for_intent(intent,
             effect_id=attempt.original_start_event.event_id, secret_resolution_grants=())

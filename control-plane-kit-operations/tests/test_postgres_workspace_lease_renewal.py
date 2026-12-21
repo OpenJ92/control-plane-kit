@@ -14,6 +14,213 @@ from control_plane_kit_operations.workspace_permissions import WorkspacePermissi
 from tests.test_cpk_server_adapters import worker_principal
 from tests.test_managed_application_chain import ManagedApplicationFixture, now
 from tests.test_postgres_ordinary_health_handoff import _OrdinaryHealthHandoffFixture
+from tests import test_postgres_coordinator_permissions as signed
+
+
+class PostgresSignedRenewalTests(signed._CoordinatorManagementPermissionFixture):
+    actual_final = signed.PostgresCoordinatorHealthInvocationTests.actual_final
+    signed_return = signed.PostgresCoordinatorHealthInvocationTests.signed_return
+    signed_preview = signed.PostgresCoordinatorHealthInvocationTests.signed_preview
+    approve_signed = signed.PostgresCoordinatorHealthInvocationTests.approve_signed
+
+    async def prepare_health(self, *, stage):
+        # Renewal requires actual predecessor outcomes, not the journal premise.
+        from control_plane_kit_operations.ingress_invocation_service import IngressInvocationService
+        from tests.ingress_invocation_fixture import StagedIngressPort
+        await self.prepare_and_start()
+        self.configure_permissions(self.worker.identity, installation="coordinator-permission")
+        self.health.responses = [self.health.responses[-1]]  # connected on first read
+        self.health_activity, = (a for a in self.plan.activities if getattr(a.operation, "stage", None) is stage)
+        for _ in self.plan.activities:
+            context, execution = self.execution_context()
+            if context.schedule.ready[0].activity_id == self.health_activity.activity_id:
+                return execution
+            if isinstance(context.schedule.ready[0].operation, signed.AllocatePublicIngress):
+                self.ingress = StagedIngressPort(self)
+                owner = self.permission_coordinator(ingress_invocations=IngressInvocationService(
+                    self.unit_of_work, permission_policy=self.policy, clock=now))
+                execution = replace(execution, idempotency_key=ops.IdempotencyKey("allocate-managed"),
+                    authority=replace(execution.authority, scopes=self.original.granted_scopes))
+                result = await owner.execute_managed(signed.ExecuteManagedActivityRun(execution, self.original))
+                self.assertEqual(result.status.value, "progressed")
+                continue
+            result = await self.execute_one()
+            self.assertEqual(result["coordinator_status"], "progressed", result)
+        self.fail("authenticated path never ready")
+
+    def renew(self, key):
+        self.connection.execute("UPDATE cpk_execution_requests SET lease_expires_at=clock_timestamp() "
+                                "WHERE request_id=%s", (self.request_id,))
+        owner = ExecutionLeaseRecoveryCommandService(self.unit_of_work, id_factory=lambda: uuid4().hex)
+        preview = owner.preview(self.operator, run_id=self.run_id)
+        self.assertTrue(preview["eligible"], preview)
+        args = dict(run_id=self.run_id, proposal_fingerprint=preview["proposal_fingerprint"], idempotency_key=key)
+        receipt = owner.confirm(self.operator, **args)
+        self.assertEqual(owner.confirm(self.operator, **args), receipt)
+        return receipt["generation"]
+
+    async def invocation_case(self, *, stage):
+        execution = await self.prepare_health(stage=stage)
+        with self.unit_of_work() as uow:
+            runtime = uow.stores.runtime_authorities.get_active_for_update(
+                "workspace-a", self.graph.runtimes["docker"].authority_ref)
+        assignments = ops.ManagedRuntimeAssignmentCommandService(self.unit_of_work,
+            administration_policy=self.admin_policy, capability_policy=self.capabilities,
+            clock=now, id_factory=lambda: uuid4().hex)
+        assignments.grant(ops.GrantManagedRuntimeAccess(self.admin_context, "workspace-a", "docker",
+            runtime.authority_ref, runtime.registration_id, "local-docker", 0, ops.IdempotencyKey("management")))
+        self.health = signed._ControlledInvocationHealth(self, self.health)
+        owner = self.permission_coordinator()
+        command = signed.ExecuteManagedActivityRun(execution, self.original)
+        operator = PrincipalIdentity("coordinator-test", "renew", PrincipalKind.OPERATOR)
+        policy = replace(self.admin_policy, known_identities=(*self.admin_policy.known_identities, operator))
+        permissions = ops.WorkspacePermissionCommandService(self.unit_of_work, administration_policy=policy,
+            clock=now, id_factory=lambda: uuid4().hex)
+        permissions.grant(ops.GrantWorkspacePermissions(self.admin_context, "workspace-a", operator,
+            (PolicyScope.INSTANCE_WORKSPACE_READ, PolicyScope.RECOVERY_RENEW_CLAIM), 0, ops.IdempotencyKey("grant-renew")))
+        self.operator = ops.WorkspaceContextResolver(self.unit_of_work, installation_id=self.installation).resolve(
+            AuthenticatedPrincipal(operator), "workspace-a")
+        self.generation = self.renew("before-observation")
+        return owner, replace(command, execution=replace(command.execution,
+            fence=replace(command.execution.fence, generation=self.generation)))
+
+    async def allocation_checkpoint(self):
+        await self.invocation_case(stage=signed.ManagementBootstrapStage.AUTHENTICATED_MANAGEMENT_PATH)
+        self.connection.execute("UPDATE cpk_execution_requests SET lease_expires_at=clock_timestamp() "
+                                "WHERE request_id=%s", (self.request_id,))
+        owner = ExecutionLeaseRecoveryCommandService(self.unit_of_work, id_factory=lambda: uuid4().hex)
+        preview = owner.preview(self.operator, run_id=self.run_id)
+        self.assertTrue(preview["eligible"], preview)
+        with self.unit_of_work() as uow:
+            claim = uow.stores.execution.get_request(self.request_id).claim
+        # The next fixture validates the schema before clearing its test data.
+        # Clear these deliberately corrupted histories even if an assertion fails.
+        self.addCleanup(self.connection.execute,
+            "TRUNCATE TABLE cpk_workspaces, cpk_workspace_permission_installation CASCADE")
+        return owner, preview["proposal_fingerprint"], claim
+
+    def assert_allocation_refused(self, owner, fingerprint, claim):
+        with self.subTest(stage="preview"):
+            self.assertEqual(owner.preview(self.operator, run_id=self.run_id),
+                {"run_id": self.run_id, "eligible": False, "reason": "unsettled-effects"})
+        with self.subTest(stage="confirm"), self.assertRaisesRegex(RunLifecycleConflict,
+                "run still has unresolved execution work"):
+            owner.confirm(self.operator, run_id=self.run_id, proposal_fingerprint=fingerprint,
+                idempotency_key="refuse-invalid-allocation")
+        with self.unit_of_work() as uow:
+            self.assertEqual(uow.stores.execution.get_request(self.request_id).claim, claim)
+
+    async def test_renew_allocation_refuses_substituted_custody_registration(self):
+        from control_plane_kit_operations.secret_providers import RegisterSecretReferenceCommand
+        checkpoint = await self.allocation_checkpoint()
+        (registration,), = self.connection.execute(
+            "SELECT metadata->>'reference_registration_id' FROM cpk_generated_ingress_secret_references "
+            "WHERE source_run_id=%s", (self.run_id,)).fetchall()
+        with self.unit_of_work() as uow:
+            references = uow.stores.secret_references
+            original = references.get_by_registration("workspace-a", registration)
+            alternate = RegisterSecretReferenceCommand(workspace_id=original.workspace_id,
+                reference=original.reference, provider_registration_id=original.provider_registration_id,
+                allowed_intents=original.allowed_intents, admitted_by=original.admitted_by, admitted_at=now(),
+                actor_scopes=(PolicyScope.SECRET_PROVIDER_REGISTER,), supersedes_registration_id=registration,
+                metadata={**original.metadata, "provider_version_number": original.metadata["provider_version_number"] + 1})
+            replacement = references.register(alternate.candidate())
+            self.assertNotEqual(replacement.registration_id, registration)
+            uow.commit()
+        # Same active reference and provider, but the generated record now points at another version.
+        changed = self.connection.execute(
+            "UPDATE cpk_generated_ingress_secret_references SET metadata=jsonb_set(metadata, "
+            "'{reference_registration_id}', to_jsonb(%s::text)) WHERE source_run_id=%s",
+            (replacement.registration_id, self.run_id))
+        self.assertEqual(changed.rowcount, 1)
+        self.assert_allocation_refused(*checkpoint)
+
+    async def test_renew_allocation_refuses_invalid_custody_invocation(self):
+        checkpoint = await self.allocation_checkpoint()
+        changed = self.connection.execute(
+            "UPDATE cpk_execution_command_invocations SET target_fingerprint=repeat('0',64) "
+            "WHERE run_id=%s AND command_key='allocate-managed' AND kind='ingress-custody-write'",
+            (self.run_id,))
+        self.assertEqual(changed.rowcount, 1)
+        self.assert_allocation_refused(*checkpoint)
+
+    async def test_renew_across_approved_signed_observation(self):
+        owner, original, marker = await self.signed_return()
+        command, aid = self.approve_signed(original, marker)
+        result = await owner.reobserve_health(command, authorization_id=aid)
+        self.assertEqual(result.status.value, "progressed")
+        self.assertEqual(self.renew("after-observation"), self.generation + 2)
+        generation = self.renew("later-checkpoint")
+        self.assertEqual(generation, self.generation + 3)
+        self.assertEqual(len(self.health.final_calls), 2)
+
+        # Even a verified predecessor exemption cannot discharge an open
+        # invocation. Vary just that column pair inside a rolled-back unit.
+        from control_plane_kit_operations.execution_lease_recovery_interpreter import _settled_allocations
+        with self.unit_of_work() as uow:
+            stores = uow.stores
+            run = stores.execution.get_run(self.run_id)
+            plan = stores.activity_history.get_plan(run.plan_id)
+            events = stores.execution.events_for_run(self.run_id)
+            proof = dict(allocations=_settled_allocations(stores, "workspace-a", plan, events),
+                         covered=frozenset((marker.activity_id,)))
+            self.assertTrue(stores.execution.effects_settled_for_lease_renewal(self.run_id, **proof))
+            changed = stores.connection.execute(
+                "UPDATE cpk_execution_command_invocations SET outcome='pending', completed_at=NULL "
+                "WHERE invocation_id=%s AND outcome='returned'", (marker.invocation_id,))
+            self.assertEqual(changed.rowcount, 1)
+            self.assertFalse(stores.execution.effects_settled_for_lease_renewal(self.run_id, **proof))
+
+        # Cancellation retains the dispatched work across both renewals and the signed worker change.
+        from control_plane_kit_operations.receiver_execution_scopes import (
+            ExecutionReceiverScope, classify_receiver_scope_evidence,
+        )
+        lifecycle = ops.RunLifecycleCommandService(self.unit_of_work, clock=now, id_factory=self.ids["lifecycle"])
+        fence = replace(command.execution.fence, generation=generation)
+        lifecycle.execute(ops.PauseActivityRun(self.run_id, command.execution.authority, fence,
+            ops.IdempotencyKey("pause-after-renewal")))
+        lifecycle.execute(ops.CancelActivityRun(self.run_id, command.execution.authority, fence,
+            ops.IdempotencyKey("cancel-after-renewal")))
+        with self.unit_of_work() as uow:
+            guard = uow.stores.graphs.lock_receiver_lifecycle("workspace-a")
+            evidence = uow.stores.execution.receiver_scope_evidence("workspace-a",
+                (ExecutionReceiverScope("docker"),), guard)
+        classification = classify_receiver_scope_evidence(evidence)
+        self.assertEqual(classification.disposition, "conflict")
+        self.assertEqual(classification.request_ids, (self.request_id,))
+        self.assertEqual(classification.run_ids, (self.run_id,))
+
+        # Spend all but 4 KiB of the standalone receiver's allowance just
+        # before it checks cancellation. The two remaining action reads fit
+        # on their own. Reconstructing the worker receipts must also count.
+        from unittest.mock import patch
+        from control_plane_kit_operations.postgres.receiver_execution_scopes import _ExecutionScopeStorage
+
+        original_read = _ExecutionScopeStorage.compensations
+        def limited(storage, *args, **kwargs):
+            result = original_read(storage, *args, **kwargs)
+            storage.transport.reserve(storage.transport.remaining - 4096)
+            return result
+
+        with self.unit_of_work() as uow, patch.object(_ExecutionScopeStorage, "compensations", limited):
+            guard = uow.stores.graphs.lock_receiver_lifecycle("workspace-a")
+            limited_result = uow.stores.execution.receiver_scope_evidence("workspace-a",
+                (ExecutionReceiverScope("docker"),), guard)
+            self.assertEqual(limited_result.state, "capacity")
+            self.assertEqual(limited_result.requests, ())
+
+        # A receipt's length probe fits. Its payload must be refused before
+        # a second fetch, and leaving the nested scope restores the parent.
+        from control_plane_kit_operations.postgres.configuration_evidence import _joined_read, _ValueLimitExceeded
+        with self.unit_of_work() as uow, _joined_read(uow.stores.connection) as read:
+            key = command.execution.idempotency_key.value
+            lookup = uow.stores.execution.command_receipt_for_idempotency
+            before = read.used
+            with self.assertRaises(_ValueLimitExceeded), read.limit_returned_values(512):
+                lookup(self.run_id, key)
+            self.assertEqual(read.used.statements, before.statements + 1)
+            self.assertLessEqual(read.used.value_octets - before.value_octets, 512)
+            self.assertEqual(lookup(self.run_id, key).result.status.value, "progressed")
 
 
 class PostgresWorkspaceLeaseRenewalTests(_OrdinaryHealthHandoffFixture, unittest.TestCase):

@@ -3,8 +3,13 @@ from dataclasses import replace
 import unittest
 
 from control_plane_kit_core.planning import ActivityId, ActivityPlan, NodeTarget, PlannedActivity, StartNode, WaitForHealthy
+from control_plane_kit_core.planning import (
+    ActivityDependency, ManagementBootstrapStage, ManagementObservationTarget,
+    ObserveManagementBootstrap, PlanGraphSide,
+)
 from control_plane_kit_core.planning.saga import (
     ActivityJournalEvent, ActivityJournalEventKind as Kind, SagaStepId, project_activity_journal,
+    derive_schedule,
 )
 
 
@@ -25,6 +30,33 @@ class HealthReobservationJournalTests(unittest.TestCase):
         for bad in (replace(self.passed, attempt=1), replace(self.passed, attempt=None)):
             with self.subTest(bad=bad), self.assertRaises(ValueError):
                 project_activity_journal(self.plan, (self.started, self.next, bad))
+
+    def test_authenticated_path_restarts_only_the_open_read_and_releases_its_dependent(self):
+        target = ManagementObservationTarget("runtime-a", PlanGraphSide.DESIRED_GRAPH, "a"*64, "b"*64)
+        path = ObserveManagementBootstrap(target, ManagementBootstrapStage.AUTHENTICATED_MANAGEMENT_PATH)
+        ready = replace(path, stage=ManagementBootstrapStage.GATEWAY_INGRESS_READY)
+        plan = ActivityPlan((
+            PlannedActivity(ActivityId("check"), path),
+            PlannedActivity(ActivityId("ready"), ready, (ActivityDependency(ActivityId("check")),)),
+        ))
+        prefix = (self.started, self.next)
+        pending = project_activity_journal(plan, prefix)
+        self.assertEqual(pending.in_flight, (self.next,))
+        self.assertFalse(derive_schedule(plan, pending.state).ready)
+        finished = project_activity_journal(plan, prefix + (self.passed,))
+        self.assertEqual(finished.state.completion_order, (SagaStepId("check"),))
+        self.assertEqual(tuple(x.activity_id.value for x in derive_schedule(plan, finished.state).ready),
+                         ("ready",))
+        for bad in (replace(self.passed, attempt=1), replace(self.passed, attempt=None),
+                    replace(self.next, event_id="again", ordinal=3, attempt=3)):
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                project_activity_journal(plan, prefix + (bad,))
+        for stage in ManagementBootstrapStage:
+            if stage is path.stage:
+                continue
+            other = ActivityPlan((PlannedActivity(ActivityId("check"), replace(path, stage=stage)),))
+            with self.subTest(stage=stage), self.assertRaises(ValueError):
+                project_activity_journal(other, prefix)
 
     def test_reobservation_cannot_replay_a_mutation_or_skip_the_prior_read(self):
         mutation = ActivityPlan((replace(self.plan.activities[0], operation=StartNode(self.target)),))

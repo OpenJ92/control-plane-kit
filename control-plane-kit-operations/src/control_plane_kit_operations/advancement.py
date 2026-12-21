@@ -17,7 +17,6 @@ from control_plane_kit_core.operations.lifecycle import (
 )
 from control_plane_kit_core.planning import (
     ActivityPlan,
-    WaitForHealthy,
     SagaJournalError,
     SagaStateError,
     ScheduleEvidenceError,
@@ -937,15 +936,26 @@ def _require_worker_owns(
 
 
 def _require_recorded_health_reobservations(stores, plan, run, events):
-    """A restarted health check must have a retained, approved signed outcome."""
+    successors = _recorded_health_successors(stores, plan, run, events)
+    if any(attempt.latest_transition_event.kind is not ActivityEventKind.STEP_SUCCEEDED
+           for attempt in successors):
+        raise CurrentGraphAdvancementIncomplete("restarted health check lacks its signed success")
+    return frozenset(attempt.state.prior_attempt for attempt in successors)
+
+
+def _recorded_health_successors(stores, plan, run, events):
+    """Both terminal verdicts identify a worker. Only success can advance Current."""
+    from control_plane_kit_core.planning.saga import is_health_reobservation_operation
     health = {activity.activity_id.value for activity in plan.activities
-              if type(activity.operation) is WaitForHealthy}
+              if is_health_reobservation_operation(activity.operation)}
     restarted = {event.activity_id: event for event in events
                  if event.kind is ActivityEventKind.STEP_OBSERVATION_RESTARTED and event.activity_id in health}
+    successors = []
     if not restarted:
-        return
+        return ()
+    terminal = {ActivityEventKind.STEP_SUCCEEDED: "succeeded", ActivityEventKind.STEP_FAILED: "failed"}
     for event in events:
-        if event.kind is not ActivityEventKind.STEP_SUCCEEDED or event.activity_id not in restarted:
+        if event.kind not in terminal or event.activity_id not in restarted:
             continue
         start = restarted.pop(event.activity_id)
         try:
@@ -956,13 +966,17 @@ def _require_recorded_health_reobservations(stores, plan, run, events):
             recorded = stores.effect_outcomes.get(identity, event.event_id)
             if (recorded.attempt.original_start_event == start
                     and recorded.attempt.latest_transition_event == event
-                    and recorded.outcome.status.value == "succeeded"):
+                    and recorded.outcome.status.value == terminal[event.kind]
+                    and number == 2 and recorded.attempt.state.prior_attempt == EffectAttemptIdentity(
+                        identity.run_id, identity.activity_id, 1)):
+                successors.append(recorded.attempt)
                 continue
         except (KeyError, ValueError):
             pass
         raise CurrentGraphAdvancementIncomplete("restarted health check lacks its signed outcome")
     if restarted:
-        raise CurrentGraphAdvancementIncomplete("restarted health check lacks its success event")
+        raise CurrentGraphAdvancementIncomplete("restarted health check lacks its terminal event")
+    return tuple(successors)
 
 
 def _require_complete_success(

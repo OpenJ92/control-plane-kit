@@ -32,13 +32,11 @@ from control_plane_kit_operations.read_pages import (
 )
 
 
-_SELECT = """
-SELECT registration_id, workspace_id, purpose, issuer, key_id, algorithm,
-       public_key_pem, public_fingerprint_sha256, private_key_reference,
-       admitted_by, admitted_at, status, activated_by, activated_at,
-       retired_by, retired_at, revoked_by, revoked_at
-FROM cpk_delegation_signing_keys
-"""
+_KEY_COLUMNS = ("registration_id", "workspace_id", "purpose", "issuer", "key_id", "algorithm",
+                "public_key_pem", "public_fingerprint_sha256", "private_key_reference",
+                "admitted_by", "admitted_at", "status", "activated_by", "activated_at",
+                "retired_by", "retired_at", "revoked_by", "revoked_at")
+_SELECT = "SELECT " + ", ".join(_KEY_COLUMNS) + " FROM cpk_delegation_signing_keys"
 
 
 class DelegationSigningKeyStore:
@@ -416,6 +414,14 @@ class DelegationSigningKeyStore:
         *,
         for_update: bool = False,
     ) -> RegisteredDelegationSigningKey | None:
+        from .configuration_evidence import _value_limited_read
+        if not for_update and (read := _value_limited_read(self._connection)) is not None:
+            columns = tuple((name, "time" if name.endswith("_at") else "text", 65536)
+                            for name in _KEY_COLUMNS)
+            rows = read.bounded_rows("cpk_delegation_signing_keys", columns,
+                "workspace_id=%s AND purpose=%s AND issuer=%s AND key_id=%s",
+                (workspace_id, purpose.value, issuer, key_id))
+            return _row(rows[0]) if rows else None
         suffix = " FOR UPDATE" if for_update else ""
         row = self._connection.execute(
             f"""

@@ -87,3 +87,11 @@ integers count records or accounted bytes. They describe a preflight estimate
 before publication. The HTTP error still reports acceptance as unverified.
 An unbound request, a different failure, or an error during transaction exit
 cannot inherit this detail. The plain command keeps its existing conflict type.
+
+## Health observation history in #2209 and #2210
+
+The outcome store verifies the restarted attempt against the original intent,
+approval and returned checks. Recovery can use a verified terminal failure to
+identify the worker. Advancement requires a successful outcome for each restart
+and still requires the whole plan to have succeeded. An authenticated management
+path observation proves traversal. Readiness has its own declared check.

@@ -448,6 +448,7 @@ EXACT_IMPORT_SURFACE = tuple(sorted((*EXACT_IMPORT_SURFACE,
         ("control_plane_kit_core.configuration_installation", "configuration_installation_receipt_for_observation"),
         ("control_plane_kit_core.configuration_invocation", "ConfigurationInvocationCorrelation"),
         ("control_plane_kit_core.planning", "ActivityId"),
+        ("control_plane_kit_core.receiver_health_read_results", "ReceiverHealthReadResultProfile"),
         ("control_plane_kit_core.planning", "ReconcileNode"),
         ("control_plane_kit_core.runtime_effects", "FirstBindingPredecessor"),
         ("control_plane_kit_core.runtime_effects", "RuntimeEffectKind"),
@@ -459,6 +460,8 @@ EXACT_IMPORT_SURFACE = tuple(sorted((*EXACT_IMPORT_SURFACE,
 MANAGED_CALL_SURFACE = tuple(sorted((*MANAGED_CALL_SURFACE,
     architecture_testing.UnresolvedCallTarget(),  # existing type(outcome).__post_init__
     *(architecture_testing.ResolvedCallTarget(name) for name in (
+        # Exact plain-dict envelope, key and string-only body of an authenticated path reply.
+        "_signed_path_result", *("type",) * 5, "len", "evidence.items", "reply.items", "reply.get",
         # Existing original installation validation at the accepted baseline.
         *("type",) * 6,
         "control_plane_kit_operations.effect_attempt_intent_evidence.EffectAttemptIntentRecord.__post_init__",
@@ -1902,6 +1905,28 @@ class EffectOutcomeEvidenceContractTest(
         self.assertEqual(str(captured), "effect outcome evidence is invalid")
         self.assert_safe_error(captured, kind_canary)
 
+    def test_restarted_health_does_not_call_untrusted_reply_methods(self) -> None:
+        self.require_outcome_language()
+        story = next(item for item in self.stories() if item.name == "execution-succeeded")
+        canary = "private-health-reply-canary"
+        calls = []
+
+        class HostileReply(dict):
+            def items(self):
+                calls.append("items")
+                raise RuntimeError(canary)
+
+            def get(self, *args):
+                calls.append("get")
+                raise RuntimeError(canary)
+
+        result = forge_exact(RuntimeEffectResult, effect_id=story.value.effect_id, kind=story.value.kind,
+            evidence={"health": HostileReply()}, failure=None, observations=())
+        identity = EffectAttemptIdentity(story.attempt.state.identity.run_id, "path", 2)
+        self.assert_fixed_error(lambda: ExecutionEffectOutcome(identity, REQUEST_FINGERPRINT, result),
+            "effect outcome evidence is invalid", canary)
+        self.assertEqual(calls, [])
+
     def test_live_result_rejects_non_tuple_observations_before_iteration(self) -> None:
         self.require_outcome_language()
         story = next(
@@ -2027,6 +2052,7 @@ class EffectOutcomeEvidenceContractTest(
                 "control_plane_kit_core.planning",
                 "control_plane_kit_core.operations",
                 "control_plane_kit_core.probe_intents",
+                "control_plane_kit_core.receiver_health_read_results",
                 "control_plane_kit_core.runtime_effect_observation",
                 "control_plane_kit_core.runtime_effects",
                 "control_plane_kit_core.types",

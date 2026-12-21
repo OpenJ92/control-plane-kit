@@ -401,6 +401,10 @@ class SecretProviderStore:
         *,
         for_update: bool = False,
     ) -> RegisteredSecretProvider | None:
+        from .configuration_evidence import _value_limited_read
+        if not for_update and (read := _value_limited_read(self._connection)) is not None:
+            rows = _registration_rows(read, "cpk_secret_providers", _PROVIDER_COLUMNS, workspace_id, registration_id)
+            return _row_to_provider(rows[0]) if rows else None
         suffix = " FOR UPDATE" if for_update else ""
         row = self._connection.execute(
             f"""
@@ -731,6 +735,10 @@ class SecretReferenceStore:
         *,
         for_update: bool = False,
     ) -> RegisteredSecretReference | None:
+        from .configuration_evidence import _value_limited_read
+        if not for_update and (read := _value_limited_read(self._connection)) is not None:
+            rows = _registration_rows(read, "cpk_secret_references", _REFERENCE_COLUMNS, workspace_id, registration_id)
+            return _row_to_reference(rows[0]) if rows else None
         suffix = " FOR UPDATE" if for_update else ""
         row = self._connection.execute(
             f"""
@@ -845,14 +853,16 @@ class SecretUseAuthorizationStore:
         workspace_id: str,
         authorization_id: str,
     ) -> AuthorizedSecretUse | AuthorizedSecretVersionUse:
-        row = self._connection.execute(
-            f"""
-            {_SECRET_USE_SELECT}
-            WHERE workspace_id = %s
-              AND authorization_id = %s
-            """,
-            (workspace_id, authorization_id),
-        ).fetchone()
+        from .configuration_evidence import _value_limited_read
+        where = "workspace_id=%s AND authorization_id=%s"
+        params = (workspace_id, authorization_id)
+        if (read := _value_limited_read(self._connection)) is not None:
+            columns = tuple((name, "time" if name == "requested_at" else "text", 2048)
+                            for name in _SECRET_USE_COLUMNS) + ((_SECRET_USE_VALID, "bool", 5),)
+            rows = read.bounded_rows("cpk_secret_use_authorizations", columns, where, params)
+            row = rows[0] if rows else None
+        else:
+            row = self._connection.execute(_SECRET_USE_SELECT + " WHERE " + where, params).fetchone()
         if row is None:
             raise SecretProviderNotFound(
                 "authorized secret use was not found"
@@ -875,54 +885,34 @@ class SecretUseAuthorizationStore:
         return None if row is None else _row_to_authorized_use(row)
 
 
-_PROVIDER_SELECT = """
-SELECT
-  registration_id,
-  workspace_id,
-  provider_id,
-  provider_kind,
-  display_name,
-  endpoint_reference,
-  credential_reference,
-  allowed_reference_prefixes,
-  allowed_intents,
-  admitted_by,
-  admitted_at,
-  status,
-  supersedes_registration_id,
-  revoked_by,
-  revoked_at,
-  metadata
-FROM cpk_secret_providers
-"""
+_PROVIDER_COLUMNS = ("registration_id", "workspace_id", "provider_id", "provider_kind", "display_name",
+    "endpoint_reference", "credential_reference", "allowed_reference_prefixes", "allowed_intents", "admitted_by",
+    "admitted_at", "status", "supersedes_registration_id", "revoked_by", "revoked_at", "metadata")
+_REFERENCE_COLUMNS = ("registration_id", "workspace_id", "secret_reference", "provider_registration_id",
+    "allowed_intents", "admitted_by", "admitted_at", "status", "supersedes_registration_id", "revoked_by",
+    "revoked_at", "metadata")
+_PROVIDER_SELECT = "SELECT " + ", ".join(_PROVIDER_COLUMNS) + " FROM cpk_secret_providers"
+_REFERENCE_SELECT = "SELECT " + ", ".join(_REFERENCE_COLUMNS) + " FROM cpk_secret_references"
 
-_REFERENCE_SELECT = """
-SELECT
-  registration_id,
-  workspace_id,
-  secret_reference,
-  provider_registration_id,
-  allowed_intents,
-  admitted_by,
-  admitted_at,
-  status,
-  supersedes_registration_id,
-  revoked_by,
-  revoked_at,
-  metadata
-FROM cpk_secret_references
-"""
+
+def _registration_rows(read, table, names, workspace_id, registration_id):
+    columns = tuple((name, "json" if name in ("allowed_reference_prefixes", "allowed_intents", "metadata")
+                     else "time" if name.endswith("_at") else "text", 65536) for name in names)
+    return read.bounded_rows(table, columns, "workspace_id=%s AND registration_id=%s",
+                             (workspace_id, registration_id))
+
 
 _SECRET_USE_COLUMNS = ("authorization_id", "workspace_id", "reference_registration_id",
     "provider_registration_id", "secret_reference", "use_intent", "actor_subject", "correlation_id",
     "requested_at", "intent_fingerprint", "operation_id", "session_id", "run_id", "activity_id",
     "effect_id", "probe_id", "authorization_kind", "selected_version_id", "request_fingerprint", "selection_fingerprint")
+_SECRET_USE_VALID = "(" + " AND ".join(
+    f"({name} IS NULL OR octet_length({name})<=2048)"
+    for name in _SECRET_USE_COLUMNS if name != "requested_at") + ")"
 _SECRET_USE_SELECT = "SELECT " + ",".join(
     name if name == "requested_at" else
     f"CASE WHEN {name} IS NULL OR octet_length({name})<=2048 THEN {name} END"
-    for name in _SECRET_USE_COLUMNS) + ", (" + " AND ".join(
-        f"({name} IS NULL OR octet_length({name})<=2048)"
-        for name in _SECRET_USE_COLUMNS if name != "requested_at") + ") FROM cpk_secret_use_authorizations"
+    for name in _SECRET_USE_COLUMNS) + ", " + _SECRET_USE_VALID + " FROM cpk_secret_use_authorizations"
 
 
 def _validate_current_version_authorization_rows(connection: PostgresConnection) -> None:

@@ -61,9 +61,16 @@ class HealthEffectPreparationStore:
 
     def get(self, identity: EffectAttemptIdentity) -> HealthEffectPreparationRecord | ReceiverHealthEffectPreparationRecord:
         health_effect_attempt_wire_id(identity)  # exact nominal validation before SQL
-        row = self._connection.execute(_SELECT +
-            " WHERE run_id=%s AND activity_id=%s AND attempt=%s",
-            (identity.run_id.value, identity.activity_id, identity.attempt)).fetchone()
+        from .configuration_evidence import _value_limited_read
+        where = "run_id=%s AND activity_id=%s AND attempt=%s"
+        params = (identity.run_id.value, identity.activity_id, identity.attempt)
+        if (read := _value_limited_read(self._connection)) is not None:
+            columns = tuple((name, "bytes" if name == "preimage" else "int" if name == "attempt" else "text",
+                             16384 if name == "preimage" else 2048) for name in _COLUMNS)
+            rows = read.bounded_rows("cpk_health_effect_preparations", columns, where, params)
+            row = rows[0] if rows else None
+        else:
+            row = self._connection.execute(_SELECT + " WHERE " + where, params).fetchone()
         if row is None:
             raise KeyError("health effect preparation was not found")
         return _reconstruct(self._connection, row)
@@ -202,10 +209,18 @@ def _check_owners(connection, record, *, lock_attempt=False):
     # reconstruction and schema checks never request it.
     attempt = _load_owner(connection, EffectAttemptStore,
         "get_for_update" if lock_attempt else "get", record.identity)
+    from control_plane_kit_core.planning.saga import is_health_reobservation_operation
     intent, source = evidence.intent, evidence.intent.source
+    # Ordinary retries retain STEP_STARTED at every attempt number. Only the
+    # separately approved observation uses a restart event on attempt two.
+    kind = evidence.original_start_event.kind
+    valid_start = kind is ActivityEventKind.STEP_STARTED or (
+        kind is ActivityEventKind.STEP_OBSERVATION_RESTARTED
+        and record.identity.attempt == 2 and is_health_reobservation_operation(intent.operation)
+    )
     if (evidence.identity != record.identity or evidence.request_fingerprint != record.request_fingerprint
             or evidence.original_start_event.event_id != record.original_event_id
-            or evidence.original_start_event.kind is not ActivityEventKind.STEP_STARTED
+            or not valid_start
             or attempt.original_start_event != evidence.original_start_event
             or attempt.state.request_fingerprint != record.request_fingerprint
             or source.workspace_id != record.workspace_id or source.run_id != record.identity.run_id
