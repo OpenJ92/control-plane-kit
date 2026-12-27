@@ -939,6 +939,33 @@ class PostgresCoordinatorHealthInvocationTests(_CoordinatorManagementPermissionF
                          [(1, "started", self.member.subject_id), (2, "succeeded", self.successor.subject_id)])
         self.assertEqual(len([i for i in graph["invocations"] if i["attempt"] == 2]), 3)
 
+    async def test_signed_reobservation_requires_whole_plan_support_before_commit(self):
+        from control_plane_kit_core.operations import EffectAttemptIdentity, RunId
+
+        owner, original, marker = await self.signed_return()
+        command, aid = self.approve_signed(original, marker)
+        second = EffectAttemptIdentity(RunId(self.run_id), marker.activity_id, 2)
+        with self.unit_of_work() as uow:
+            before = uow.stores.execution.events_for_run(self.run_id)
+        prior = self.actual_final(original)
+        qualify = self.health.qualify_selected
+        for name, support in (
+            ("legacy adapter", None),
+            ("selected activity only", lambda **kw: (self.health_activity.activity_id,)),
+            ("duplicate", lambda **kw: qualify(**kw) * 2),
+            ("wrong order", lambda **kw: qualify(**kw)[::-1]),
+        ):
+            with self.subTest(name=name), mock.patch.object(self.health, "qualify_selected", support):
+                with self.assertRaises(ExecutionCoordinatorDenied):
+                    await owner.reobserve_health(command, authorization_id=aid)
+                with self.unit_of_work() as uow:
+                    with self.assertRaises(KeyError):
+                        uow.stores.effect_attempts.get(second)
+                    self.assertEqual(uow.stores.execution.events_for_run(self.run_id), before)
+                self.assertIsNone(self.receipt(command.execution))
+                self.assertEqual(self.actual_final(original), prior)
+                self.assertEqual((len(self.health.preparation_calls), len(self.health.final_calls)), (2, 1))
+
     async def test_signed_reobservation_reload_requires_the_matching_approval(self):
         from control_plane_kit_operations.postgres.activity_history import PostgresActivityHistoryStore
         from control_plane_kit_operations.prepared_replacement_handoff import HandoffIneligible
