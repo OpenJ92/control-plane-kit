@@ -1184,12 +1184,9 @@ class ExecutionCoordinator:
             status = self._record_preparation_failure(command.execution, self._managed_provenance(command), failure)
         raise ExecutionCommandPreparationFailure(failure.category, diagnostic_status=status, phase=failure.phase)
 
+    @measured_execution
     async def reobserve_health(self, command: ExecuteManagedActivityRun, *, authorization_id: str):
         """Execute exactly the new observation named by the operator's authorization."""
-        return await self._reobserve_health(command, authorization_id=authorization_id, allow_chain=False)
-
-    @measured_execution
-    async def _reobserve_health(self, command: ExecuteManagedActivityRun, *, authorization_id: str, allow_chain=True):
         from ._configuration_preparation import _configuration_accounting
         if (type(command) is not ExecuteManagedActivityRun
                 or type(self._permission_policy) is not CurrentWorkspaceEffectPolicy
@@ -1199,7 +1196,7 @@ class ExecutionCoordinator:
         execution = command.execution
         provenance = self._managed_provenance(command)
         with _configuration_accounting(execution.run_id, active=True) as accounting:
-            admitted = self._admit_health_reobservation(command, authorization_id, provenance, allow_chain=allow_chain)
+            admitted = self._admit_health_reobservation(command, authorization_id, provenance)
             if type(admitted) is ExecutionCoordinatorResult:
                 return admitted
             context, start, attempt, realization, signed = admitted
@@ -1253,7 +1250,7 @@ class ExecutionCoordinator:
             schedule = derive_schedule(plan.plan, projection.state)
         return self._classify_journal(run, projection, schedule, execution.authority, execution.fence, 1)
 
-    def _admit_health_reobservation(self, command, authorization_id, provenance, *, allow_chain=False):
+    def _admit_health_reobservation(self, command, authorization_id, provenance):
         from .health_reobservation import _route_digest, load_health_reobservation, validate_health_reobservation
         from .postgres.configuration_evidence import _joined_read
         from .runtime_effects import _runtime_effect_intent_for_material
@@ -1265,7 +1262,6 @@ class ExecutionCoordinator:
             stores.execution.lock_command_idempotency(execution.run_id, key)
             receipt = load_health_reobservation(stores, authorization_id)
             if (receipt is None or receipt["run_id"] != execution.run_id
-                    or (not allow_chain and receipt["attempt"] != 1)
                     or receipt["workspace_id"] != command.context.workspace_id
                     or receipt["next_worker_identity"] != command.context.principal.identity.descriptor()
                     or receipt["next_generation"] != execution.fence.generation):

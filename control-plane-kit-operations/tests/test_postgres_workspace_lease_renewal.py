@@ -166,22 +166,22 @@ class PostgresSignedRenewalTests(signed._CoordinatorManagementPermissionFixture)
         ancestors = [self.chain_marker(number) for number in (1, 2)]
         self.expire_successor_lease()
         service3, args3 = self.chain_approval(marker2)
-        receipt3 = service3._approve(self.approver, **args3)
+        receipt3 = service3.approve(self.approver, **args3)
         owner = self.permission_coordinator()
         with self.assertRaises(asyncio.CancelledError):
-            await owner._reobserve_health(self.chain_command(receipt3),
+            await owner.reobserve_health(self.chain_command(receipt3),
                                          authorization_id=receipt3["authorization_id"])
         ancestors.append(self.chain_marker(3))
         self.expire_successor_lease()
         service4, args4 = self.chain_approval(ancestors[-1][1], worker=self.member)
-        receipt4 = service4._approve(self.approver, **args4)
+        receipt4 = service4.approve(self.approver, **args4)
         command4 = self.chain_command(receipt4, self.original)
         before_journal = project_activity_journal(self.plan, activity_journal_events(self.history()))
         before_ready = {a.activity_id for a in derive_schedule(self.plan, before_journal.state).ready}
         workspaces = self.rows("cpk_workspaces")
         self.health.before_final = None
         started = time.monotonic()
-        result = await owner._reobserve_health(command4, authorization_id=receipt4["authorization_id"])
+        result = await owner.reobserve_health(command4, authorization_id=receipt4["authorization_id"])
         elapsed = time.monotonic() - started
         self.assertEqual(result.status.value, "progressed")
         self.assertEqual((len(self.health.preparation_calls), len(self.health.final_calls)), (8, 2))
@@ -227,7 +227,7 @@ class PostgresSignedRenewalTests(signed._CoordinatorManagementPermissionFixture)
         # Recover a lost acknowledgement through a fresh client while the
         # original generation still owns the claim.
         before_replay = self.successor_preview_truth()
-        replay = await self.permission_coordinator(fresh)._reobserve_health(
+        replay = await self.permission_coordinator(fresh).reobserve_health(
             command4, authorization_id=receipt4["authorization_id"])
         self.assertEqual(replay, result)
         self.assertEqual(self.successor_preview_truth(), before_replay)
@@ -282,7 +282,7 @@ class PostgresSignedRenewalTests(signed._CoordinatorManagementPermissionFixture)
         from control_plane_kit_operations.coordinator import ExecutionCoordinatorDenied
         before_stale = self.successor_preview_truth()
         with self.assertRaisesRegex(ExecutionCoordinatorDenied, "worker does not own"):
-            await self.permission_coordinator(fresh)._reobserve_health(
+            await self.permission_coordinator(fresh).reobserve_health(
                 command4, authorization_id=receipt4["authorization_id"])
         self.assertEqual(self.successor_preview_truth(), before_stale)
         self.assertEqual((len(self.health.preparation_calls), len(self.health.final_calls)), (8, 2))

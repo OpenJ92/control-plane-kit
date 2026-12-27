@@ -133,7 +133,7 @@ class PostgresSignedSuccessorChainTests(signed._CoordinatorManagementPermissionF
             preparation = uow.stores.health_effect_preparations.get(attempt.state.identity)
         return attempt, marker, preparation
 
-    async def test_internal_signed_chain_three_four_use_fresh_admissions_and_returning_worker(self):
+    async def test_signed_chain_three_four_use_fresh_admissions_and_returning_worker(self):
         from control_plane_kit_operations.execution_invocations import ExecutionInvocationControlError
         from control_plane_kit_operations.execution_invocation_service import _BoundHealthInvocations
         from control_plane_kit_operations.execution_invocations import ExecutionInvocationKind
@@ -152,9 +152,9 @@ class PostgresSignedSuccessorChainTests(signed._CoordinatorManagementPermissionF
         self.expire_successor_lease()
         owner = self.permission_coordinator()
         service, args = self.chain_approval(marker)
-        receipt = service._approve(self.approver, **args)
+        receipt = service.approve(self.approver, **args)
         before = self.successor_preview_truth()
-        self.assertEqual(service._approve(self.approver, **args), receipt)
+        self.assertEqual(service.approve(self.approver, **args), receipt)
         self.assertEqual(self.successor_preview_truth(), before)
         root_port.record_outcome(root_permit, "returned")
         self.assertEqual(self.successor_preview_truth(), before)
@@ -168,7 +168,9 @@ class PostgresSignedSuccessorChainTests(signed._CoordinatorManagementPermissionF
         from control_plane_kit_operations.execution_read_measurement import current_evidence_reads
         before = self.successor_preview_truth()
         with self.assertRaises(ExecutionCoordinatorDenied):
-            await owner.reobserve_health(command, authorization_id=receipt["authorization_id"])
+            await owner.reobserve_health(replace(command, execution=replace(command.execution,
+                fence=replace(command.execution.fence, generation=receipt["next_generation"] + 1))),
+                authorization_id=receipt["authorization_id"])
         self.assertEqual(self.successor_preview_truth(), before)
         measurements = []
         premature = []
@@ -195,7 +197,7 @@ class PostgresSignedSuccessorChainTests(signed._CoordinatorManagementPermissionF
                 measurements.append((port.started.preparation.identity.attempt, kind,
                     time.monotonic() - started, after_read.fetched_rows - before_read.fetched_rows))
         with mock.patch.object(port_type, "admit", measured_admit), self.assertRaises(asyncio.CancelledError):
-            await owner._reobserve_health(command, authorization_id=receipt["authorization_id"])
+            await owner.reobserve_health(command, authorization_id=receipt["authorization_id"])
         third, marker3, prep3 = self.chain_marker(3)
         self.assertEqual(third.state.prior_attempt.attempt, 2)
         self.assertEqual(marker3.disposition.value, "planned")
@@ -210,12 +212,12 @@ class PostgresSignedSuccessorChainTests(signed._CoordinatorManagementPermissionF
             owner._health_signing_authority.execute(replace(
                 reload, authorization_id="health-reobservation:" + root[1].invocation_id))
         before = self.successor_preview_truth()
-        replay = await owner._reobserve_health(command, authorization_id=receipt["authorization_id"])
+        replay = await owner.reobserve_health(command, authorization_id=receipt["authorization_id"])
         self.assertEqual(replay.status.value, "uncertain")
         self.assertEqual(self.successor_preview_truth(), before)
         self.expire_successor_lease()
         service4, args4 = self.chain_approval(marker3, worker=self.member)
-        receipt4 = service4._approve(self.approver, **args4)
+        receipt4 = service4.approve(self.approver, **args4)
         self.assertEqual(receipt4["next_generation"], receipt["next_generation"] + 1)
         self.assertEqual(receipt4["next_worker_id"], root[0].state.fence.worker_id)
         self.health.before_final = None
@@ -223,7 +225,7 @@ class PostgresSignedSuccessorChainTests(signed._CoordinatorManagementPermissionF
             raise asyncio.CancelledError("fourth transport admitted, no outcome")
         self.health.after_final_admission = stop_after_admission
         with mock.patch.object(port_type, "admit", measured_admit), self.assertRaises(asyncio.CancelledError):
-            await owner._reobserve_health(self.chain_command(receipt4, self.original),
+            await owner.reobserve_health(self.chain_command(receipt4, self.original),
                                          authorization_id=receipt4["authorization_id"])
         fourth, marker4, prep4 = self.chain_marker(4)
         self.assertEqual(fourth.state.prior_attempt.attempt, 3)
@@ -246,7 +248,7 @@ class PostgresSignedSuccessorChainTests(signed._CoordinatorManagementPermissionF
         # deltas, not reservations, a deadline assertion, or complete run cost.
         print("signed-chain-admissions", measurements)
 
-    async def test_internal_signed_approval_wins_before_stale_transport_admission(self):
+    async def test_signed_approval_wins_before_stale_transport_admission(self):
         from control_plane_kit_operations.postgres import PostgresExecutionStore
         from control_plane_kit_operations.execution_invocations import ExecutionInvocationControlError
         marker, _ = await self.unsent_signed_successor()
@@ -267,13 +269,13 @@ class PostgresSignedSuccessorChainTests(signed._CoordinatorManagementPermissionF
         with ThreadPoolExecutor(max_workers=3) as pool, \
                 mock.patch.object(PostgresExecutionStore, "_rotate_request_claim", held_rotation), \
                 mock.patch.object(old_port.service, "_unit_of_work_factory", self._factory_with_pids(old_pids)):
-            approval = pool.submit(service._approve, self.approver, **args)
+            approval = pool.submit(service.approve, self.approver, **args)
             try:
                 approval_pid = entered.get(timeout=10)
                 admission = pool.submit(old_port.admit, "signed-health-transport")
                 self._wait_until_blocked_by(old_pids.get(timeout=5), approval_pid)
                 self.assertFalse(admission.done())
-                competing = pool.submit(competitor._approve, self.approver, **competing_args)
+                competing = pool.submit(competitor.approve, self.approver, **competing_args)
                 self._wait_until_blocked_by(competitor_pids.get(timeout=5), approval_pid)
                 self.assertFalse(competing.done())
             finally:
@@ -294,7 +296,7 @@ class PostgresSignedSuccessorChainTests(signed._CoordinatorManagementPermissionF
         self.assertEqual(self.chain_marker(2)[1], marker)
         self.assertEqual((len(self.health.preparation_calls), len(self.health.final_calls)), (4, 1))
 
-    async def test_internal_signed_transport_wins_and_blocks_competing_approval(self):
+    async def test_signed_transport_wins_and_blocks_competing_approval(self):
         from control_plane_kit_operations.postgres import PostgresExecutionStore
         from control_plane_kit_operations.execution_invocations import ExecutionInvocationDisposition
         marker, _ = await self.unsent_signed_successor()
@@ -319,7 +321,7 @@ class PostgresSignedSuccessorChainTests(signed._CoordinatorManagementPermissionF
             admission = pool.submit(old_port.admit, "signed-health-transport")
             try:
                 admission_pid = entered.get(timeout=10)
-                approval = pool.submit(service._approve, self.approver, **args)
+                approval = pool.submit(service.approve, self.approver, **args)
                 self._wait_until_blocked_by(approval_pids.get(timeout=5), admission_pid)
                 self.assertFalse(approval.done())
             finally:
@@ -339,7 +341,7 @@ class PostgresSignedSuccessorChainTests(signed._CoordinatorManagementPermissionF
         self.assertEqual(self.successor_preview_truth(), before)
         self.assertEqual((len(self.health.preparation_calls), len(self.health.final_calls)), (4, 1))
 
-    async def test_internal_signed_approval_rollback_lost_ack_and_conflicting_key(self):
+    async def test_signed_approval_rollback_lost_ack_and_conflicting_key(self):
         from control_plane_kit_operations.postgres import PostgresUnitOfWork
         marker, _ = await self.unsent_signed_successor()
         self.expire_successor_lease()
@@ -347,7 +349,7 @@ class PostgresSignedSuccessorChainTests(signed._CoordinatorManagementPermissionF
         before = self.successor_preview_truth()
         with mock.patch.object(PostgresUnitOfWork, "commit", side_effect=InterruptedError("rollback")):
             with self.assertRaises(InterruptedError):
-                service._approve(self.approver, **args)
+                service.approve(self.approver, **args)
         self.assertEqual(self.successor_preview_truth(), before)
         original_exit = PostgresUnitOfWork.__exit__
         fired = []
@@ -361,18 +363,18 @@ class PostgresSignedSuccessorChainTests(signed._CoordinatorManagementPermissionF
             return result
         with mock.patch.object(PostgresUnitOfWork, "__exit__", lost_ack):
             with self.assertRaises(InterruptedError):
-                service._approve(self.approver, **args)
+                service.approve(self.approver, **args)
         self.assertEqual(fired, [True])
         committed = self.successor_preview_truth()
-        receipt = service._approve(self.approver, **args)
+        receipt = service.approve(self.approver, **args)
         self.assertEqual(receipt["next_generation"], self.unsent_signed_command.execution.fence.generation + 1)
         self.assertEqual(self.successor_preview_truth(), committed)
         with self.assertRaises(ValueError):
-            service._approve(self.approver, **{**args, "idempotency_key": "competing-chain-approval"})
+            service.approve(self.approver, **{**args, "idempotency_key": "competing-chain-approval"})
         self.assertEqual(self.successor_preview_truth(), committed)
         self.assertEqual((len(self.health.preparation_calls), len(self.health.final_calls)), (4, 1))
 
-    async def test_internal_signed_regrant_invalidates_preview_and_cannot_revive_approval(self):
+    async def test_signed_regrant_invalidates_preview_and_cannot_revive_approval(self):
         from control_plane_kit_operations import GrantWorkspacePermissions
         from control_plane_kit_operations.execution_invocations import SIGNED_CHECK_SCOPES
         from control_plane_kit_operations.coordinator import ExecutionCoordinatorConflict, ExecutionCoordinatorDenied
@@ -383,21 +385,21 @@ class PostgresSignedSuccessorChainTests(signed._CoordinatorManagementPermissionF
             self.successor, SIGNED_CHECK_SCOPES, 1, IdempotencyKey("regrant-before-chain-approval")))
         before = self.successor_preview_truth()
         with self.assertRaises(ValueError):
-            service._approve(self.approver, **stale)
+            service.approve(self.approver, **stale)
         self.assertEqual(self.successor_preview_truth(), before)
         service, current = self.chain_approval(marker)
         self.assertNotEqual(current["proposal_fingerprint"], stale["proposal_fingerprint"])
-        receipt = service._approve(self.approver, **current)
+        receipt = service.approve(self.approver, **current)
         self.permissions.grant(GrantWorkspacePermissions(self.admin_context, "workspace-a",
             self.successor, SIGNED_CHECK_SCOPES, 2, IdempotencyKey("regrant-after-chain-approval")))
         before = self.successor_preview_truth()
         owner = self.permission_coordinator()
         with self.assertRaises((ExecutionCoordinatorConflict, ExecutionCoordinatorDenied)):
-            await owner._reobserve_health(self.chain_command(receipt), authorization_id=receipt["authorization_id"])
+            await owner.reobserve_health(self.chain_command(receipt), authorization_id=receipt["authorization_id"])
         self.assertEqual(self.successor_preview_truth(), before)
         self.assertEqual((len(self.health.preparation_calls), len(self.health.final_calls)), (4, 1))
 
-    async def test_internal_signed_approval_rechecks_current_signing_and_custody(self):
+    async def test_signed_approval_rechecks_current_signing_and_custody(self):
         marker, _ = await self.unsent_signed_successor()
         self.expire_successor_lease()
         _, args = self.chain_approval(marker)
@@ -423,7 +425,7 @@ class PostgresSignedSuccessorChainTests(signed._CoordinatorManagementPermissionF
             with self.subTest(drift=label):
                 owner = HealthReobservationApprovalService(changed_selection)
                 with self.assertRaises(ValueError):
-                    owner._approve(self.approver, **args)
+                    owner.approve(self.approver, **args)
             self.assertEqual(self.successor_preview_truth(), before)
             self.assertEqual(self.rows("cpk_delegation_signing_keys"), signing_before)
             self.assertEqual(self.rows("cpk_secret_references"), custody_before)

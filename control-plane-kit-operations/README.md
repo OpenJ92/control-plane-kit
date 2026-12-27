@@ -159,16 +159,17 @@ no proposal fingerprint. An expired approval with no start is a separate
 blocked state. A dispatch that may have reached the receiver requires review.
 
 The extended preview is read-only. Its fingerprint binds the ordered
-history and current selection for later review. The approval service still
-accepts only the original attempt as the source of a new observation.
+history and current selection. For a later successor, repeat steps 2 and 3
+with **the latest attempt's** proposal. Every link needs its own approval,
+worker generation, signing grants and transport identity. This extension
+applies only to the authenticated management path. Ordinary HTTP sampling
+retains one successor.
 
-### Signed observation recovery under development (#2218)
-
-The internal Operations path can approve a new generation for the same
-activity. For example, attempt 1 returned without a verdict, attempt 2 got
-both signing keys but stopped before its transport was admitted, and its
-lease expired. Every new link needs a separate decision. A returning worker
-has a new generation, signing grants and transport identity.
+| Attempt | Retained evidence | Consequence |
+| --- | --- | --- |
+| 1 | Transport returned without a recorded verdict | Preserve the unknown result. |
+| 2 and 3 | Both key reads returned. Transport stayed planned without permission to send. | After each lease expires, review a fresh proposal. |
+| 4 | Admitted transport returned a valid signed answer | Record that verdict once. Compute remaining work from the original plan. |
 
 PostgreSQL serializes approval against admission and outcome recording on
 the command key. Approval locks predecessor command keys in attempt order,
@@ -181,9 +182,16 @@ same receipt. A conflicting decision or possible send blocks replacement.
 An incomplete worker command cannot repeat its call.
 
 The worker starts separately and rechecks authority for both signing
-lookups and transport. Calls happen outside database transactions. Later
-successors remain gated at the public entry points pending settlement and
-restart validation in #2219.
+lookups and transport. Calls happen outside database transactions. While
+the worker still owns the claim, resubmitting a completed command with the
+same key returns the saved receipt. After renewal, use the Run Graph to
+inspect earlier attempts. A stale worker cannot dispatch.
+
+Renewal and Current advancement both verify the terminal receipt against
+the schedule at the time the result was recorded. Only the exact earlier
+attempts and proved unsent transport IDs qualify for settlement. Another
+pending call in the same activity still blocks renewal. Upgrade all readers
+before creating longer histories. Older readers can reject a third attempt.
 
 ## Operator Program
 

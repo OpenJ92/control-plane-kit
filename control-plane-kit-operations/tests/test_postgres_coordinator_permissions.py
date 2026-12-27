@@ -976,8 +976,8 @@ class PostgresCoordinatorHealthInvocationTests(_CoordinatorManagementPermissionF
             HealthReobservationApprovalService(self.unit_of_work).approve(self.approver,
                 run_id=self.run_id, activity_id=marker.activity_id, attempt=2,
                 dispatch_id=marker.invocation_id, next_worker=self.successor,
-                idempotency_key="preview-is-not-approval",
-                proposal_fingerprint=preview["proposal_fingerprint"])
+                idempotency_key="mismatched-preview",
+                proposal_fingerprint="0" * 64)
         self.assertEqual(self.successor_preview_truth(), before)
         self.assertEqual((len(self.health.preparation_calls), len(self.health.final_calls)), (4, 1))
 
