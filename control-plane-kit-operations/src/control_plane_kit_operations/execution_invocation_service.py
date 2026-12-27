@@ -74,7 +74,9 @@ from control_plane_kit_operations.effect_run_prefix import _lock_effect_run_pref
 from control_plane_kit_operations.effect_attempt_start_interpreter import (
     _require_request_run, _require_current_authority, _require_fresh_effect_receiver_permission,
 )
-from control_plane_kit_operations.records import ActivityRunStatus, OperationSessionStatus, _canonical_timestamp_instant
+from control_plane_kit_operations.records import (
+    ActivityRunStatus, OperationSessionStatus, _canonical_timestamp_instant, _signed_projection_validation,
+)
 
 
 _KINDS = (Kind.ENDPOINT_OBSERVATION, Kind.SECRET_RESOLUTION, Kind.SIGNED_HEALTH_TRANSPORT)
@@ -447,7 +449,7 @@ class ExecutionInvocationService:
                 operation = bound.start.start.intent.operation
                 _require(type(operation) is ObserveManagementBootstrap
                     and operation.stage is ManagementBootstrapStage.GATEWAY_LOCAL_READY)
-            with self._unit_of_work_factory() as uow:
+            with self._unit_of_work_factory() as uow, _signed_projection_validation():
                 stores = uow.stores
                 reference = bound.context.receipt
                 stores.execution.lock_command_idempotency(reference.run_id, reference.idempotency_key)

@@ -7,6 +7,8 @@ from .execution_read_measurement import ExecutionEvidenceReads, with_evidence_re
 import json
 import math
 import re
+from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass, field
 from datetime import datetime
 from enum import StrEnum
@@ -275,6 +277,59 @@ class GraphVersionRecord:
         )
 
 
+# Only the pure codec round trip is reusable. No record, decision, or row
+# survives a read. These bounds limit retained bytes, never graph admission.
+_PROJECTION_WIRES = ContextVar("cpk_projection_wires", default=None)
+_MAX_PROJECTION_WIRES = 16
+_MAX_PROJECTION_BYTES = 512 * 1024
+
+
+@contextmanager
+def _signed_projection_validation():
+    wires = {}
+    token = _PROJECTION_WIRES.set(wires)
+    try:
+        yield
+    finally:
+        wires.clear()
+        _PROJECTION_WIRES.reset(token)
+
+
+def _plain_json(value):
+    # JSON serialization alone aliases tuples with lists and non-string keys
+    # with strings. Leave all such values to the unmodified codec path.
+    if type(value) is dict:
+        return all(type(k) is str and _plain_json(v) for k, v in value.items())
+    if type(value) is list:
+        return all(_plain_json(v) for v in value)
+    return type(value) in (str, int, float, bool, type(None))
+
+
+def _projection_wire(descriptor):
+    try:
+        if _plain_json(descriptor):
+            wire = json.dumps(descriptor, sort_keys=True, ensure_ascii=False,
+                              allow_nan=False, separators=(",", ":")).encode("utf-8")
+            if len(wire) <= _MAX_PROJECTION_BYTES:
+                return wire
+    except (ValueError, RecursionError):
+        pass
+    return None
+
+
+def _projection_descriptor(descriptor):
+    wires = _PROJECTION_WIRES.get()
+    key = _projection_wire(descriptor) if wires is not None else None
+    if key is not None and key in wires:
+        # Each caller gets its own mutable tree, in codec output order.
+        return json.loads(wires[key])
+    canonical = DEFAULT_GRAPH_CODEC.encode(DEFAULT_GRAPH_CODEC.decode(descriptor))
+    if (key is not None and len(wires) < _MAX_PROJECTION_WIRES
+            and _projection_wire(canonical) == key):
+        wires[key] = json.dumps(canonical, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+    return canonical
+
+
 class RealizedGraphProjectionKind(StrEnum):
     """Closed reasons an authored graph has one executable projection."""
 
@@ -326,12 +381,11 @@ class RealizedGraphProjectionRecord:
         if not isinstance(self.graph_descriptor, Mapping):
             raise OperationsRecordError("projection graph_descriptor must be mapping")
         try:
-            graph = DEFAULT_GRAPH_CODEC.decode(self.graph_descriptor)
+            canonical = _projection_descriptor(self.graph_descriptor)
         except ValueError as error:
             raise OperationsRecordError(
                 "projection graph_descriptor must be canonical"
             ) from error
-        canonical = DEFAULT_GRAPH_CODEC.encode(graph)
         if canonical != self.graph_descriptor:
             raise OperationsRecordError(
                 "projection graph_descriptor must be canonical"
@@ -396,8 +450,7 @@ class RealizedGraphProjectionRecord:
             raise OperationsRecordError(
                 "identity projection requires GraphVersionRecord"
             )
-        graph = DEFAULT_GRAPH_CODEC.decode(authored_record.graph_descriptor)
-        descriptor = DEFAULT_GRAPH_CODEC.encode(graph)
+        descriptor = _projection_descriptor(authored_record.graph_descriptor)
         digest = _realized_projection_digest(
             workspace_id=authored_record.workspace_id,
             source_authored_graph_id=authored_record.graph_id,
