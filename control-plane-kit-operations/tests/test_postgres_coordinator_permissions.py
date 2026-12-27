@@ -717,6 +717,9 @@ class _ControlledInvocationHealth:
         self.dispatch_active_transactions = []
         self.before_native = None
 
+    def qualify_selected(self, *, selections, **inputs):
+        return self.delegate.select(**inputs)
+
     def __getattr__(self, name):
         return getattr(self.delegate, name)
 
@@ -884,10 +887,41 @@ class PostgresCoordinatorHealthInvocationTests(_CoordinatorManagementPermissionF
                 fence=replace(command.execution.fence, generation=self.generation))), authorization_id=aid)
         # An authenticated unhealthy reply proves traversal only.
         from control_plane_kit_core.node_health_read_results import NodeHealthReadOutcome
+        from control_plane_kit_operations.postgres.configuration_evidence import _Unavailable
+        dynamic = operations.ManagedRuntimeSelectionService(self.unit_of_work,
+            capability_policy=self.capabilities)
+        refusals = []
+        def select(**inputs):
+            authority = next(a for a in inputs["runtime_authorities"]
+                if a.authority_ref == inputs["desired"].runtimes["docker"].authority_ref)
+            try:
+                selected = dynamic.select(workspace_id="workspace-a", runtime_id="docker", authority=authority)
+            except _Unavailable:
+                refusals.append("dynamic registration read on second connection")
+                return None
+            return self.health.delegate.select(**inputs) if selected else None
+
+        self.health.select = select
         self.health.transform_result = lambda reply: replace(reply, outcome=NodeHealthReadOutcome.UNHEALTHY)
-        result = await owner.reobserve_health(command, authorization_id=aid)
+        before = len(self.health.preparation_calls), len(self.health.final_calls)
+        with mock.patch.object(self.health, "qualify_selected", wraps=self.health.qualify_selected) as qualify:
+            try:
+                result = await owner.reobserve_health(command, authorization_id=aid)
+            except ExecutionCoordinatorDenied:
+                self.assertIsNone(self.receipt(command.execution))
+                self.assertEqual(prior, self.actual_final(original))
+                self.assertEqual(before, (len(self.health.preparation_calls), len(self.health.final_calls)))
+                self.assertFalse(refusals, f"{refusals}, 0 new preparations, 0 sends, 0 successor receipts")
+                raise
+            qualify.assert_called_once()
+            target, = qualify.call_args.kwargs["selections"]
+            self.assertEqual((target.runtime_id, target.assignment_id, target.revision),
+                ("docker", marker.decision.assignment_id, marker.decision.assignment_revision))
         self.assertIn(result.status.value, ("completed", "progressed"))
-        self.assertEqual(await self.permission_coordinator().reobserve_health(command, authorization_id=aid), result)
+        with mock.patch.object(self.health, "qualify_selected") as replay:
+            self.assertEqual(await self.permission_coordinator().reobserve_health(command, authorization_id=aid), result)
+            replay.assert_not_called()
+        self.assertFalse(refusals)
         self.assertEqual(len(set(self.health.final_calls)), 2)
         self.assertEqual(len(self.health.final_calls), 2)
         self.assertEqual(len(set(self.health.preparation_calls)), 4)
