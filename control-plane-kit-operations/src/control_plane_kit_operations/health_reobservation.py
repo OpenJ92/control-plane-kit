@@ -759,12 +759,6 @@ def _recorded_chain_approval(stores, attempt, intent, marker):
         return history.links[-1]
 
 
-def _chain_at(stores, read, request, plan, run_id, activity, number):
-    history = _read_chain(stores, read, request, plan, run_id, activity, number)
-    _exclusive_chain(read, history)
-    return history
-
-
 def _chain_signing_approval(stores, request, plan, attempt, marker, *, final_transport):
     """Every signing admission must still be the one approved open tip."""
     from .postgres.configuration_evidence import _active_read, _composed_read
@@ -773,8 +767,9 @@ def _chain_signing_approval(stores, request, plan, attempt, marker, *, final_tra
     # this signing transaction's own ledger then, preserving any active one.
     evidence = _joined_read if _active_read(stores.connection) is not None else _composed_read
     with evidence(stores.connection) as read:
-        history = _chain_at(stores, read, request, plan, identity.run_id.value,
-                            identity.activity_id, identity.attempt)
+        history = _read_chain(stores, read, request, plan, identity.run_id.value,
+                              identity.activity_id, identity.attempt)
+        _exclusive_chain(read, history)
         tip, prior = history.tip, history.reads[-2]
         link = history.links[-1]
         _require(tip.effect == attempt and marker == tip.marker
@@ -815,10 +810,13 @@ def _successor_preview(stores, workspace, run_id, activity, number, dispatch, wo
     with _joined_read(stores.connection) as read:
         _, request, plan = _target(stores, read, workspace, run_id)
         _require(number < 2_147_483_647, "signed attempt number exhausted")
-        history = _chain_at(stores, read, request, plan, run_id, activity, number)
+        history = _read_chain(stores, read, request, plan, run_id, activity, number)
         tip = history.tip
         _require(tip.marker.invocation_id == dispatch, "signed transport changed")
+        # An admitted transport can also have an uncertain outcome. Report
+        # its specific refusal before checking for unrelated pending work.
         _require_open_read(tip)
+        _exclusive_chain(read, history)
         _require_original_signed_start(stores, plan, tip.effect.original_start_event)
         if approved is None:
             _require(request.claim.fence == ExecutionLeaseFence(tip.command.worker_id, tip.command.claim_generation),
