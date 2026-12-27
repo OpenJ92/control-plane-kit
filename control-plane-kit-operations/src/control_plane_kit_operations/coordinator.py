@@ -325,7 +325,11 @@ class ManagedHealthAdapterRegistration:
 
 
 class ManagedHealthEffectPort(Protocol):
-    """Pure selection followed by a read under existing committed admission.
+    """Plan qualification followed by a read under existing committed admission.
+
+    Ordinary select may discover current bindings. During signed recovery
+    Operations already owns the locked selections. qualify_selected must
+    check the whole plan without database or provider access.
 
     managed_target identifies the exact admitted installed capability; it is
     correlation data, not a reusable permit. Dynamic adapters map this value
@@ -333,6 +337,9 @@ class ManagedHealthEffectPort(Protocol):
     """
 
     def select(self, *, plan, current, desired, registered_products, runtime_authorities): ...
+
+    def qualify_selected(self, *, plan, current, desired, registered_products, runtime_authorities,
+            selections: tuple[ManagedRuntimeSelection, ...]) -> tuple[ActivityId, ...] | None: ...
 
     async def observe_signed(self, realization, request, authority: HealthSigningAuthorityPair,
             *, invocations: BoundExecutionInvocations | None = None,
@@ -1326,14 +1333,10 @@ class ExecutionCoordinator:
                     material.ingress_authorities, material.ingress_resources, material.generated_ingress_secrets,
                     (*events, event), projection, derive_schedule(plan.plan, projection.state), execution.authority, execution.fence)
                 if (self._managed_health_registration is None
-                        or self._managed_health_registration.invocation_profile != _SIGNED_INVOCATION_PROFILE
-                        or self._managed_preflight(view, command.context) is not None):
+                        or self._managed_health_registration.invocation_profile != _SIGNED_INVOCATION_PROFILE):
                     raise ExecutionCoordinatorDenied("signed health dispatch is unavailable")
-                runtime = self._selected_managed_runtime(view, intent)
-                target = stores.managed_runtime_assignments.select(workspace_id=marker.workspace_id,
-                    runtime_id=intent.operation.target.runtime_id, authority=runtime,
-                    capability_policy=self._permission_policy.capability_policy)
-                if (target is None or runtime.registration_id != receipt["runtime_registration_id"]
+                target = self._signed_successor_target(stores, view, command.context, intent)
+                if (target.registration_id != receipt["runtime_registration_id"]
                         or target.assignment_id != marker.decision.assignment_id
                         or target.revision != marker.decision.assignment_revision
                         or not self._permission_policy.evaluate_in_unit_of_work(uow, command.context,
@@ -1618,7 +1621,46 @@ class ExecutionCoordinator:
             raise ExecutionCoordinatorDenied("managed execution caller does not hold worker authority")
         return provenance
 
-    def _managed_preflight(self, context, caller):
+    def _signed_successor_target(self, stores, context, caller, intent):
+        """Select once per binding under the workspace lifecycle lock, after replay."""
+        workspace = context.request.identity.workspace_id
+        required = {}
+        try:
+            pair = tuple(validate_graph(DEFAULT_GRAPH_CODEC.decode(snapshot.graph_descriptor))
+                for snapshot in (context.base_graph, context.desired_graph))
+            for graph in pair:
+                graph.require_valid()
+            for activity in context.plan.activities:
+                operation = activity.operation
+                if type(operation) not in (ObserveManagementBootstrap, ObserveNodeHealth):
+                    continue
+                resolved = resolve_management_observation(operation, *pair,
+                    expected_operation=context.plan.activity(activity.activity_id).operation)
+                runtime_id = operation.target.runtime_id
+                runtime = resolved.selected_graph.graph.runtimes[runtime_id]
+                authority = self._managed_runtime_authority(context, runtime.authority_ref, runtime.kind)
+                required[(runtime_id, authority.authority_ref.reference_id, authority.registration_id)] = authority
+        except (ValueError, KeyError, TypeError, AttributeError, RecursionError, OverflowError):
+            raise ExecutionCoordinatorDenied("signed management plan is unavailable") from None
+
+        selections = []
+        target = None
+        for key in sorted(required):
+            authority = required[key]
+            selected = stores.managed_runtime_assignments.select(workspace_id=workspace,
+                runtime_id=key[0], authority=authority, capability_policy=self._permission_policy.capability_policy)
+            if (type(selected) is not ManagedRuntimeSelection or selected.workspace_id != workspace
+                    or (selected.runtime_id, selected.authority_ref.reference_id, selected.registration_id) != key):
+                raise ExecutionCoordinatorDenied("management binding is unavailable")
+            selections.append(selected)
+            if (selected.runtime_id == intent.operation.target.runtime_id
+                    and selected.authority_ref == intent.authority_ref and authority.runtime_kind is intent.runtime_kind):
+                target = selected
+        if target is None or self._managed_preflight(context, caller, selections=tuple(selections)) is not None:
+            raise ExecutionCoordinatorDenied("signed health dispatch is unavailable")
+        return target
+
+    def _managed_preflight(self, context, caller, *, selections=None):
         if type(context) is _ConfigurationReplayContext:
             # This context can only hand the exact original to observation.
             # Any subsequent fresh step reloads complete policy material.
@@ -1643,11 +1685,13 @@ class ExecutionCoordinator:
         selected = None
         if self._managed_health is not None and self._health_signing_authority is not None:
             try:
-                selected = self._managed_health.select(plan=context.plan,
+                inputs = dict(plan=context.plan,
                     current=DEFAULT_GRAPH_CODEC.decode(context.base_graph.graph_descriptor),
                     desired=DEFAULT_GRAPH_CODEC.decode(context.desired_graph.graph_descriptor),
                     registered_products=context.registered_products,
                     runtime_authorities=context.runtime_authorities)
+                selected = (self._managed_health.select(**inputs) if selections is None
+                    else self._managed_health.qualify_selected(**inputs, selections=selections))
             except Exception:
                 pass
         if (type(selected) is not tuple or selected != expected
@@ -1835,10 +1879,13 @@ class ExecutionCoordinator:
         return folded
 
     def _selected_managed_runtime(self, context, intent):
+        return self._managed_runtime_authority(context, intent.authority_ref, intent.runtime_kind)
+
+    def _managed_runtime_authority(self, context, authority_ref, runtime_kind):
         selected = tuple(value for value in context.runtime_authorities
             if value.workspace_id == context.request.identity.workspace_id
-                and value.authority_ref == intent.authority_ref
-                and value.runtime_kind is intent.runtime_kind)
+                and value.authority_ref == authority_ref
+                and value.runtime_kind is runtime_kind)
         if len(selected) != 1:
             raise ExecutionCoordinatorDenied("managed runtime authority is unavailable")
         return selected[0]
