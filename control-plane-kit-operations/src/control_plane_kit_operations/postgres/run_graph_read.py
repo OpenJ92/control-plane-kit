@@ -90,10 +90,11 @@ class RunGraphSnapshot:
         if activity_id is not None:
             where += " AND activity_id=%s"
             params += (activity_id,)
-        attempts = _attempts(stores, read, where, params, events, workspace_id, request, planned, plan)
+        attempts = _attempts(stores, read, where, params, events, workspace_id, request, planned)
         _require_attempt_events(events, attempts, activity_id)
         commands = _commands(read, run, planned, events)
         calls = _invocations(stores.execution, read, where, params, request, planned, attempts, commands)
+        _project_signed_histories(stores, request, plan, planned, attempts, calls)
         graph = project_run_graph(workspace_id=workspace_id, run=run, request=request, plan=plan,
             events=events, snapshot_at=snapshot_at, latest_run_id=latest_run_id,
             attempts=tuple(summary for _, summary in attempts.values()),
@@ -121,7 +122,24 @@ def _outcome_summary(direct, event_id, operation):
     return summary
 
 
-def _attempts(stores, read, where, params, events, workspace_id, request, planned, plan):
+def _project_signed_histories(stores, request, plan, planned, attempts, calls):
+    from control_plane_kit_operations.health_reobservation import _signed_history
+    signed = {}
+    for (activity, number), (record, _) in attempts.items():
+        if is_signed_management_health_operation(planned[activity]):
+            signed.setdefault(activity, []).append(record)
+    retained = {activity: set() for activity, records in signed.items() if len(records) > 1}
+    for call in calls:
+        if call["activity_id"] in retained:
+            retained[call["activity_id"]].add(call["invocation_id"])
+    for activity, identifiers in retained.items():
+        history = _signed_history(stores, request, plan, signed[activity])
+        if identifiers != {call.invocation_id for item in history.reads for call in item.calls}:
+            raise _Unavailable
+        attempts[(activity, history.tip.identity.attempt)][1]["recovery"] = history.summary()
+
+
+def _attempts(stores, read, where, params, events, workspace_id, request, planned):
     # Reuse the owner decoder against events already loaded for the journal.
     numbers = {"attempt", "fence_generation", "prior_attempt", "original_event_ordinal", "latest_event_ordinal"}
     columns = tuple((name, "int" if name in numbers else "text", 2048)
@@ -130,23 +148,14 @@ def _attempts(stores, read, where, params, events, workspace_id, request, planne
                              maximum=MAX_EFFECT_ROWS, point=False, order="activity_id,attempt")
     by_event = {event.event_id: event for event in events}
     attempts = {}
-    signed = {}
     for row in rows:
         record = effect_attempt_store._record_from_events(row, by_event[row[15]], by_event[row[18]])
         state = record.state
-        if is_signed_management_health_operation(planned[state.identity.activity_id]):
-            signed.setdefault(state.identity.activity_id, []).append(record)
         summary = dict(activity_id=state.identity.activity_id, attempt=state.identity.attempt,
                        status=state.status.value, worker_id=state.fence.worker_id,
                        claim_generation=state.fence.generation, original_event_id=record.original_start_event.event_id,
                        latest_event_id=record.latest_transition_event.event_id, outcome=None)
         attempts[(state.identity.activity_id, state.identity.attempt)] = (record, summary)
-
-    for activity, records in signed.items():
-        if len(records) > 1:
-            from control_plane_kit_operations.health_reobservation import _signed_history
-            history = _signed_history(stores, request, plan, records)
-            attempts[(activity, history.tip.identity.attempt)][1]["recovery"] = history.summary()
 
     outcomes = read.bounded_rows("cpk_effect_attempt_outcomes",
         (("activity_id", "text", 200), ("attempt", "int", 12), ("direct_event_id", "text", 2048),

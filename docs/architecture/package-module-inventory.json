@@ -302,6 +302,9 @@
         "control_plane_kit_operations.managed_runtime_assignments",
         "control_plane_kit_operations.activity_journal",
         "control_plane_kit_operations.advancement",
+        "control_plane_kit_core.runtime_effect_observation",
+        "control_plane_kit_operations.effect_attempts",
+        "control_plane_kit_operations.health_effect_preparations",
         "control_plane_kit_operations.receiver_execution_scopes",
         "control_plane_kit_operations.lifecycle"
       ],
@@ -312,9 +315,10 @@
       "optional_external_dependencies": [],
       "protecting_tests": [
         "tests/test_health_reobservation_approval.py",
+        "tests/test_postgres_coordinator_permissions.py",
         "tests/test_postgres_health_reobservation.py"
       ],
-      "motivation": "Bind a separately approved fresh signed observation to a complete legacy HTTP invocation family and a newly fenced worker."
+      "motivation": "Verify health observation history and distinguish a returned read from a successor that never reached transport admission."
     },
     {
       "module": "control_plane_kit_operations.prepared_replacement_handoff_approval",

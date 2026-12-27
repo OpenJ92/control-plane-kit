@@ -143,6 +143,25 @@ when the receiver reports unhealthy. Readiness remains a separate question.
    ordinary `command.graph.advance-current` against the verified graph revision.
    The separate command records when the deployment became Current.
 
+### Inspecting an interrupted signed observation
+
+Use the Run Graph to find the latest attempt and its signed transport
+invocation ID. For an authenticated management path, the recovery summary
+distinguishes an original returned call with no verdict from a successor
+whose transport remained planned. A returned key lookup only proves that
+CPK obtained signing material. It says nothing about the receiver's health.
+
+Supply the latest attempt number, its own dispatch ID and the proposed
+worker to `read.health-reobservation`. For example, after attempt 2 resolves
+both keys and its lease expires before transport admission, a valid preview
+identifies attempt 3. Missing worker scopes produce a blocked response with
+no proposal fingerprint. An expired approval with no start is a separate
+blocked state. A dispatch that may have reached the receiver requires review.
+
+The extended preview is read-only. Its fingerprint binds the ordered
+history and current selection for later review. The approval service still
+accepts only the original attempt as the source of a new observation.
+
 ## Operator Program
 
 Operations owns the durable spine:

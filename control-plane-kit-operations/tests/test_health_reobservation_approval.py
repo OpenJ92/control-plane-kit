@@ -77,6 +77,13 @@ class HealthReobservationApprovalTests(_OrdinaryHandoffContinuationFixture, unit
         with self.unit_of_work() as uow, self.assertRaises(ValueError):
             validate_health_reobservation(uow.stores, receipt, admitted=True)
 
+        self.expire_claim()
+        before_expired_read = self.historical()
+        self.assertEqual(self.new_preview(), receipt)
+        self.assertEqual(self.historical(), before_expired_read)
+        self.assertEqual(self.read()[0].generation, receipt["next_generation"])
+        self.assertEqual(self.read()[0].worker_id, self.c.subject_id)
+
     def test_existing_verdict_or_live_lease_cannot_authorize_another_send(self):
         self.stopped(persist=True)
         with self.assertRaises(ValueError):
