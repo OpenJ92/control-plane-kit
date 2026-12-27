@@ -162,6 +162,29 @@ The extended preview is read-only. Its fingerprint binds the ordered
 history and current selection for later review. The approval service still
 accepts only the original attempt as the source of a new observation.
 
+### Signed observation recovery under development (#2218)
+
+The internal Operations path can approve a new generation for the same
+activity. For example, attempt 1 returned without a verdict, attempt 2 got
+both signing keys but stopped before its transport was admitted, and its
+lease expired. Every new link needs a separate decision. A returning worker
+has a new generation, signing grants and transport identity.
+
+PostgreSQL serializes approval against admission and outcome recording on
+the command key. Approval locks predecessor command keys in attempt order,
+then the new command key, session action key, receiver lifecycle, request,
+run and session. A single dispatch or outcome writer locks its own command
+first. Approval reconstructs the chain under lock and checks the saved
+plan, active assignment, selected keys and current rights. The claim change
+and approval commit together. A repeated identical approval returns the
+same receipt. A conflicting decision or possible send blocks replacement.
+An incomplete worker command cannot repeat its call.
+
+The worker starts separately and rechecks authority for both signing
+lookups and transport. Calls happen outside database transactions. Later
+successors remain gated at the public entry points pending settlement and
+restart validation in #2219.
+
 ## Operator Program
 
 Operations owns the durable spine:

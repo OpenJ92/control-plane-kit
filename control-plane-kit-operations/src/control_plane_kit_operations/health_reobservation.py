@@ -636,40 +636,103 @@ def _exclusive_chain(read, history):
     _require(row[0] is False, "another effect or invocation requires review")
 
 
-def _successor_preview(stores, workspace, run_id, activity, number, dispatch, worker_id):
+def _chain_at(stores, read, request, plan, run_id, activity, number):
     from .receiver_execution_scopes import MAX_EFFECT_ROWS
+    rows = read.bounded_rows("cpk_effect_attempts", (("attempt", "int", 12),),
+        "run_id=%s AND activity_id=%s", (run_id, activity),
+        maximum=MAX_EFFECT_ROWS, point=False, order="attempt")
+    _require(len(rows) == number, "signed attempt is not the latest")
+    history = _signed_history(stores, request, plan, (stores.effect_attempts.get(
+        EffectAttemptIdentity(RunId(run_id), activity, n)) for n, in rows))
+    _exclusive_chain(read, history)
+    return history
+
+
+def _chain_signing_approval(stores, request, plan, attempt, marker, *, final_transport):
+    """Every signing admission must still be the one approved open tip."""
+    from .postgres.configuration_evidence import _active_read, _composed_read
+    identity = attempt.state.identity
+    # The coordinator pauses preparation accounting during dispatch. Use
+    # this signing transaction's own ledger then, preserving any active one.
+    evidence = _joined_read if _active_read(stores.connection) is not None else _composed_read
+    with evidence(stores.connection) as read:
+        history = _chain_at(stores, read, request, plan, identity.run_id.value,
+                            identity.activity_id, identity.attempt)
+        tip, prior = history.tip, history.reads[-2]
+        link = history.links[-1]
+        _require(tip.effect == attempt and marker == tip.marker
+                 and marker.disposition is Disposition.PLANNED
+                 and tip.command.status is ExecutionCommandReceiptStatus.INCOMPLETE,
+                 "signed successor changed")
+        if final_transport:
+            # A partial preparation may request another key, never a send.
+            _require_open_read(tip)
+        _require_original_signed_start(stores, plan, attempt.original_start_event)
+        runtime, route = _signed_route(stores, request, prior.intent, prior.keys[0],
+                                       prior.preparation, lock=True)
+        _require(runtime.registration_id == link["runtime_registration_id"]
+                 and route == link["route_fingerprint"]
+                 and tip.preparation.transit_key_registration_id == prior.preparation.transit_key_registration_id
+                 and tip.preparation.workload_key_registration_id == prior.preparation.workload_key_registration_id,
+                 "approved route or signing keys changed")
+        return link
+
+
+def _require_current_keys(stores, preparation):
+    """Check retained selections under lock without reusing either grant."""
+    selected = []
+    for name in ("transit", "workload"):
+        grant = getattr(preparation, name + "_grant")
+        key = stores.delegation_signing_keys.require_unambiguous_active(preparation.workspace_id, grant.purpose)
+        _require(key.registration_id == getattr(preparation, name + "_key_registration_id")
+                 and key.issuer == grant.issuer and key.key_id == grant.key_id, "signed key selection changed")
+        selected.append(key)
+    truth = stores.node_control_signing_authority.get_health_for_share(preparation)
+    for key, family in zip(selected, (truth.transit, truth.workload)):
+        _require(key.private_key_reference == family.reference.reference == family.authorization.reference,
+                 "signed key reference changed")
+
+
+def _successor_preview(stores, workspace, run_id, activity, number, dispatch, worker_id, *,
+                       lock=False, approved=None):
     with _joined_read(stores.connection) as read:
         _, request, plan = _target(stores, read, workspace, run_id)
-        rows = read.bounded_rows("cpk_effect_attempts", (("attempt", "int", 12),),
-            "run_id=%s AND activity_id=%s", (run_id, activity),
-            maximum=MAX_EFFECT_ROWS, point=False, order="attempt")
-        _require(len(rows) == number and number < 2_147_483_647, "signed attempt is not the latest")
-        history = _signed_history(stores, request, plan, (stores.effect_attempts.get(
-            EffectAttemptIdentity(RunId(run_id), activity, n)) for n, in rows))
+        _require(number < 2_147_483_647, "signed attempt number exhausted")
+        history = _chain_at(stores, read, request, plan, run_id, activity, number)
         tip = history.tip
         _require(tip.marker.invocation_id == dispatch, "signed transport changed")
         _require_open_read(tip)
         _require_original_signed_start(stores, plan, tip.effect.original_start_event)
-        _exclusive_chain(read, history)
-        _require(request.claim.fence == ExecutionLeaseFence(tip.command.worker_id, tip.command.claim_generation),
-                 "successor lease changed")
-        expired, = read.query("SELECT lease_expires_at<=statement_timestamp() FROM cpk_execution_requests WHERE request_id=%s",
-                              (request.identity.request_id,), records=1, octets=1, cells=1)
-        _require(expired[0] is True, "successor lease is active")
+        if approved is None:
+            _require(request.claim.fence == ExecutionLeaseFence(tip.command.worker_id, tip.command.claim_generation),
+                     "successor lease changed")
+            expired, = read.query("SELECT lease_expires_at<=statement_timestamp() FROM cpk_execution_requests WHERE request_id=%s",
+                                  (request.identity.request_id,), records=1, octets=1, cells=1)
+            _require(expired[0] is True, "successor lease is active")
         # The transport has no decision. Both returned key lookups attest the
         # same approved assignment. Compare that to the live selection.
-        runtime, route = _signed_route(stores, request, tip.intent, tip.keys[0], tip.preparation, lock=False)
+        runtime, route = _signed_route(stores, request, tip.intent, tip.keys[0], tip.preparation, lock=lock)
         _require(runtime.registration_id == history.links[-1]["runtime_registration_id"], "signed runtime changed")
         worker = PrincipalIdentity(tip.command.managed_intent.actor.issuer, worker_id, PrincipalKind.WORKER)
         installation = history.links[-1]["installation_id"]
-        binding = stores.workspace_permissions.get(installation, workspace, worker)
+        binding = stores.workspace_permissions.get(installation, workspace, worker, for_update=lock)
         missing = set(SIGNED_CHECK_SCOPES).difference(binding.scopes if binding else ())
         if missing:
+            _require(not lock, "successor permissions changed")
             return dict(history.summary(), status="blocked", next_action="grant-worker-permissions",
                 attempt=number, next_attempt=number + 1, next_worker_id=worker_id,
                 missing_scopes=sorted(s.value for s in missing))
-        return _signed_proposal(request, plan, tip, runtime.registration_id, route, installation,
-                                worker, binding.revision, history.fingerprint)
+        if lock:
+            _require_current_keys(stores, tip.preparation)
+        proposal = _signed_proposal(request, plan, tip, runtime.registration_id, route, installation,
+                                    worker, binding.revision, history.fingerprint)
+        if approved is None:
+            return proposal
+        _require(approved["status"] == "approved" and
+                 all(approved.get(k) == v for k, v in proposal.items() if k != "status"),
+                 "signed proposal changed")
+        require_successor_rights(stores, approved, request, lock=lock)
+        return tip.marker, tip.intent, tip.preparation
 
 
 def read_health_reobservation(stores, workspace_id, run_id, activity_id, attempt, dispatch_id, next_worker_id):
@@ -696,6 +759,21 @@ def read_health_reobservation(stores, workspace_id, run_id, activity_id, attempt
     return _preview(stores, workspace_id, run_id, activity_id, attempt, dispatch_id, next_worker_id, lock=False)
 
 
+def _lock_signed_commands(stores, workspace, run_id, activity, attempt, dispatch):
+    """Serialize with admission and outcome writers in predecessor order."""
+    from .receiver_execution_scopes import MAX_EFFECT_ROWS
+    with _joined_read(stores.connection) as read:
+        rows = read.bounded_rows("cpk_execution_command_invocations",
+            (("attempt", "int", 12), ("command_key", "text", 800), ("invocation_id", "text", 64)),
+            "workspace_id=%s AND run_id=%s AND activity_id=%s AND attempt<=%s AND kind='signed-health-transport'",
+            (workspace, run_id, activity, attempt), maximum=MAX_EFFECT_ROWS, point=False, order="attempt")
+    _require(len(rows) == attempt and rows[-1][2] == dispatch, "signed predecessor changed")
+    for index, (number, key, _) in enumerate(rows, 1):
+        _require(number == index and (index == 1 or key == "reobservation-" + rows[index-2][2]),
+                 "signed command order changed")
+        stores.execution.lock_command_idempotency(run_id, key)
+
+
 class HealthReobservationApprovalService:
     def __init__(self, unit_of_work, *, installation_id=None):
         self._unit_of_work = unit_of_work
@@ -703,6 +781,7 @@ class HealthReobservationApprovalService:
 
     def approve(self, context, *, run_id, activity_id, attempt, dispatch_id, next_worker, proposal_fingerprint,
                 idempotency_key, lease_duration_seconds=600):
+        _require(attempt == 1, "later signed observations await settlement support")
         return self._approve(context, run_id=run_id, activity_id=activity_id, attempt=attempt,
             dispatch_id=dispatch_id, next_worker=next_worker, proposal_fingerprint=proposal_fingerprint,
             idempotency_key=idempotency_key, lease_duration_seconds=lease_duration_seconds)
@@ -734,10 +813,14 @@ class HealthReobservationApprovalService:
                      "original acquisition unavailable")
             from control_plane_kit_operations.prepared_replacement_handoff_approval import load_handoff
             from control_plane_kit_operations.prepared_runtime_invocations import handoff_dispatch_command_key
-            stores.execution.lock_command_idempotency(run_id, locator[0])
-            prior_link = load_handoff(stores, dispatch_id)
-            if prior_link is not None:
-                stores.execution.lock_command_idempotency(run_id, handoff_dispatch_command_key(prior_link["handoff_id"]))
+            if attempt > 1:
+                _require(locator[1] is Kind.SIGNED_HEALTH_TRANSPORT, "signed transport required")
+                _lock_signed_commands(stores, workspace, run_id, activity_id, attempt, dispatch_id)
+            else:
+                stores.execution.lock_command_idempotency(run_id, locator[0])
+                prior_link = load_handoff(stores, dispatch_id)
+                if prior_link is not None:
+                    stores.execution.lock_command_idempotency(run_id, handoff_dispatch_command_key(prior_link["handoff_id"]))
             stores.execution.lock_command_idempotency(run_id, "reobservation-" + dispatch_id)
             session = request.identity.session_id
             stores.activity_history.lock_action_idempotency(session, idempotency_key)
@@ -756,7 +839,8 @@ class HealthReobservationApprovalService:
             _require(stores.activity_history.action_for_idempotency(session, idempotency_key) is None, "approval key already used")
             _require(stores.execution.command_receipt_for_idempotency(run_id, "reobservation-" + dispatch_id) is None,
                      "successor command already exists")
-            proposal = _preview(stores, workspace, run_id, activity_id, attempt, dispatch_id, next_worker.subject_id, lock=True)
+            preview = _successor_preview if attempt > 1 else _preview
+            proposal = preview(stores, workspace, run_id, activity_id, attempt, dispatch_id, next_worker.subject_id, lock=True)
             _require(proposal["proposal_fingerprint"] == proposal_fingerprint and proposal["next_worker_identity"] == next_worker.descriptor(),
                      "re-observation proposal changed")
             from control_plane_kit_operations.effect_attempt_start_interpreter import _require_fresh_effect_receiver_permission
@@ -777,6 +861,10 @@ class HealthReobservationApprovalService:
 
 
 def validate_health_reobservation(stores, receipt, *, lock=False, admitted=False):
+    if receipt["attempt"] > 1:
+        _require(lock and not admitted, "signed successor requires locked start")
+        return _successor_preview(stores, receipt["workspace_id"], receipt["run_id"], receipt["activity_id"],
+            receipt["attempt"], receipt["original_dispatch_id"], receipt["next_worker_id"], lock=True, approved=receipt)
     data, marker, intent, profile, _, request = _source(stores, receipt["workspace_id"], receipt["run_id"],
         receipt["activity_id"], receipt["attempt"], receipt["original_dispatch_id"], lock=lock, before=False,
         approved_family=receipt["family_fingerprint"] if admitted else None)

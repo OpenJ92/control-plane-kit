@@ -46,7 +46,7 @@ from control_plane_kit_operations.http_sample_secret_uses import (
     read_http_sample_uses,
 )
 from control_plane_kit_operations.health_signing_authority import (
-    HealthSigningAuthorityReloadService, ReloadHealthSigningAuthority,
+    HealthSigningAuthorityReloadService, _reload_for_start,
     _lock_health_prefix, _observed_epoch,
 )
 from control_plane_kit_operations.managed_effect_plan import require_managed_effect_plan
@@ -462,12 +462,12 @@ class ExecutionInvocationService:
                         if marker.disposition is Disposition.DENIED else ExecutionInvocationExisting(marker.invocation_id))
                 else:
                     start = bound.start.start
-                    command = ReloadHealthSigningAuthority(start.request_id, bound.started.preparation.identity,
-                        bound.context.original, start.authority, start.fence)
+                    command = _reload_for_start(start, bound.started.preparation.identity, bound.context.original)
                     locator = stores.execution.get_request(command.request_id)
                     prefix = _lock_health_prefix(uow, locator, command.identity, command_reference=reference)
                     original = self._binding(stores, bound, fresh=True)
-                    prepared = self._health._prepare_in_unit_of_work(uow, command, run_prefix=prefix)
+                    prepared = self._health._prepare_in_unit_of_work(
+                        uow, command, run_prefix=prefix, final_transport=kind is Kind.SIGNED_HEALTH_TRANSPORT)
                     _require(prefix.attempt == bound.started.start.attempt
                         and prepared.preparation == bound.started.preparation
                         and prepared.evidence.intent == start.intent)
