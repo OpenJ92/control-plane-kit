@@ -285,13 +285,18 @@ def _signed_route(stores, request, intent, marker, preparation, *, lock):
     installation = stores.workspace_permissions.installation_receipt()
     _require(installation is not None, "workspace authority unavailable")
     runtime_id = intent.operation.target.runtime_id
-    assignment = stores.managed_runtime_assignments.get(installation.installation_id, workspace,
-        runtime_id, intent.authority_ref, for_update=lock)
+    # Assignment writers lock the registration first. Use the initial row
+    # only to locate it, then reject any change while waiting for the locks.
+    binding = (installation.installation_id, workspace, runtime_id, intent.authority_ref)
+    assignment = stores.managed_runtime_assignments.get(*binding)
     _require(assignment is not None and assignment.status is ManagedRuntimeAssignmentStatus.ACTIVE
              and assignment.assignment_id == marker.decision.assignment_id
              and assignment.revision == marker.decision.assignment_revision, "management assignment changed")
     reader = stores.runtime_authorities.get_registration_for_update if lock else stores.runtime_authorities.get_registration
     runtime = reader(workspace, intent.authority_ref, assignment.registration_id)
+    if lock:
+        _require(stores.managed_runtime_assignments.get(*binding, for_update=True) == assignment,
+                 "management assignment changed")
     _require(runtime.status is RegisteredRuntimeAuthorityStatus.ACTIVE and runtime.runtime_kind is intent.runtime_kind,
              "signed runtime changed")
     return runtime, permission_fingerprint(dict(runtime=runtime_id, assignment=assignment.assignment_id,
