@@ -47,8 +47,7 @@ class HealthReobservationJournalTests(unittest.TestCase):
         self.assertEqual(finished.state.completion_order, (SagaStepId("check"),))
         self.assertEqual(tuple(x.activity_id.value for x in derive_schedule(plan, finished.state).ready),
                          ("ready",))
-        for bad in (replace(self.passed, attempt=1), replace(self.passed, attempt=None),
-                    replace(self.next, event_id="again", ordinal=3, attempt=3)):
+        for bad in (replace(self.passed, attempt=1), replace(self.passed, attempt=None)):
             with self.subTest(bad=bad), self.assertRaises(ValueError):
                 project_activity_journal(plan, prefix + (bad,))
         for stage in ManagementBootstrapStage:
@@ -66,3 +65,94 @@ class HealthReobservationJournalTests(unittest.TestCase):
                         (self.started, replace(self.passed, attempt=1, ordinal=2), replace(self.next, ordinal=3))):
             with self.subTest(history=history), self.assertRaises(ValueError):
                 project_activity_journal(self.plan, history)
+
+    def authenticated_plan(self):
+        target = ManagementObservationTarget("runtime-a", PlanGraphSide.DESIRED_GRAPH, "a"*64, "b"*64)
+        path = ObserveManagementBootstrap(target, ManagementBootstrapStage.AUTHENTICATED_MANAGEMENT_PATH)
+        return ActivityPlan((
+            PlannedActivity(ActivityId("check"), path),
+            PlannedActivity(ActivityId("ready"), replace(path, stage=ManagementBootstrapStage.GATEWAY_INGRESS_READY),
+                            (ActivityDependency(ActivityId("check")),)),
+        ))
+
+    def authenticated_history(self, last):
+        return (self.started,) + tuple(
+            ActivityJournalEvent(f"restart-{attempt}", "run", attempt,
+                                 Kind.STEP_OBSERVATION_RESTARTED, "check", attempt)
+            for attempt in range(2, last + 1))
+
+    def test_four_authenticated_attempts_release_readiness_once_after_latest_success(self):
+        plan = self.authenticated_plan()
+        history = self.authenticated_history(4)
+        for length in range(1, 5):
+            with self.subTest(latest_attempt=length):
+                # Prefixes 1 and 2 already work; restart 3 is the missing law.
+                pending = project_activity_journal(plan, history[:length])
+                self.assertEqual(pending.in_flight, (history[length - 1],))
+                self.assertEqual(pending.uncertain, ())
+                self.assertEqual(pending.state.completion_order, ())
+                self.assertEqual(derive_schedule(plan, pending.state).ready, ())
+        passed = ActivityJournalEvent("success-4", "run", 5, Kind.STEP_SUCCEEDED, "check", 4)
+        finished = project_activity_journal(plan, history + (passed,))
+        self.assertEqual(finished.in_flight, ())
+        self.assertEqual(finished.state.completion_order, (SagaStepId("check"),))
+        self.assertEqual(tuple(a.activity_id.value for a in derive_schedule(plan, finished.state).ready), ("ready",))
+        for stale in (1, 2, 3, None):
+            with self.subTest(stale=stale), self.assertRaises(ValueError):
+                project_activity_journal(plan, history + (replace(passed, attempt=stale),))
+
+    def test_generated_authenticated_chain_has_no_special_last_successor(self):
+        plan = self.authenticated_plan()
+        history = self.authenticated_history(32)
+        pending = project_activity_journal(plan, history)
+        self.assertEqual(pending.in_flight, (history[-1],))
+        self.assertEqual(pending.state.completion_order, ())
+        self.assertEqual(derive_schedule(plan, pending.state).ready, ())
+        passed = ActivityJournalEvent("success-32", "run", 33, Kind.STEP_SUCCEEDED, "check", 32)
+        finished = project_activity_journal(plan, history + (passed,))
+        self.assertEqual(finished.in_flight, ())
+        self.assertEqual(finished.state.completion_order, (SagaStepId("check"),))
+        self.assertEqual(tuple(a.activity_id.value for a in derive_schedule(plan, finished.state).ready), ("ready",))
+
+    def test_authenticated_chain_rejects_missing_duplicate_skipped_or_foreign_predecessors(self):
+        plan = self.authenticated_plan()
+        third = ActivityJournalEvent("restart-3", "run", 3, Kind.STEP_OBSERVATION_RESTARTED, "check", 3)
+        prefix = (self.started, self.next)
+        histories = {
+            "missing start": (self.next, third),
+            "bad root": (replace(self.started, attempt=2), replace(third, ordinal=2)),
+            "missing second": (self.started, replace(third, ordinal=2)),
+            "duplicate attempt": prefix + (replace(third, attempt=2),),
+            "gap": prefix + (replace(third, attempt=4),),
+            "fork": prefix + (replace(third, attempt=1),),
+            "foreign activity": prefix + (replace(third, activity_id="ready"),),
+            "foreign run": prefix + (replace(third, run_id="other-run"),),
+        }
+        for label, history in histories.items():
+            with self.subTest(label=label), self.assertRaises(ValueError):
+                project_activity_journal(plan, history)
+        for attempt in (True, 0, -1, 2_147_483_648):
+            with self.subTest(attempt=attempt), self.assertRaises(ValueError):
+                replace(third, attempt=attempt)
+
+    def test_authenticated_chain_cannot_restart_after_uncertainty_or_settlement(self):
+        plan = self.authenticated_plan()
+        prefix = self.authenticated_history(4)
+        # Establish the valid prefix outside negative assertions, so rejection
+        # at an earlier restart cannot accidentally satisfy these laws.
+        self.assertEqual(project_activity_journal(plan, prefix).in_flight, (prefix[-1],))
+        for kind in (Kind.STEP_UNCERTAIN, Kind.STEP_SUCCEEDED, Kind.STEP_FAILED, Kind.STEP_UNSUPPORTED):
+            ended = ActivityJournalEvent("end-4", "run", 5, kind, "check", 4)
+            restart = ActivityJournalEvent("restart-5", "run", 6, Kind.STEP_OBSERVATION_RESTARTED, "check", 5)
+            with self.subTest(kind=kind), self.assertRaises(ValueError):
+                project_activity_journal(plan, prefix + (ended, restart))
+        uncertain = ActivityJournalEvent("uncertain-4", "run", 5, Kind.STEP_UNCERTAIN, "check", 4)
+        for stale in (1, 2, 3, 4):
+            delayed = ActivityJournalEvent("delayed", "run", 6, Kind.STEP_SUCCEEDED, "check", stale)
+            with self.subTest(delayed_attempt=stale), self.assertRaises(ValueError):
+                project_activity_journal(plan, prefix + (uncertain, delayed))
+
+    def test_ordinary_http_still_rejects_a_third_observation(self):
+        third = ActivityJournalEvent("restart-3", "run", 3, Kind.STEP_OBSERVATION_RESTARTED, "check", 3)
+        with self.assertRaises(ValueError):
+            project_activity_journal(self.plan, (self.started, self.next, third))
