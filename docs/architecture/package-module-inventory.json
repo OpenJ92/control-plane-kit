@@ -1424,7 +1424,7 @@
       "semantic_roles": ["persistence", "validation", "authorization"],
       "movement": "remain", "migration_prerequisites": [],
       "canonical_public_exports": ["ManagedRuntimeAssignmentStore", "validate_managed_runtime_assignment_rows"],
-      "internal_dependencies": ["control_plane_kit_core.runtime_authority", "control_plane_kit_operations.managed_runtime_assignments", "control_plane_kit_operations.runtime_authorities", "control_plane_kit_operations.workspace_permissions", "control_plane_kit_operations.workflows", "control_plane_kit_operations.postgres.runtime_authority_store", "control_plane_kit_operations.postgres.temporal", "control_plane_kit_operations.postgres.workspace_permission_store"],
+      "internal_dependencies": ["control_plane_kit_core.runtime_authority", "control_plane_kit_operations.managed_runtime_assignments", "control_plane_kit_operations.runtime_authorities", "control_plane_kit_operations.workspace_permissions", "control_plane_kit_operations.workflows", "control_plane_kit_operations.postgres.configuration_evidence", "control_plane_kit_operations.postgres.runtime_authority_store", "control_plane_kit_operations.postgres.temporal", "control_plane_kit_operations.postgres.workspace_permission_store"],
       "known_package_consumers": ["control_plane_kit_operations.postgres.runtime_authority_store", "control_plane_kit_operations.postgres.stores", "control_plane_kit_operations.postgres.schema", "control_plane_kit_operations.postgres.workspace_permission_upgrade"],
       "optional_external_dependencies": ["psycopg"],
       "protecting_tests": ["tests/test_postgres_managed_runtime_assignments.py", "tests/test_runtime_authorities.py", "tests/test_current_schema_installation.py"],

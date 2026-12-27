@@ -91,10 +91,17 @@ class WorkspacePermissionStore:
         )
         return WorkspacePermissionInitializationResult(candidate)
 
-    def installation_receipt(self):
-        row = self.connection.execute(
-            "SELECT installation_id, receipt FROM cpk_workspace_permission_installation WHERE singleton"
-        ).fetchone()
+    def installation_receipt(self, *, read=None):
+        if read is None:
+            row = self.connection.execute(
+                "SELECT installation_id, receipt FROM cpk_workspace_permission_installation WHERE singleton"
+            ).fetchone()
+        else:
+            if read.connection is not self.connection:
+                raise WorkspacePermissionError("installation read requires the current transaction")
+            rows = read.bounded_rows("cpk_workspace_permission_installation",
+                (("installation_id", "text", 512), ("receipt", "json", 32768)), "singleton", ())
+            row = rows[0] if rows else None
         if row is None:
             return None
         payload = row[1]
