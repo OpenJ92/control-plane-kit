@@ -1,10 +1,13 @@
 """Fresh semantic admission follows a real acknowledged signed-health start."""
 
 from dataclasses import replace
+import json
 import unittest
+from unittest.mock import patch
 from uuid import uuid4
 
 import control_plane_kit_operations as operations
+import control_plane_kit_operations.records as records
 from control_plane_kit_operations.execution_invocations import (
     ExecutionInvocationDenied, ExecutionInvocationConflict, ExecutionInvocationExisting,
     ExecutionInvocationDisposition as Disposition,
@@ -407,6 +410,30 @@ class PostgresPublicHealthInvocationEligibilityTests(
 class PostgresAuthenticatedHealthInvocationEligibilityTests(
         _NonlocalHealthInvocationCases, _HealthInvocationServiceFixture, unittest.TestCase):
     health_stage = ManagementBootstrapStage.AUTHENTICATED_MANAGEMENT_PATH
+
+    def test_repeated_projection_validation_is_local_to_one_signed_admission(self):
+        invocations = self.bound_invocations()
+        preparation = self.started.preparation
+        calls = (
+            ("secret-resolution", preparation.transit_authorization_id),
+            ("secret-resolution", preparation.workload_authorization_id),
+            ("signed-health-transport", None),
+        )
+        counts = []
+        with self.admission_time():
+            for kind, authorization in calls:
+                # Observe the real record codec without substituting graph data or policy.
+                with patch.object(records, "DEFAULT_GRAPH_CODEC", wraps=records.DEFAULT_GRAPH_CODEC) as codec:
+                    permit = invocations.admit(kind, authorization_id=authorization)
+                descriptors = [
+                    json.dumps(call.args[0], sort_keys=True)
+                    for call in codec.decode.call_args_list
+                ]
+                counts.append((len(descriptors), len(set(descriptors))))
+                invocations.record_outcome(permit, "returned")
+        self.assertIs(self.retained(Kind.SIGNED_HEALTH_TRANSPORT).outcome, Outcome.RETURNED)
+        self.assertTrue(all(distinct > 0 for _, distinct in counts))
+        self.assertEqual(counts, [(distinct, distinct) for _, distinct in counts])
 
 
 class PostgresIngressHealthInvocationEligibilityTests(
