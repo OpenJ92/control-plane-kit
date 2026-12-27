@@ -955,12 +955,16 @@ class SagaJournalProjection:
     compensation_uncertain: tuple[ActivityJournalEvent, ...] = ()
 
 
-def is_health_reobservation_operation(operation: object) -> bool:
-    """Journal shape only. Operations must prove a returned read and a linked approval."""
-    return type(operation) is WaitForHealthy or (
+def _is_authenticated_path(operation: object) -> bool:
+    return (
         type(operation) is ObserveManagementBootstrap
         and operation.stage is ManagementBootstrapStage.AUTHENTICATED_MANAGEMENT_PATH
     )
+
+
+def is_health_reobservation_operation(operation: object) -> bool:
+    """Journal shape only. Operations owns predecessor evidence and linked approval."""
+    return type(operation) is WaitForHealthy or _is_authenticated_path(operation)
 
 
 def project_activity_journal(
@@ -996,6 +1000,11 @@ def project_activity_journal(
         item.activity_id.value for item in plan.activities
         if is_health_reobservation_operation(item.operation)
     }
+    authenticated_path_ids = {
+        item.activity_id.value for item in plan.activities
+        if _is_authenticated_path(item.operation)
+    }
+    extended_path_ids: set[str] = set()
     native_attempts: dict[str, int | None] = {}
     waiting_observations: set[str] = set()
 
@@ -1014,20 +1023,36 @@ def project_activity_journal(
         native = event.activity_id in native_ids
         if event.kind is ActivityJournalEventKind.STEP_OBSERVATION_RESTARTED and event.activity_id in health_ids:
             prior = event_by_step.get(event.activity_id)
-            if (prior is None or prior.kind is not ActivityJournalEventKind.STEP_STARTED
-                    or prior.attempt != 1 or event.attempt != 2 or event.activity_id in uncertain_by_step):
-                raise SagaJournalError("health reobservation requires the original running attempt")
-            # This is a second read of the same outstanding obligation. The step
-            # remains running until its new observation returns.
+            first_restart = (
+                prior is not None
+                and prior.kind is ActivityJournalEventKind.STEP_STARTED
+                and prior.attempt == 1 and event.attempt == 2
+            )
+            next_authenticated_restart = (
+                event.activity_id in authenticated_path_ids
+                and prior is not None
+                and prior.kind is ActivityJournalEventKind.STEP_OBSERVATION_RESTARTED
+                and prior.attempt is not None and event.attempt == prior.attempt + 1
+            )
+            if (not (first_restart or next_authenticated_restart)
+                    or event.activity_id in uncertain_by_step):
+                raise SagaJournalError("health reobservation requires its running predecessor rooted in attempt 1")
+            # Another read of the same outstanding obligation does not start a
+            # second saga step or complete the original one.
             event_by_step[event.activity_id] = event
+            if next_authenticated_restart:
+                extended_path_ids.add(event.activity_id)
             continue
-        active = event_by_step.get(event.activity_id)
-        if (active is not None and active.kind is ActivityJournalEventKind.STEP_OBSERVATION_RESTARTED
-                and event.activity_id in health_ids and event.kind in (
-                    ActivityJournalEventKind.STEP_SUCCEEDED, ActivityJournalEventKind.STEP_FAILED,
-                    ActivityJournalEventKind.STEP_UNSUPPORTED, ActivityJournalEventKind.STEP_UNCERTAIN)
-                and event.attempt != active.attempt):
-            raise SagaJournalError("health result does not match the repeated observation")
+        if event.activity_id in health_ids and event.kind in (
+            ActivityJournalEventKind.STEP_SUCCEEDED, ActivityJournalEventKind.STEP_FAILED,
+            ActivityJournalEventKind.STEP_UNSUPPORTED, ActivityJournalEventKind.STEP_UNCERTAIN,
+        ):
+            if event.activity_id in extended_path_ids and event.activity_id in uncertain_by_step:
+                raise SagaJournalError("uncertain health reobservation requires explicit resolution")
+            active = event_by_step.get(event.activity_id)
+            if (active is not None and active.kind is ActivityJournalEventKind.STEP_OBSERVATION_RESTARTED
+                    and event.attempt != active.attempt):
+                raise SagaJournalError("health result does not match the repeated observation")
         if event.kind in (
             ActivityJournalEventKind.STEP_OBSERVATION_NOT_READY,
             ActivityJournalEventKind.STEP_OBSERVATION_RESTARTED,

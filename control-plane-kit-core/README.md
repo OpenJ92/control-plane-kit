@@ -209,6 +209,18 @@ Core defines closed activity variants, activity dependencies, schedules, saga
 journals, compensation plans, recovery decisions, and deterministic codecs.
 These values describe what should happen; they do not perform the work.
 
+An authenticated management path check occupies one position in the plan.
+For example, the [journal test](tests/test_health_reobservation_journal.py)
+replays a start at attempt 1, restarts at 2, 3 and 4, and success at 4.
+Each restart replaces the in-flight attempt. Only the latest attempt can
+finish the step and release its dependent readiness check. A successful
+path check leaves that readiness check to run separately.
+
+Core checks the sequence. Operations must verify the evidence and authority
+for each restart before recording it. A valid journal alone grants no
+permission to send a request. Ordinary `WaitForHealthy` retains its existing
+single restart, and connector observations use their own not-ready rule.
+
 ### Runtime Effects And Authorities
 
 `RuntimeEffectRequest` is the provider-neutral handoff to an interpreter. It can

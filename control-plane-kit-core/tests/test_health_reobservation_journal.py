@@ -32,13 +32,8 @@ class HealthReobservationJournalTests(unittest.TestCase):
                 project_activity_journal(self.plan, (self.started, self.next, bad))
 
     def test_authenticated_path_restarts_only_the_open_read_and_releases_its_dependent(self):
-        target = ManagementObservationTarget("runtime-a", PlanGraphSide.DESIRED_GRAPH, "a"*64, "b"*64)
-        path = ObserveManagementBootstrap(target, ManagementBootstrapStage.AUTHENTICATED_MANAGEMENT_PATH)
-        ready = replace(path, stage=ManagementBootstrapStage.GATEWAY_INGRESS_READY)
-        plan = ActivityPlan((
-            PlannedActivity(ActivityId("check"), path),
-            PlannedActivity(ActivityId("ready"), ready, (ActivityDependency(ActivityId("check")),)),
-        ))
+        plan = self.authenticated_plan()
+        path = plan.activities[0].operation
         prefix = (self.started, self.next)
         pending = project_activity_journal(plan, prefix)
         self.assertEqual(pending.in_flight, (self.next,))
@@ -86,7 +81,7 @@ class HealthReobservationJournalTests(unittest.TestCase):
         history = self.authenticated_history(4)
         for length in range(1, 5):
             with self.subTest(latest_attempt=length):
-                # Prefixes 1 and 2 already work; restart 3 is the missing law.
+                # Restart 3 is the first link from a restart to another restart.
                 pending = project_activity_journal(plan, history[:length])
                 self.assertEqual(pending.in_flight, (history[length - 1],))
                 self.assertEqual(pending.uncertain, ())
@@ -97,9 +92,10 @@ class HealthReobservationJournalTests(unittest.TestCase):
         self.assertEqual(finished.in_flight, ())
         self.assertEqual(finished.state.completion_order, (SagaStepId("check"),))
         self.assertEqual(tuple(a.activity_id.value for a in derive_schedule(plan, finished.state).ready), ("ready",))
-        for stale in (1, 2, 3, None):
-            with self.subTest(stale=stale), self.assertRaises(ValueError):
-                project_activity_journal(plan, history + (replace(passed, attempt=stale),))
+        for kind in (Kind.STEP_SUCCEEDED, Kind.STEP_FAILED, Kind.STEP_UNSUPPORTED, Kind.STEP_UNCERTAIN):
+            for stale in (1, 2, 3, None):
+                with self.subTest(kind=kind, stale=stale), self.assertRaises(ValueError):
+                    project_activity_journal(plan, history + (replace(passed, kind=kind, attempt=stale),))
 
     def test_generated_authenticated_chain_has_no_special_last_successor(self):
         plan = self.authenticated_plan()
@@ -147,10 +143,19 @@ class HealthReobservationJournalTests(unittest.TestCase):
             with self.subTest(kind=kind), self.assertRaises(ValueError):
                 project_activity_journal(plan, prefix + (ended, restart))
         uncertain = ActivityJournalEvent("uncertain-4", "run", 5, Kind.STEP_UNCERTAIN, "check", 4)
+        pending = project_activity_journal(plan, prefix + (uncertain,))
+        self.assertEqual(pending.in_flight, ())
+        self.assertEqual(pending.uncertain, (uncertain,))
+        self.assertFalse(derive_schedule(plan, pending.state).ready)
         for stale in (1, 2, 3, 4):
             delayed = ActivityJournalEvent("delayed", "run", 6, Kind.STEP_SUCCEEDED, "check", stale)
             with self.subTest(delayed_attempt=stale), self.assertRaises(ValueError):
                 project_activity_journal(plan, prefix + (uncertain, delayed))
+        resolution = ActivityJournalEvent("resolved", "run", 6, Kind.STEP_UNCERTAINTY_RESOLVED_SUCCEEDED, "check")
+        resolved = project_activity_journal(plan, prefix + (uncertain, resolution))
+        self.assertEqual(resolved.uncertain, ())
+        self.assertEqual(resolved.state.completion_order, (SagaStepId("check"),))
+        self.assertEqual(tuple(a.activity_id.value for a in derive_schedule(plan, resolved.state).ready), ("ready",))
 
     def test_ordinary_http_still_rejects_a_third_observation(self):
         third = ActivityJournalEvent("restart-3", "run", 3, Kind.STEP_OBSERVATION_RESTARTED, "check", 3)
