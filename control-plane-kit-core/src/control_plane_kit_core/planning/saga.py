@@ -1004,6 +1004,8 @@ def project_activity_journal(
         item.activity_id.value for item in plan.activities
         if _is_authenticated_path(item.operation)
     }
+    # Scope the new settlement checks to paths that have actually restarted
+    # more than once. Historical single-restart journals keep their semantics.
     extended_path_ids: set[str] = set()
     native_attempts: dict[str, int | None] = {}
     waiting_observations: set[str] = set()
@@ -1043,6 +1045,14 @@ def project_activity_journal(
             if next_authenticated_restart:
                 extended_path_ids.add(event.activity_id)
             continue
+        if event.activity_id in extended_path_ids and event.kind in (
+            ActivityJournalEventKind.STEP_UNCERTAINTY_RESOLVED_SUCCEEDED,
+            ActivityJournalEventKind.STEP_UNCERTAINTY_RESOLVED_FAILED,
+            ActivityJournalEventKind.STEP_UNCERTAINTY_ABANDONED,
+        ):
+            uncertain = uncertain_by_step.get(event.activity_id)
+            if uncertain is not None and event.attempt is not None and event.attempt != uncertain.attempt:
+                raise SagaJournalError("resolution does not match the uncertain observation")
         if event.activity_id in health_ids and event.kind in (
             ActivityJournalEventKind.STEP_SUCCEEDED, ActivityJournalEventKind.STEP_FAILED,
             ActivityJournalEventKind.STEP_UNSUPPORTED, ActivityJournalEventKind.STEP_UNCERTAIN,

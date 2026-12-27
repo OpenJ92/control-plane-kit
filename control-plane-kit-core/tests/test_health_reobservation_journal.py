@@ -157,6 +157,23 @@ class HealthReobservationJournalTests(unittest.TestCase):
         self.assertEqual(resolved.state.completion_order, (SagaStepId("check"),))
         self.assertEqual(tuple(a.activity_id.value for a in derive_schedule(plan, resolved.state).ready), ("ready",))
 
+    def test_numbered_resolution_must_name_the_uncertain_authenticated_attempt(self):
+        plan = self.authenticated_plan()
+        uncertain = ActivityJournalEvent("uncertain-4", "run", 5, Kind.STEP_UNCERTAIN, "check", 4)
+        history = self.authenticated_history(4) + (uncertain,)
+        for kind in (Kind.STEP_UNCERTAINTY_RESOLVED_SUCCEEDED, Kind.STEP_UNCERTAINTY_RESOLVED_FAILED,
+                     Kind.STEP_UNCERTAINTY_ABANDONED):
+            resolution = ActivityJournalEvent("resolution", "run", 6, kind, "check", 4)
+            with self.subTest(kind=kind):
+                resolved = project_activity_journal(plan, history + (resolution,))
+                self.assertEqual(resolved.uncertain, ())
+                expected = ("ready",) if kind is Kind.STEP_UNCERTAINTY_RESOLVED_SUCCEEDED else ()
+                self.assertEqual(tuple(a.activity_id.value for a in derive_schedule(plan, resolved.state).ready),
+                                 expected)
+            for wrong in (2, 5):
+                with self.subTest(kind=kind, attempt=wrong), self.assertRaises(ValueError):
+                    project_activity_journal(plan, history + (replace(resolution, attempt=wrong),))
+
     def test_ordinary_http_still_rejects_a_third_observation(self):
         third = ActivityJournalEvent("restart-3", "run", 3, Kind.STEP_OBSERVATION_RESTARTED, "check", 3)
         with self.assertRaises(ValueError):
