@@ -1,5 +1,7 @@
 """Workspace-scoped lease recovery uses the current durable grant at decision time."""
 import unittest
+import asyncio
+import time
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
 from threading import Barrier
@@ -15,6 +17,7 @@ from tests.test_cpk_server_adapters import worker_principal
 from tests.test_managed_application_chain import ManagedApplicationFixture, now
 from tests.test_postgres_ordinary_health_handoff import _OrdinaryHealthHandoffFixture
 from tests import test_postgres_coordinator_permissions as signed
+from tests import test_postgres_signed_reobservation_locks as chain_tests
 
 
 class PostgresSignedRenewalTests(signed._CoordinatorManagementPermissionFixture):
@@ -22,6 +25,13 @@ class PostgresSignedRenewalTests(signed._CoordinatorManagementPermissionFixture)
     signed_return = signed.PostgresCoordinatorHealthInvocationTests.signed_return
     signed_preview = signed.PostgresCoordinatorHealthInvocationTests.signed_preview
     approve_signed = signed.PostgresCoordinatorHealthInvocationTests.approve_signed
+    unsent_signed_successor = signed.PostgresCoordinatorHealthInvocationTests.unsent_signed_successor
+    successor_preview_truth = signed.PostgresCoordinatorHealthInvocationTests.successor_preview_truth
+    expire_successor_lease = signed.PostgresCoordinatorHealthInvocationTests.expire_successor_lease
+    chain_preview = chain_tests.PostgresSignedSuccessorChainTests.chain_preview
+    chain_approval = chain_tests.PostgresSignedSuccessorChainTests.chain_approval
+    chain_command = chain_tests.PostgresSignedSuccessorChainTests.chain_command
+    chain_marker = chain_tests.PostgresSignedSuccessorChainTests.chain_marker
 
     async def prepare_health(self, *, stage):
         # Renewal requires actual predecessor outcomes, not the journal premise.
@@ -143,6 +153,92 @@ class PostgresSignedRenewalTests(signed._CoordinatorManagementPermissionFixture)
             (self.run_id,))
         self.assertEqual(changed.rowcount, 1)
         self.assert_allocation_refused(*checkpoint)
+
+    async def test_four_signed_attempts_settle_reopen_and_renew_without_redispatch(self):
+        import psycopg
+        from control_plane_kit_operations.postgres import PostgresUnitOfWork, install_schema
+        from control_plane_kit_operations.activity_journal import activity_journal_events
+        from control_plane_kit_core.planning import derive_schedule, project_activity_journal
+        from control_plane_kit_operations.read_services.run_graph import RunGraphReadService
+        from tests.draft_catalogue_fixture import principal
+        marker2, _ = await self.unsent_signed_successor()
+        ancestors = [self.chain_marker(number) for number in (1, 2)]
+        self.expire_successor_lease()
+        service3, args3 = self.chain_approval(marker2)
+        receipt3 = service3._approve(self.approver, **args3)
+        owner = self.permission_coordinator()
+        with self.assertRaises(asyncio.CancelledError):
+            await owner._reobserve_health(self.chain_command(receipt3),
+                                         authorization_id=receipt3["authorization_id"])
+        ancestors.append(self.chain_marker(3))
+        self.expire_successor_lease()
+        service4, args4 = self.chain_approval(ancestors[-1][1], worker=self.member)
+        receipt4 = service4._approve(self.approver, **args4)
+        command4 = self.chain_command(receipt4, self.original)
+        before_journal = project_activity_journal(self.plan, activity_journal_events(self.history()))
+        before_ready = {a.activity_id for a in derive_schedule(self.plan, before_journal.state).ready}
+        workspaces = self.rows("cpk_workspaces")
+        self.health.before_final = None
+        started = time.monotonic()
+        result = await owner._reobserve_health(command4, authorization_id=receipt4["authorization_id"])
+        elapsed = time.monotonic() - started
+        self.assertEqual(result.status.value, "progressed")
+        self.assertEqual((len(self.health.preparation_calls), len(self.health.final_calls)), (8, 2))
+        self.assertEqual(self.rows("cpk_workspaces"), workspaces)
+        for number, retained in enumerate(ancestors, 1):
+            self.assertEqual(self.chain_marker(number), retained)
+        fourth, marker4, _ = self.chain_marker(4)
+        self.assertEqual((fourth.state.status.value, marker4.outcome.value), ("succeeded", "returned"))
+        # Reopen real connections, validate retained data, then reconstruct using
+        # newly composed readers; the recording coordinator supplies no cache.
+        with psycopg.connect(self.database_url) as connection:
+            install_schema(connection)
+        fresh = lambda: PostgresUnitOfWork(lambda: psycopg.connect(self.database_url))
+        with fresh() as uow:
+            stores = uow.stores
+            self.assertEqual(stores.effect_attempts.get(fourth.state.identity), fourth)
+            outcome = stores.effect_outcomes.get(fourth.state.identity, fourth.latest_transition_event.event_id)
+            self.assertEqual(outcome.outcome.status.value, "succeeded")
+            events = stores.execution.events_for_run(self.run_id)
+            journal = project_activity_journal(self.plan, activity_journal_events(events))
+            schedule = derive_schedule(self.plan, journal.state)
+            completed = [step.value for step in journal.state.completion_order]
+            self.assertEqual(completed.count(marker4.activity_id), 1)
+            self.assertFalse(journal.in_flight)
+            self.assertFalse(journal.uncertain)
+            self.assertTrue(before_ready <= {a.activity_id for a in schedule.ready})
+            self.assertTrue(schedule.ready)
+            self.assertFalse(schedule.successful)
+            self.assertNotIn(self.health_activity.activity_id, {a.activity_id for a in schedule.ready})
+            receipt = stores.execution.command_receipt_for_idempotency(
+                self.run_id, command4.execution.idempotency_key.value)
+            self.assertIsNotNone(receipt.result.evidence_reads)
+            print("signed-fourth-recorded", dict(elapsed_seconds=elapsed,
+                fetched_rows=receipt.result.evidence_reads.fetched_rows,
+                measurement_state=receipt.result.evidence_reads.state))
+        reader = principal(scopes=(PolicyScope.INSTANCE_WORKSPACE_READ,)).command_context("workspace-a")
+        graph = RunGraphReadService(fresh).read("workspace-a", self.run_id,
+            activity_id=marker4.activity_id, context=reader).descriptor()
+        self.assertEqual([(a["attempt"], a["status"]) for a in graph["attempts"]],
+                         [(1, "started"), (2, "started"), (3, "started"), (4, "succeeded")])
+        self.assertEqual(len(graph["invocations"]), 12)
+        renewer = ExecutionLeaseRecoveryCommandService(fresh, id_factory=lambda: uuid4().hex)
+        for offset in (1, 2):
+            self.expire_successor_lease()
+            preview = renewer.preview(self.operator, run_id=self.run_id)
+            self.assertTrue(preview["eligible"], preview)
+            args = dict(run_id=self.run_id, proposal_fingerprint=preview["proposal_fingerprint"],
+                        idempotency_key=f"renew-after-four-{offset}")
+            renewed = renewer.confirm(self.operator, **args)
+            self.assertEqual(renewed["generation"], receipt4["next_generation"] + offset)
+            self.assertEqual(renewer.confirm(self.operator, **args), renewed)
+        before_replay = self.successor_preview_truth()
+        replay = await self.permission_coordinator(fresh)._reobserve_health(
+            command4, authorization_id=receipt4["authorization_id"])
+        self.assertEqual(replay, result)
+        self.assertEqual(self.successor_preview_truth(), before_replay)
+        self.assertEqual((len(self.health.preparation_calls), len(self.health.final_calls)), (8, 2))
+        self.assertEqual(self.rows("cpk_workspaces"), workspaces)
 
     async def test_renew_across_approved_signed_observation(self):
         owner, original, marker = await self.signed_return()
