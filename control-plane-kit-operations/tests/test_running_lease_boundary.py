@@ -54,15 +54,16 @@ class RunningLeaseBoundaryTests(unittest.TestCase):
     def test_only_the_exact_handoff_connects_renewals(self):
         kind, original, run, plan, events = self.observation_checkpoint()
         successor = ExecutionLeaseFence("successor", 3)
-        links = {"check": (original, successor)}
+        links = {("check", "8"): (original, successor)}
         schedule = require_recovery_eligible_journal(kind, successor, run, plan, events, observation_fences=links)
         self.assertEqual([a.activity_id.value for a in schedule.ready], ["last"])
         wrong = ExecutionLeaseFence("somebody-else", 3)
         gap = ExecutionLeaseFence("successor", 4)
         for current, evidence in (
-            (original, links), (wrong, links), (gap, {"check": (original, gap)}),
-            (successor, {"check": (ExecutionLeaseFence("other", 2), successor)}),
-            (successor, {"first": (original, successor)}),
+            (original, links), (wrong, links), (gap, {("check", "8"): (original, gap)}),
+            (successor, {("check", "8"): (ExecutionLeaseFence("other", 2), successor)}),
+            (successor, {("first", "8"): (original, successor)}),
+            (successor, {("check", "7"): (original, successor)}),
         ):
             with self.subTest(current=current, evidence=evidence), self.assertRaises(RunLifecycleConflict):
                 require_recovery_eligible_journal(kind, current, run, plan, events, observation_fences=evidence)
@@ -87,8 +88,8 @@ class RunningLeaseBoundaryTests(unittest.TestCase):
             events.append(ActivityEventRecord(str(ordinal), run.run_id, ordinal, event, at, **fields))
         failed = replace(run, status=ActivityRunStatus.FAILED)
         args = RecoveryDecisionKind.RETRY_AS_NEW_RUN, renewed, failed, plan, tuple(events)
-        require_recovery_eligible_journal(*args, observation_fences={"check": (original, successor)})
-        for missing in ({}, {"check": (original, ExecutionLeaseFence("other", 3))}):
+        require_recovery_eligible_journal(*args, observation_fences={("check", "8"): (original, successor)})
+        for missing in ({}, {("check", "8"): (original, ExecutionLeaseFence("other", 3))}):
             with self.assertRaises(RunLifecycleConflict):
                 require_recovery_eligible_journal(*args, observation_fences=missing)
 

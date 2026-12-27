@@ -139,6 +139,8 @@ def signed_family(stores, identity, marker):
 
 def signed_successor_approval(stores, attempt, intent, marker):
     """Prove the immutable link even when claim, keys or permissions have since changed."""
+    if attempt.state.identity.attempt > 2:
+        return _recorded_chain_approval(stores, attempt, intent, marker)
     prior = attempt.state.prior_attempt
     _require(prior is not None and prior.attempt == 1 and attempt.state.identity.attempt == 2
              and is_health_reobservation_operation(intent.operation) and type(intent.operation) is not WaitForHealthy
@@ -189,25 +191,101 @@ def _require_original_signed_start(stores, plan, start):
              and not projection.compensation_uncertain, "journal does not identify the original signed start")
 
 
+def _recorded_health_successors(stores, plan, run, events):
+    """Both terminal verdicts identify a worker. Only success can advance Current."""
+    health = {activity.activity_id.value for activity in plan.activities
+              if is_health_reobservation_operation(activity.operation)}
+    restarted = {}
+    for start in events:
+        if start.kind is ActivityEventKind.STEP_OBSERVATION_RESTARTED and start.activity_id in health:
+            restarted.setdefault(start.activity_id, []).append(start)
+    successors = []
+    if not restarted:
+        return ()
+    terminal = {ActivityEventKind.STEP_SUCCEEDED: "succeeded", ActivityEventKind.STEP_FAILED: "failed"}
+    for event in events:
+        if event.kind not in terminal or event.activity_id not in restarted:
+            continue
+        starts = restarted.pop(event.activity_id)
+        start = starts[-1]
+        try:
+            number = start.evidence.descriptor()["effect_attempt"]["attempt"]
+            identity = EffectAttemptIdentity(RunId(run.run_id), start.activity_id, number)
+            # The outcome store validates the original approval and every signed
+            # verdict against the declared checks during reconstruction.
+            recorded = stores.effect_outcomes.get(identity, event.event_id)
+            if (recorded.attempt.original_start_event == start
+                    and recorded.attempt.latest_transition_event == event
+                    and recorded.outcome.status.value == terminal[event.kind]
+                    and number == len(starts) + 1 and start.ordinal < event.ordinal):
+                # The store proved the signed ancestry. Bind each stored
+                # attempt back to its exact event in this journal prefix.
+                earlier = tuple(stores.effect_attempts.get(EffectAttemptIdentity(
+                    identity.run_id, identity.activity_id, n)) for n in range(1, number))
+                chain = (*earlier, recorded.attempt)
+                root = chain[0].original_start_event
+                if (root.kind is not ActivityEventKind.STEP_STARTED or root not in events
+                        or any(item.original_start_event != restart
+                               or item.state.prior_attempt != previous.state.identity
+                               or previous.original_start_event.ordinal >= restart.ordinal
+                               for previous, item, restart in zip(earlier, chain[1:], starts))):
+                    raise ValueError("health observation restart history changed")
+                successors.append(chain)
+                continue
+        except (KeyError, ValueError):
+            pass
+        raise ValueError("restarted health check lacks its signed outcome")
+    if restarted:
+        raise ValueError("restarted health check lacks its terminal event")
+    return tuple(successors)
+
+
+@dataclass(frozen=True, repr=False)
+class _ObservationSettlement:
+    links: dict[tuple[str, str], tuple[ExecutionLeaseFence, ...]]
+    covered: frozenset[EffectAttemptIdentity]
+    unsent: frozenset[str]
+
+
 def verified_observation_links(stores, request, run, plan, events):
+    return verified_observation_settlement(stores, request, run, plan, events).links
+
+
+def verified_observation_settlement(stores, request, run, plan, events, *, require_success=False):
     """Reconstruct authorized worker changes using only this journal prefix."""
-    from control_plane_kit_operations.advancement import (
-        CurrentGraphAdvancementIncomplete, _recorded_health_successors,
-    )
     from control_plane_kit_operations.lifecycle import RunLifecycleConflict
 
     if not any(e.kind is ActivityEventKind.STEP_OBSERVATION_RESTARTED for e in events):
-        return {}
+        return _ObservationSettlement({}, frozenset(), frozenset())
+    links, covered, unsent = {}, set(), set()
     try:
-        successors = _recorded_health_successors(stores, plan.plan, run, events)
-        return {attempt.state.identity.activity_id: _renewal_fences(stores, request, plan, attempt, events)
-                for attempt in successors}
-    except (CurrentGraphAdvancementIncomplete, ExecutionInvocationConflict, KeyError, ValueError):
+        for chain in _recorded_health_successors(stores, plan.plan, run, events):
+            if require_success and chain[-1].latest_transition_event.kind is not ActivityEventKind.STEP_SUCCEEDED:
+                raise ValueError("restarted health check lacks its signed success")
+            # Only the terminal command can have a completed receipt.
+            terminal = _renewal_fences(stores, request, plan, chain[-1], events)
+            for previous, successor in zip(chain, chain[1:]):
+                prior = previous.state.identity
+                key = prior.activity_id, successor.original_start_event.event_id
+                _require(key not in links and prior not in covered, "duplicate observation restart")
+                covered.add(prior)
+                links[key] = terminal if successor is chain[-1] else tuple(
+                    ExecutionLeaseFence(a.state.fence.worker_id, a.state.fence.generation)
+                    for a in (previous, successor))
+                if prior.attempt > 1:
+                    marker = stores.execution.original_final_invocation(prior,
+                        original_event_id=previous.original_start_event.event_id,
+                        request_fingerprint=previous.state.request_fingerprint, kind=Kind.SIGNED_HEALTH_TRANSPORT)
+                    _require(marker is not None and marker.disposition is Disposition.PLANNED
+                             and marker.decision is None and marker.outcome is None, "expected unsent transport")
+                    unsent.add(marker.invocation_id)
+        return _ObservationSettlement(links, frozenset(covered), frozenset(unsent))
+    except (ExecutionInvocationConflict, KeyError, ValueError):
         raise RunLifecycleConflict("run still has unresolved execution work") from None
 
 
 def _renewal_fences(stores, request, plan, second, events):
-    """Recover the worker chain for an already verified terminal second read."""
+    """Recover the worker chain for an already verified terminal read."""
     from control_plane_kit_operations.prepared_replacement_handoff_approval import load_handoff
 
     prior = second.state.prior_attempt
@@ -234,7 +312,8 @@ def _renewal_fences(stores, request, plan, second, events):
     _require(link is not None and link["status"] == "approved" and link["workspace_id"] == request.identity.workspace_id
              and link["request_id"] == request.identity.request_id and link["plan_id"] == plan.plan_id
              and link["session_id"] == plan.session_id and link["run_id"] == prior.run_id.value
-             and link["activity_id"] == prior.activity_id and link["attempt"] == prior.attempt == 1
+             and link["activity_id"] == prior.activity_id and link["attempt"] == prior.attempt
+             and (not http or prior.attempt == 1) and second.state.identity.attempt == prior.attempt + 1
              and link["original_event_id"] == marker.original_event_id
              and link["original_request_fingerprint"] == marker.request_fingerprint
              and link["approval_request_id"] == request.approval_request_id
@@ -247,7 +326,7 @@ def _renewal_fences(stores, request, plan, second, events):
              and link["next_worker_id"] == receipt.worker_id == successor.worker_id
              and link["next_generation"] == receipt.claim_generation == successor.generation,
              "observation command or authorization changed")
-    # The receipt describes the instant of the second return. A later failure
+    # The receipt describes the instant of the terminal return. A later failure
     # elsewhere in this run cannot change the result at that boundary.
     prefix = tuple(e for e in events if e.ordinal <= second.latest_transition_event.ordinal)
     state = project_activity_journal(plan.plan, activity_journal_events(prefix)).state
@@ -636,14 +715,52 @@ def _exclusive_chain(read, history):
     _require(row[0] is False, "another effect or invocation requires review")
 
 
-def _chain_at(stores, read, request, plan, run_id, activity, number):
+def _read_chain(stores, read, request, plan, run_id, activity, number, *, terminal=None):
     from .receiver_execution_scopes import MAX_EFFECT_ROWS
     rows = read.bounded_rows("cpk_effect_attempts", (("attempt", "int", 12),),
         "run_id=%s AND activity_id=%s", (run_id, activity),
         maximum=MAX_EFFECT_ROWS, point=False, order="attempt")
     _require(len(rows) == number, "signed attempt is not the latest")
-    history = _signed_history(stores, request, plan, (stores.effect_attempts.get(
-        EffectAttemptIdentity(RunId(run_id), activity, n)) for n, in rows))
+    return _signed_history(stores, request, plan, (
+        terminal if terminal is not None and n == number else stores.effect_attempts.get(
+            EffectAttemptIdentity(RunId(run_id), activity, n)) for n, in rows))
+
+
+def _recorded_chain_approval(stores, attempt, intent, marker):
+    """Check an admitted tip during insertion and on historical reads.
+
+    The caller supplies the tip being recorded. Requiring a completed command
+    or loading its outcome here would make recording depend on itself.
+    """
+    from .postgres.configuration_evidence import _active_read, _composed_read
+    identity = attempt.state.identity
+    evidence = _joined_read if _active_read(stores.connection) is not None else _composed_read
+    with evidence(stores.connection) as read:
+        request = stores.execution.get_request(intent.source.request_id)
+        plan = stores.activity_history.get_plan(intent.source.plan_id)
+        history = _read_chain(stores, read, request, plan, identity.run_id.value,
+                              identity.activity_id, identity.attempt, terminal=attempt)
+        tip = history.tip
+        previous = history.reads[-2].preparation
+        _require(tip.intent == intent and tip.marker == marker and marker.disposition is Disposition.ADMITTED
+                 and len(tip.returned) == 2 and all(k.decision == marker.decision for k in tip.keys)
+                 and tip.preparation.transit_key_registration_id == previous.transit_key_registration_id
+                 and tip.preparation.workload_key_registration_id == previous.workload_key_registration_id,
+                 "signed observation transport or key evidence changed")
+        calls = [call.invocation_id for item in history.reads for call in item.calls]
+        row, = read.query("""
+            SELECT EXISTS (SELECT FROM cpk_execution_command_invocations WHERE run_id=%s
+                           AND activity_id=%s AND invocation_id<>ALL(%s::text[]))
+                OR EXISTS (SELECT FROM cpk_effect_attempt_outcomes WHERE run_id=%s
+                           AND activity_id=%s AND attempt<>%s)
+            """, (identity.run_id.value, identity.activity_id, calls, identity.run_id.value,
+                  identity.activity_id, identity.attempt), records=1, octets=1, cells=1)
+        _require(row[0] is False, "unrelated evidence in signed observation")
+        return history.links[-1]
+
+
+def _chain_at(stores, read, request, plan, run_id, activity, number):
+    history = _read_chain(stores, read, request, plan, run_id, activity, number)
     _exclusive_chain(read, history)
     return history
 

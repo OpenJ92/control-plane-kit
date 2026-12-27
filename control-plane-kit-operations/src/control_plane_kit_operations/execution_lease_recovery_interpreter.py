@@ -37,7 +37,7 @@ from control_plane_kit_operations.execution_lease_recovery import (
 )
 from control_plane_kit_operations.execution_leases import ExecutionLeaseFence
 from control_plane_kit_operations.execution_invocations import ExecutionInvocationConflict
-from control_plane_kit_operations.health_reobservation import verified_observation_links
+from control_plane_kit_operations.health_reobservation import verified_observation_links, verified_observation_settlement
 from control_plane_kit_operations.lifecycle import (
     _require_receiver_execution_permission,
     ExecutionLeaseDuration,
@@ -459,8 +459,8 @@ def _inspect_claim(stores, locator, run_id, fence, kind):
     if guard is not None:
         _require_receiver_execution_permission(stores, request, guard)
     events = _events_for_run(stores, run.run_id)
-    links = verified_observation_links(stores, request, run, plan, events)
-    schedule = require_recovery_eligible_journal(kind, fence, run, plan, events, observation_fences=links)
+    proof = verified_observation_settlement(stores, request, run, plan, events)
+    schedule = require_recovery_eligible_journal(kind, fence, run, plan, events, observation_fences=proof.links)
     if kind is RecoveryDecisionKind.RENEW_EXPIRED_CLAIM and run.status is ActivityRunStatus.RUNNING:
         workspace = stores.workspaces.get(request.identity.workspace_id)
         if (plan.base_lineage is None or plan.desired_lineage is None
@@ -470,7 +470,7 @@ def _inspect_claim(stores, locator, run_id, fence, kind):
             raise RunLifecycleConflict("the approved graph selection changed")
         allocations = _settled_allocations(stores, request.identity.workspace_id, plan, events)
         if not stores.execution.effects_settled_for_lease_renewal(
-                run.run_id, allocations=allocations, covered=frozenset(links)):
+                run.run_id, allocations=allocations, covered=proof.covered, unsent=proof.unsent):
             raise RunLifecycleConflict("run still has unresolved execution work")
     observation = stores.execution.observe_request_lease_for_update(
         request.identity.request_id

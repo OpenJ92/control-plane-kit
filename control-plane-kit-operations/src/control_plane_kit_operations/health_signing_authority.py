@@ -118,6 +118,16 @@ def _reload_for_start(start, identity, context):
     return ReloadHealthSigningAuthority(*args)
 
 
+def _reload_for_recording(command, identity, context, transport):
+    args = (command.request_id, identity, context, command.authority, command.fence)
+    if identity.attempt <= 2:
+        return ReloadHealthSigningAuthority(*args)
+    # Recover the locator only. The retained chain must independently prove it.
+    _require(transport is not None and transport.command.idempotency_key.startswith("reobservation-"))
+    predecessor = transport.command.idempotency_key.removeprefix("reobservation-")
+    return _LinkedSigningReload(*args, "health-reobservation:" + predecessor)
+
+
 @dataclass(frozen=True, slots=True, repr=False)
 class GatewayNodeHealthReadTransitSigningAuthority:
     public_key: DelegationPublicKey
@@ -402,7 +412,7 @@ class HealthSigningAuthorityReloadService:
         prepared = self._prepare_in_unit_of_work(unit_of_work, command, run_prefix=run_prefix)
         return self._reload_prepared_in_unit_of_work(unit_of_work, prepared)
 
-    def _prepare_in_unit_of_work(self, unit_of_work, command, *, run_prefix, final_transport=False):
+    def _prepare_in_unit_of_work(self, unit_of_work, command, *, run_prefix, final_transport=False, recording=False):
         """Reuse original prefix/plan guards before a caller's current policy."""
         if not _valid_command(command):
             raise HealthSigningAuthorityError(_INVALID)
@@ -455,7 +465,7 @@ class HealthSigningAuthorityReloadService:
                 original_event_id=preparation.original_event_id, request_fingerprint=preparation.request_fingerprint,
                 kind=ExecutionInvocationKind.SIGNED_HEALTH_TRANSPORT)
             link = (signed_successor_approval(stores, attempt, intent, marker)
-                    if command.identity.attempt == 2 else
+                    if command.identity.attempt == 2 or recording else
                     _chain_signing_approval(stores, request, plan, attempt, marker, final_transport=final_transport))
             _require(link["next_worker_identity"] == command.context.principal.identity.descriptor()
                      and (command.identity.attempt == 2 or link["authorization_id"] == command.authorization_id)
@@ -482,9 +492,12 @@ class HealthSigningAuthorityReloadService:
 
     def check_recording_in_unit_of_work(self, unit_of_work, command, *, run_prefix, transport, result):
         """Verify completed dispatch evidence without returning signing authority."""
-        prepared = self._prepare_in_unit_of_work(unit_of_work, command, run_prefix=run_prefix)
+        prepared = self._prepare_in_unit_of_work(unit_of_work, command, run_prefix=run_prefix, recording=True)
         preparation = prepared.preparation
         stores = unit_of_work.stores
+        if command.identity.attempt > 2:
+            from .health_reobservation import require_successor_rights
+            require_successor_rights(stores, prepared.successor_approval, run_prefix.runs.request, lock=True)
         marker = stores.execution.original_final_invocation(command.identity,
             original_event_id=preparation.original_event_id,
             request_fingerprint=preparation.request_fingerprint,

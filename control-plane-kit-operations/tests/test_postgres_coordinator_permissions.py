@@ -1206,7 +1206,8 @@ class PostgresCoordinatorHealthInvocationTests(_CoordinatorManagementPermissionF
             stores = uow.stores
             run = stores.execution.get_run(self.run_id)
             events = stores.execution.events_for_run(self.run_id)
-            self.assertEqual(_require_recorded_health_reobservations(stores, self.plan, run, events),
+            self.assertEqual(_require_recorded_health_reobservations(stores, stores.activity_history.get_plan(run.plan_id),
+                    stores.execution.get_request(run.admission.request_id), run, events),
                              frozenset((prior[1].state.identity,)))
         reader = principal(scopes=(PolicyScope.INSTANCE_WORKSPACE_READ,)).command_context("workspace-a")
         graph = RunGraphReadService(lambda: PostgresUnitOfWork(self.tracker._connect)).read(

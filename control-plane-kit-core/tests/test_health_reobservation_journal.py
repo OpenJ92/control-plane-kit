@@ -76,6 +76,18 @@ class HealthReobservationJournalTests(unittest.TestCase):
                                  Kind.STEP_OBSERVATION_RESTARTED, "check", attempt)
             for attempt in range(2, last + 1))
 
+    def test_success_preserves_independent_work_and_releases_only_the_direct_dependent(self):
+        check, ready = self.authenticated_plan().activities
+        other = PlannedActivity(ActivityId("other"), StartNode(self.target))
+        later = PlannedActivity(ActivityId("later"), WaitForHealthy(self.target),
+                                (ActivityDependency(ready.activity_id), ActivityDependency(other.activity_id)))
+        plan = ActivityPlan((check, ready, other, later))
+        history = self.authenticated_history(4)
+        passed = ActivityJournalEvent("success-4", "run", 5, Kind.STEP_SUCCEEDED, "check", 4)
+        for events, expected in ((history, {"other"}), (history + (passed,), {"other", "ready"})):
+            journal = project_activity_journal(plan, events)
+            self.assertEqual({a.activity_id.value for a in derive_schedule(plan, journal.state).ready}, expected)
+
     def test_four_authenticated_attempts_release_readiness_once_after_latest_success(self):
         plan = self.authenticated_plan()
         history = self.authenticated_history(4)

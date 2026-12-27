@@ -135,7 +135,7 @@ def require_recovery_eligible_journal(
     plan: ActivityPlanRecord,
     events: tuple[ActivityEventRecord, ...],
     *,
-    observation_fences: Mapping[str, tuple[ExecutionLeaseFence, ...]] | None = None,
+    observation_fences: Mapping[tuple[str, str], tuple[ExecutionLeaseFence, ...]] | None = None,
 ) -> ExecutionSchedule | None:
     if (
         type(decision_kind) is not RecoveryDecisionKind
@@ -406,7 +406,7 @@ def _historical_recovery_journal(events, plan, observation_fences=None):
                     and decision.activity_id in health):
                 # Approval changes the claim without writing a lease-renewal pair.
                 # Splice only a validated change at this exact journal position.
-                link = remaining.pop(decision.activity_id, None)
+                link = remaining.pop((decision.activity_id, decision.event_id), None)
                 if not link or (has_prior_recovery and link[0] != prior_replacement):
                     return None
                 if any(b.generation != a.generation + 1 for a, b in zip(link, link[1:])) or len(link) < 2:

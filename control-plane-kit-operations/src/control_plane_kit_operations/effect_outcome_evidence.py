@@ -901,7 +901,7 @@ def _require_original_installation_outcome(original, attempt, outcome, *, origin
 
 def _signed_path_result(outcome):
     # The store binds this shape to the approved request and decodes its exact reply.
-    if (outcome.identity.attempt != 2 or outcome.status is not EffectAttemptStatus.SUCCEEDED
+    if (outcome.identity.attempt < 2 or outcome.status is not EffectAttemptStatus.SUCCEEDED
             or outcome.endpoint_observations):
         return False
     evidence = outcome.result.evidence
