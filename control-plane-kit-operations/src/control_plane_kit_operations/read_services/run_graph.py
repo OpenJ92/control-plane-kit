@@ -88,6 +88,14 @@ class _Outcome:
 
 
 @dataclass(frozen=True, slots=True)
+class _SignedRecovery:
+    root_attempt: int
+    root_transport: str
+    transport: str
+    returned_key_count: int
+
+
+@dataclass(frozen=True, slots=True)
 class _Attempt:
     activity_id: str
     attempt: int
@@ -97,9 +105,12 @@ class _Attempt:
     original_event_id: str
     latest_event_id: str
     outcome: _Outcome | None
+    recovery: _SignedRecovery | None = None
 
     def descriptor(self):
         value = asdict(self)
+        if self.recovery is None:
+            del value["recovery"]
         if self.outcome is not None and self.outcome.health_reason is None:
             del value["outcome"]["health_reason"]
         return value
@@ -313,7 +324,8 @@ def project_run_graph(*, workspace_id, run, request, plan, events, snapshot_at,
     attempt_views = []
     for row in attempts:
         outcome = _Outcome(**row["outcome"]) if row["outcome"] is not None else None
-        attempt_views.append(_Attempt(**{**row, "outcome": outcome}))
+        recovery = _SignedRecovery(**row["recovery"]) if "recovery" in row else None
+        attempt_views.append(_Attempt(**{**row, "outcome": outcome, "recovery": recovery}))
     return RunGraph(
         workspace_id, run.run_id, request.identity.request_id, request.approval_request_id,
         request.approval_decision_id, plan.plan_id,

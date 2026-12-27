@@ -90,7 +90,7 @@ class RunGraphSnapshot:
         if activity_id is not None:
             where += " AND activity_id=%s"
             params += (activity_id,)
-        attempts = _attempts(stores, read, where, params, events, workspace_id, request, planned)
+        attempts = _attempts(stores, read, where, params, events, workspace_id, request, planned, plan)
         _require_attempt_events(events, attempts, activity_id)
         commands = _commands(read, run, planned, events)
         calls = _invocations(stores.execution, read, where, params, request, planned, attempts, commands)
@@ -121,7 +121,7 @@ def _outcome_summary(direct, event_id, operation):
     return summary
 
 
-def _attempts(stores, read, where, params, events, workspace_id, request, planned):
+def _attempts(stores, read, where, params, events, workspace_id, request, planned, plan):
     # Reuse the owner decoder against events already loaded for the journal.
     numbers = {"attempt", "fence_generation", "prior_attempt", "original_event_ordinal", "latest_event_ordinal"}
     columns = tuple((name, "int" if name in numbers else "text", 2048)
@@ -130,21 +130,23 @@ def _attempts(stores, read, where, params, events, workspace_id, request, planne
                              maximum=MAX_EFFECT_ROWS, point=False, order="activity_id,attempt")
     by_event = {event.event_id: event for event in events}
     attempts = {}
+    signed = {}
     for row in rows:
         record = effect_attempt_store._record_from_events(row, by_event[row[15]], by_event[row[18]])
         state = record.state
-        if state.identity.attempt > 1 and is_signed_management_health_operation(planned[state.identity.activity_id]):
-            from control_plane_kit_operations.health_reobservation import signed_successor_approval
-            intent = stores.effect_attempt_intents.get(state.identity)
-            marker = stores.execution.original_final_invocation(state.identity,
-                original_event_id=record.original_start_event.event_id, request_fingerprint=state.request_fingerprint,
-                kind=ExecutionInvocationKind.SIGNED_HEALTH_TRANSPORT)
-            signed_successor_approval(stores, record, intent.intent, marker)
+        if is_signed_management_health_operation(planned[state.identity.activity_id]):
+            signed.setdefault(state.identity.activity_id, []).append(record)
         summary = dict(activity_id=state.identity.activity_id, attempt=state.identity.attempt,
                        status=state.status.value, worker_id=state.fence.worker_id,
                        claim_generation=state.fence.generation, original_event_id=record.original_start_event.event_id,
                        latest_event_id=record.latest_transition_event.event_id, outcome=None)
         attempts[(state.identity.activity_id, state.identity.attempt)] = (record, summary)
+
+    for activity, records in signed.items():
+        if len(records) > 1:
+            from control_plane_kit_operations.health_reobservation import _signed_history
+            history = _signed_history(stores, request, plan, records)
+            attempts[(activity, history.tip.identity.attempt)][1]["recovery"] = history.summary()
 
     outcomes = read.bounded_rows("cpk_effect_attempt_outcomes",
         (("activity_id", "text", 200), ("attempt", "int", 12), ("direct_event_id", "text", 2048),

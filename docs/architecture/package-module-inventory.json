@@ -302,6 +302,7 @@
         "control_plane_kit_operations.managed_runtime_assignments",
         "control_plane_kit_operations.activity_journal",
         "control_plane_kit_operations.advancement",
+        "control_plane_kit_operations.receiver_execution_scopes",
         "control_plane_kit_operations.lifecycle"
       ],
       "known_package_consumers": [
