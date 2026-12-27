@@ -703,6 +703,12 @@ class HealthReobservationApprovalService:
 
     def approve(self, context, *, run_id, activity_id, attempt, dispatch_id, next_worker, proposal_fingerprint,
                 idempotency_key, lease_duration_seconds=600):
+        return self._approve(context, run_id=run_id, activity_id=activity_id, attempt=attempt,
+            dispatch_id=dispatch_id, next_worker=next_worker, proposal_fingerprint=proposal_fingerprint,
+            idempotency_key=idempotency_key, lease_duration_seconds=lease_duration_seconds)
+
+    def _approve(self, context, *, run_id, activity_id, attempt, dispatch_id, next_worker, proposal_fingerprint,
+                 idempotency_key, lease_duration_seconds=600):
         _require(type(context) is TrustedCommandContext and context.principal.identity.kind is PrincipalKind.OPERATOR
                  and type(next_worker) is PrincipalIdentity and next_worker.kind is PrincipalKind.WORKER
                  and type(proposal_fingerprint) is str and re.fullmatch(r"[0-9a-f]{64}", proposal_fingerprint)

@@ -1184,9 +1184,12 @@ class ExecutionCoordinator:
             status = self._record_preparation_failure(command.execution, self._managed_provenance(command), failure)
         raise ExecutionCommandPreparationFailure(failure.category, diagnostic_status=status, phase=failure.phase)
 
-    @measured_execution
     async def reobserve_health(self, command: ExecuteManagedActivityRun, *, authorization_id: str):
         """Execute exactly the new observation named by the operator's authorization."""
+        return await self._reobserve_health(command, authorization_id=authorization_id)
+
+    @measured_execution
+    async def _reobserve_health(self, command: ExecuteManagedActivityRun, *, authorization_id: str):
         from ._configuration_preparation import _configuration_accounting
         if (type(command) is not ExecuteManagedActivityRun
                 or type(self._permission_policy) is not CurrentWorkspaceEffectPolicy

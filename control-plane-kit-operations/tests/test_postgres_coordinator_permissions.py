@@ -878,6 +878,7 @@ class PostgresCoordinatorHealthInvocationTests(_CoordinatorManagementPermissionF
         owner, original, root_marker = await self.signed_return()
         root = self.actual_final(original)
         command, authorization = self.approve_signed(original, root_marker)
+        self.unsent_signed_command = command
 
         def interrupt(*_):
             raise asyncio.CancelledError("controlled successor interruption")
