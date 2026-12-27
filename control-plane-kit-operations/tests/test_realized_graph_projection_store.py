@@ -1,9 +1,12 @@
 from __future__ import annotations
 
+from dataclasses import replace
 import os
 import unittest
 
 import psycopg
+
+import control_plane_kit_operations.records as records
 
 from control_plane_kit_core.delegation_authority import (
     DelegationAuthorityBinding,
@@ -59,6 +62,41 @@ class RealizedGraphProjectionStoreTests(unittest.TestCase):
     def unit_of_work(self) -> PostgresUnitOfWork:
         database_url = os.environ["CPK_OPERATIONS_TEST_DATABASE_URL"]
         return PostgresUnitOfWork(lambda: psycopg.connect(database_url))
+
+    def test_signed_validation_keeps_projection_material_and_lineage_independent(self):
+        authored = self.authored_record(self.authored_graph())
+        identity = RealizedGraphProjectionRecord.identity_for_authored
+        with records._signed_projection_validation():
+            first = identity(authored_record=authored)
+            second = identity(authored_record=authored)
+            self.assertEqual(first, second)
+            second.graph_descriptor["nodes"].clear()
+            self.assertEqual(identity(authored_record=authored), first)
+            with self.assertRaisesRegex(records.OperationsRecordError, "projection_digest"):
+                replace(first, workspace_id="other-workspace")
+            changed = dict(authored.graph_descriptor, name="updated")
+            with self.assertRaisesRegex(records.OperationsRecordError, "projection_digest"):
+                replace(first, graph_descriptor=changed)
+            self.assertNotEqual(identity(authored_record=replace(
+                authored, graph_descriptor=changed)).projection_digest, first.projection_digest)
+            with self.assertRaisesRegex(records.OperationsRecordError, "canonical"):
+                replace(first, graph_descriptor=dict(changed, nodes="invalid"))
+
+    def test_signed_validation_does_not_alias_json_types_or_survive_rollback(self):
+        self.assertNotEqual(records._projection_wire({"v": True}), records._projection_wire({"v": 1}))
+        self.assertNotEqual(records._projection_wire({"v": 1.0}), records._projection_wire({"v": 1}))
+        self.assertIsNone(records._projection_wire({"v": ()}))
+        self.assertIsNone(records._projection_wire({1: "v"}))
+        self.assertIsNone(records._projection_wire({"v": "x" * records._MAX_PROJECTION_BYTES}))
+        authored = self.authored_record(self.authored_graph())
+        with self.assertRaisesRegex(RuntimeError, "abort"):
+            with records._signed_projection_validation():
+                RealizedGraphProjectionRecord.identity_for_authored(authored_record=authored)
+                retained = records._PROJECTION_WIRES.get()
+                self.assertTrue(retained)
+                raise RuntimeError("abort")
+        self.assertFalse(retained)
+        self.assertIsNone(records._PROJECTION_WIRES.get())
 
     def test_authored_graph_remains_stable_across_realized_projections(self) -> None:
         authored = self.authored_graph()
