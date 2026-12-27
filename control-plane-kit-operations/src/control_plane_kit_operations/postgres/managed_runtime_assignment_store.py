@@ -16,6 +16,7 @@ from control_plane_kit_operations.workspace_permissions import (
     WorkspaceAdministrationContext, _text, permission_fingerprint,
 )
 from control_plane_kit_operations.workflows import IdempotencyKey
+from .configuration_evidence import _active_read
 from .runtime_authority_store import RuntimeAuthorityStore
 from .temporal import decode_postgres_timestamp
 from .workspace_permission_store import WorkspacePermissionStore
@@ -64,9 +65,15 @@ class ManagedRuntimeAssignmentStore:
         parameters = _parameters(installation_id, workspace_id, runtime_id, authority_ref)
         if type(for_update) is not bool:
             raise ManagedRuntimeAssignmentError("management lookup is malformed")
-        return _record(self.connection.execute("SELECT " + _COLUMNS
-            + " FROM cpk_managed_runtime_assignments WHERE " + _KEY
-            + (" FOR UPDATE" if for_update else ""), parameters).fetchone())
+        sql = "SELECT " + _COLUMNS + " FROM cpk_managed_runtime_assignments WHERE " + _KEY
+        if for_update:
+            sql += " FOR UPDATE"
+        if (read := _active_read(self.connection)) is not None:
+            # Unique scope key. Schema bounds five identifiers at 512 bytes,
+            # two at 128, the status at seven and the bigint at 19 digits.
+            rows = read.query(sql, parameters, records=1, octets=5 * 512 + 2 * 128 + 7 + 19, cells=9)
+            return _record(rows[0] if rows else None)
+        return _record(self.connection.execute(sql, parameters).fetchone())
 
     def change(self, command, operation, *, capability_policy, clock, id_factory):
         installation = command.context.installation_id
@@ -165,7 +172,7 @@ class ManagedRuntimeAssignmentStore:
         if type(authority) is not RegisteredRuntimeAuthority or authority.workspace_id != workspace_id:
             return None
         _text(runtime_id)
-        binding = WorkspacePermissionStore(self.connection).installation_receipt()
+        binding = WorkspacePermissionStore(self.connection).installation_receipt(read=_active_read(self.connection))
         if binding is None or binding.installation_id != capability_policy.installation_id:
             return None
         try:

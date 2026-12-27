@@ -290,6 +290,39 @@ class PostgresManagedRuntimeAssignmentTests(LifecycleLockFixture, unittest.TestC
         with self.assertRaises(operations.WorkspacePermissionDenied):
             reads.inspect(ordinary, workspace_id="workspace-a", runtime_id="docker", authority_ref=self.reference)
 
+    def test_joined_selection_charges_every_binding_and_stops_before_exhausted_read(self):
+        from control_plane_kit_operations.postgres.configuration_evidence import _joined_read, _Capacity
+        from control_plane_kit_operations.postgres.managed_runtime_assignment_store import ManagedRuntimeAssignmentStore
+        from tests.test_postgres_configuration_evidence import _ObservedConnection
+
+        service = self.service()
+        for runtime in ("docker", "second"):
+            service.grant(self.grant(runtime=runtime, key=f"grant-{runtime}"))
+        observed = dict(bytes=0, rows=0, statements=0, largest_cell=0)
+        with self.unit_of_work() as uow:
+            connection = _ObservedConnection(uow.stores.connection, observed)
+            store = ManagedRuntimeAssignmentStore(connection)
+            inputs = dict(workspace_id="workspace-a", authority=self.authorities["workspace-a"],
+                capability_policy=self.capability_policy())
+            with _joined_read(connection) as read:
+                first = store.select(runtime_id="docker", **inputs)
+                after_first = read.used
+                second = store.select(runtime_id="second", **inputs)
+                self.assertEqual((first.runtime_id, second.runtime_id), ("docker", "second"))
+                self.assertEqual(first.capability_id, second.capability_id)
+                self.assertNotEqual(first.assignment_id, second.assignment_id)
+                self.assertEqual(read.used.statements, observed["statements"])
+                self.assertGreaterEqual(read.used.accounted_bytes, observed["bytes"])
+                self.assertLessEqual(read.used.statements, 2 * after_first.statements)
+
+            with _joined_read(connection) as read:
+                store.select(runtime_id="docker", **inputs)
+                read.used = replace(read.used, value_octets=read.used.value_octets + read.used.remaining_bytes)
+                before = observed.copy()
+                with self.assertRaises(_Capacity):
+                    store.select(runtime_id="second", **inputs)
+                self.assertEqual(observed, before)
+
     def test_guarded_selection_reads_current_revision_in_callers_existing_transaction(self):
         service = self.service()
         service.grant(self.grant())
