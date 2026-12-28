@@ -71,6 +71,12 @@ EXACT_START_IMPORT_SURFACE = (
         "control_plane_kit_core.planning", "ActivityId", None
     ),
     architecture_testing.ImportSurfaceEntry(
+        "control_plane_kit_core.planning", "WaitForHealthy", None
+    ),
+    architecture_testing.ImportSurfaceEntry(
+        "control_plane_kit_core.planning.saga", "is_health_reobservation_operation", None
+    ),
+    architecture_testing.ImportSurfaceEntry(
         "control_plane_kit_core.policies", "PolicyScope", None
     ),
     architecture_testing.ImportSurfaceEntry(
@@ -139,6 +145,9 @@ EXACT_START_CALL_SURFACE = (
         "control_plane_kit_core.operations.EffectAttemptTransition"
     ),
     architecture_testing.ResolvedCallTarget(
+        "control_plane_kit_core.planning.saga.is_health_reobservation_operation"
+    ),
+    architecture_testing.ResolvedCallTarget(
         "control_plane_kit_core.runtime_effect_observation."
         "runtime_effect_intent_fingerprint"
     ),
@@ -196,12 +205,14 @@ EXACT_START_CALL_SURFACE = (
     architecture_testing.ResolvedCallTarget("type"),
     architecture_testing.ResolvedCallTarget("type"),
     architecture_testing.ResolvedCallTarget("type"),
+    architecture_testing.ResolvedCallTarget("type"),
     architecture_testing.ResolvedCallTarget("value.encode"),
 )
 
 EXACT_START_DEPENDENCIES = {
     "control_plane_kit_core.operations",
     "control_plane_kit_core.planning",
+    "control_plane_kit_core.planning.saga",
     "control_plane_kit_core.policies",
     "control_plane_kit_core.runtime_effect_observation",
     "control_plane_kit_operations.effect_attempts",

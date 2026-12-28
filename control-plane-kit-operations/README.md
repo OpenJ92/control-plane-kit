@@ -143,6 +143,56 @@ when the receiver reports unhealthy. Readiness remains a separate question.
    ordinary `command.graph.advance-current` against the verified graph revision.
    The separate command records when the deployment became Current.
 
+### Inspecting an interrupted signed observation
+
+Use the Run Graph to find the latest attempt and its signed transport
+invocation ID. For an authenticated management path, the recovery summary
+distinguishes an original returned call with no verdict from a successor
+whose transport remained planned. A returned key lookup only proves that
+CPK obtained signing material. It says nothing about the receiver's health.
+
+Supply the latest attempt number, its own dispatch ID and the proposed
+worker to `read.health-reobservation`. For example, after attempt 2 resolves
+both keys and its lease expires before transport admission, a valid preview
+identifies attempt 3. Missing worker scopes produce a blocked response with
+no proposal fingerprint. An expired approval with no start is a separate
+blocked state. A dispatch that may have reached the receiver requires review.
+
+The extended preview is read-only. Its fingerprint binds the ordered
+history and current selection. For a later successor, repeat steps 2 and 3
+with **the latest attempt's** proposal. Every link needs its own approval,
+worker generation, signing grants and transport identity. This extension
+applies only to the authenticated management path. Ordinary HTTP sampling
+retains one successor.
+
+| Attempt | Retained evidence | Consequence |
+| --- | --- | --- |
+| 1 | Transport returned without a recorded verdict | Preserve the unknown result. |
+| 2 and 3 | Both key reads returned. Transport stayed planned without permission to send. | After each lease expires, review a fresh proposal. |
+| 4 | Admitted transport returned a valid signed answer | Record that verdict once. Compute remaining work from the original plan. |
+
+PostgreSQL serializes approval against admission and outcome recording on
+the command key. Approval locks predecessor command keys in attempt order,
+then the new command key, session action key, receiver lifecycle, request,
+run and session. A single dispatch or outcome writer locks its own command
+first. Approval reconstructs the chain under lock and checks the saved
+plan, active assignment, selected keys and current rights. The claim change
+and approval commit together. A repeated identical approval returns the
+same receipt. A conflicting decision or possible send blocks replacement.
+An incomplete worker command cannot repeat its call.
+
+The worker starts separately and rechecks authority for both signing
+lookups and transport. Calls happen outside database transactions. While
+the worker still owns the claim, resubmitting a completed command with the
+same key returns the saved receipt. After renewal, use the Run Graph to
+inspect earlier attempts. A stale worker cannot dispatch.
+
+Renewal and Current advancement both verify the terminal receipt against
+the schedule at the time the result was recorded. Only the exact earlier
+attempts and proved unsent transport IDs qualify for settlement. Another
+pending call in the same activity still blocks renewal. Upgrade all readers
+before creating longer histories. Older readers can reject a third attempt.
+
 ## Operator Program
 
 Operations owns the durable spine:

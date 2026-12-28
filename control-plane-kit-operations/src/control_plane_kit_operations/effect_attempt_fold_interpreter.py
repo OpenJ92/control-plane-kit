@@ -86,7 +86,7 @@ from control_plane_kit_operations.runtime_management_targets import (
     is_native_connection_operation, is_signed_management_health_operation,
 )
 from control_plane_kit_operations.health_signing_authority import (
-    HealthSigningAuthorityReloadService, ReloadHealthSigningAuthority, _lock_health_prefix,
+    HealthSigningAuthorityReloadService, _reload_for_recording, _lock_health_prefix,
 )
 from control_plane_kit_operations.runtime_management_admission import runtime_management_execution_is_unsupported
 from control_plane_kit_operations.records import (
@@ -491,8 +491,8 @@ def _execute_fold_once(
                 if current_runtime != health.runtime_authority:
                     raise EffectAttemptFoldDenied(_AUTHORITY_ERROR)
                 preparation, health_clock = signing_authority.check_recording_in_unit_of_work(
-                    unit_of_work, ReloadHealthSigningAuthority(command.request_id, attempt.state.identity,
-                        health.context, command.authority, command.fence), run_prefix=run_prefix,
+                    unit_of_work, _reload_for_recording(command, attempt.state.identity,
+                        health.context, health.transport), run_prefix=run_prefix,
                     transport=health.transport, result=command.outcome.result)
                 if preparation != health.preparation:
                     raise EffectAttemptFoldConflict(_INVALID_TRUTH_ERROR)

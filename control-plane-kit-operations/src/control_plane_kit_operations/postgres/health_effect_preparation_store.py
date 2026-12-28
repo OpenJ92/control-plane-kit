@@ -212,11 +212,13 @@ def _check_owners(connection, record, *, lock_attempt=False):
     from control_plane_kit_core.planning.saga import is_health_reobservation_operation
     intent, source = evidence.intent, evidence.intent.source
     # Ordinary retries retain STEP_STARTED at every attempt number. Only the
-    # separately approved observation uses a restart event on attempt two.
+    # authenticated management path can have more than one restart.
     kind = evidence.original_start_event.kind
     valid_start = kind is ActivityEventKind.STEP_STARTED or (
         kind is ActivityEventKind.STEP_OBSERVATION_RESTARTED
-        and record.identity.attempt == 2 and is_health_reobservation_operation(intent.operation)
+        and record.identity.attempt >= 2 and is_health_reobservation_operation(intent.operation)
+        and attempt.state.prior_attempt == EffectAttemptIdentity(
+            record.identity.run_id, record.identity.activity_id, record.identity.attempt - 1)
     )
     if (evidence.identity != record.identity or evidence.request_fingerprint != record.request_fingerprint
             or evidence.original_start_event.event_id != record.original_event_id

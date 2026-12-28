@@ -158,7 +158,7 @@ from control_plane_kit_operations.prepared_runtime_invocations import (
 )
 from control_plane_kit_operations.runtime_secret_uses import required_prepared_runtime_secret_uses
 from control_plane_kit_operations.health_signing_authority import (
-    HealthSigningAuthorityPair, HealthSigningAuthorityReloadService, ReloadHealthSigningAuthority,
+    HealthSigningAuthorityPair, HealthSigningAuthorityReloadService, _reload_for_start,
     _health_succeeded, _timely_health_return,
 )
 from control_plane_kit_operations.runtime_management_targets import is_native_connection_operation
@@ -1251,7 +1251,7 @@ class ExecutionCoordinator:
         return self._classify_journal(run, projection, schedule, execution.authority, execution.fence, 1)
 
     def _admit_health_reobservation(self, command, authorization_id, provenance):
-        from .health_reobservation import load_health_reobservation, validate_health_reobservation
+        from .health_reobservation import _route_digest, load_health_reobservation, validate_health_reobservation
         from .postgres.configuration_evidence import _joined_read
         from .runtime_effects import _runtime_effect_intent_for_material
         execution = command.execution
@@ -1281,7 +1281,7 @@ class ExecutionCoordinator:
                     return _coordinator_result(previous.result)
                 return ExecutionCoordinatorResult(run, CoordinatorStatus.UNCERTAIN, activity_id=receipt["activity_id"])
             try:
-                marker, intent, _ = validate_health_reobservation(stores, receipt, lock=True)
+                marker, intent, profile = validate_health_reobservation(stores, receipt, lock=True)
             except (KeyError, ValueError):
                 raise ExecutionCoordinatorConflict("health reobservation source changed") from None
             (plan, base, desired), events, read = stores.configuration_preparation._snapshot(request, run)
@@ -1337,8 +1337,7 @@ class ExecutionCoordinator:
                     raise ExecutionCoordinatorDenied("signed health dispatch is unavailable")
                 target = self._signed_successor_target(stores, view, command.context, intent)
                 if (target.registration_id != receipt["runtime_registration_id"]
-                        or target.assignment_id != marker.decision.assignment_id
-                        or target.revision != marker.decision.assignment_revision
+                        or _route_digest(target.runtime_id, target, profile) != receipt["route_fingerprint"]
                         or not self._permission_policy.evaluate_in_unit_of_work(uow, command.context,
                             required_scopes=SIGNED_CHECK_SCOPES, managed_target=target).allowed):
                     raise ExecutionCoordinatorDenied("approved management selection changed")
@@ -1807,9 +1806,8 @@ class ExecutionCoordinator:
             await asyncio.sleep(delay)
         intent_record, runtime, _ = self._managed_dispatch_authority(command, attempt, selected_runtime,
             expected_intent=intent, managed_target=managed_target)
-        authority = self._health_signing_authority.execute(ReloadHealthSigningAuthority(
-            context.request.identity.request_id, attempt.state.identity, command.context,
-            execution.authority, execution.fence))
+        authority = self._health_signing_authority.execute(
+            _reload_for_start(health_start.start, attempt.state.identity, command.context))
         result = _uncertain_runtime_result(request, boundary="managed-health", reason="read-failed")
         cancelled = None
         try:

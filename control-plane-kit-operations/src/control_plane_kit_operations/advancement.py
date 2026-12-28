@@ -8,7 +8,7 @@ from collections import Counter
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, Callable, Mapping
 
-from control_plane_kit_core.operations import EffectAttemptIdentity, RunId
+from control_plane_kit_core.operations import RunId
 from control_plane_kit_core.operations.lifecycle import (
     ActivityEventKind,
     ActivityRunStatus,
@@ -490,7 +490,7 @@ class CurrentGraphAdvancementCommandService:
         )
         events = stores.execution.events_for_run(command.run_id)
         _require_complete_success(plan.plan, run, events)
-        _require_recorded_health_reobservations(stores, plan.plan, run, events)
+        _require_recorded_health_reobservations(stores, plan, request, run, events)
         with stores.configuration_acceptance._publication_scope(unit_of_work, guard):
             progress.stage = "receiver-validation"
             receiver_truth = _prepare_receiver_advancement(stores, workspace, request, run, guard,
@@ -935,48 +935,15 @@ def _require_worker_owns(
         )
 
 
-def _require_recorded_health_reobservations(stores, plan, run, events):
-    successors = _recorded_health_successors(stores, plan, run, events)
-    if any(attempt.latest_transition_event.kind is not ActivityEventKind.STEP_SUCCEEDED
-           for attempt in successors):
-        raise CurrentGraphAdvancementIncomplete("restarted health check lacks its signed success")
-    return frozenset(attempt.state.prior_attempt for attempt in successors)
+def _require_recorded_health_reobservations(stores, plan, request, run, events):
+    from control_plane_kit_operations.health_reobservation import verified_observation_settlement
+    from control_plane_kit_operations.lifecycle import RunLifecycleConflict
 
-
-def _recorded_health_successors(stores, plan, run, events):
-    """Both terminal verdicts identify a worker. Only success can advance Current."""
-    from control_plane_kit_core.planning.saga import is_health_reobservation_operation
-    health = {activity.activity_id.value for activity in plan.activities
-              if is_health_reobservation_operation(activity.operation)}
-    restarted = {event.activity_id: event for event in events
-                 if event.kind is ActivityEventKind.STEP_OBSERVATION_RESTARTED and event.activity_id in health}
-    successors = []
-    if not restarted:
-        return ()
-    terminal = {ActivityEventKind.STEP_SUCCEEDED: "succeeded", ActivityEventKind.STEP_FAILED: "failed"}
-    for event in events:
-        if event.kind not in terminal or event.activity_id not in restarted:
-            continue
-        start = restarted.pop(event.activity_id)
-        try:
-            number = start.evidence.descriptor()["effect_attempt"]["attempt"]
-            identity = EffectAttemptIdentity(RunId(run.run_id), start.activity_id, number)
-            # The outcome store validates the original approval and every signed
-            # verdict against the declared checks during reconstruction.
-            recorded = stores.effect_outcomes.get(identity, event.event_id)
-            if (recorded.attempt.original_start_event == start
-                    and recorded.attempt.latest_transition_event == event
-                    and recorded.outcome.status.value == terminal[event.kind]
-                    and number == 2 and recorded.attempt.state.prior_attempt == EffectAttemptIdentity(
-                        identity.run_id, identity.activity_id, 1)):
-                successors.append(recorded.attempt)
-                continue
-        except (KeyError, ValueError):
-            pass
-        raise CurrentGraphAdvancementIncomplete("restarted health check lacks its signed outcome")
-    if restarted:
-        raise CurrentGraphAdvancementIncomplete("restarted health check lacks its terminal event")
-    return tuple(successors)
+    try:
+        return verified_observation_settlement(
+            stores, request, run, plan, events, require_success=True).covered
+    except (RunLifecycleConflict, KeyError, ValueError):
+        raise CurrentGraphAdvancementIncomplete("restarted health check lacks its signed success") from None
 
 
 def _require_complete_success(

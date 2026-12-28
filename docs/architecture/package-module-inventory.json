@@ -301,19 +301,35 @@
         "control_plane_kit_operations.managed_effect_plan",
         "control_plane_kit_operations.managed_runtime_assignments",
         "control_plane_kit_operations.activity_journal",
-        "control_plane_kit_operations.advancement",
+        "control_plane_kit_core.runtime_effect_observation",
+        "control_plane_kit_operations.effect_attempts",
+        "control_plane_kit_operations.health_effect_preparations",
+        "control_plane_kit_operations.receiver_execution_scopes",
         "control_plane_kit_operations.lifecycle"
       ],
       "known_package_consumers": [
         "control_plane_kit_operations.cpk_server",
-        "control_plane_kit_operations.coordinator"
+        "control_plane_kit_operations.coordinator",
+        "control_plane_kit_operations.activity_run_retry_interpreter",
+        "control_plane_kit_operations.advancement",
+        "control_plane_kit_operations.execution_invocation_service",
+        "control_plane_kit_operations.execution_lease_recovery_interpreter",
+        "control_plane_kit_operations.health_signing_authority",
+        "control_plane_kit_operations.postgres.effect_outcome_store",
+        "control_plane_kit_operations.postgres.execution",
+        "control_plane_kit_operations.postgres.receiver_execution_scopes",
+        "control_plane_kit_operations.postgres.run_graph_read"
       ],
       "optional_external_dependencies": [],
       "protecting_tests": [
         "tests/test_health_reobservation_approval.py",
-        "tests/test_postgres_health_reobservation.py"
+        "tests/test_postgres_coordinator_permissions.py",
+        "tests/test_postgres_health_reobservation.py",
+        "tests/test_postgres_signed_reobservation_locks.py",
+        "tests/test_postgres_workspace_lease_renewal.py",
+        "tests/test_running_lease_boundary.py"
       ],
-      "motivation": "Bind a separately approved fresh signed observation to a complete legacy HTTP invocation family and a newly fenced worker."
+      "motivation": "Verify health observation history and distinguish a returned read from a successor that never reached transport admission."
     },
     {
       "module": "control_plane_kit_operations.prepared_replacement_handoff_approval",
@@ -12747,6 +12763,7 @@
       "internal_dependencies": [
         "control_plane_kit_core.operations",
         "control_plane_kit_core.planning",
+        "control_plane_kit_core.planning.saga",
         "control_plane_kit_core.policies",
         "control_plane_kit_core.runtime_effect_observation",
         "control_plane_kit_operations.effect_attempts",

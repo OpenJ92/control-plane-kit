@@ -23,6 +23,7 @@ from control_plane_kit_operations.effect_attempt_start_interpreter import Effect
 from control_plane_kit_operations.lifecycle import RunLifecycleCommandService
 from control_plane_kit_operations.records import ExecutionCommandReceiptStatus
 from control_plane_kit_operations.workflows import IdempotencyKey
+from tests.effect_attempt_record_fixture import EffectAttemptRecordFixture
 from tests.postgres_effect_attempt_coordinator_fixture import PostgresEffectAttemptCoordinatorFixture
 from tests.receiver_health_execution_fixture import ReceiverHealthExecutionFixture
 from tests.lifecycle_lock_fixture import LifecycleLockFixture
@@ -871,6 +872,281 @@ class PostgresCoordinatorHealthInvocationTests(_CoordinatorManagementPermissionF
             idempotency_key=IdempotencyKey(key))
         return ExecuteManagedActivityRun(execution, self.successor_context), receipt["authorization_id"]
 
+    async def unsent_signed_successor(self, *, partial_keys=False, admitted=False):
+        from control_plane_kit_core.operations import EffectAttemptIdentity, RunId
+        from control_plane_kit_operations.execution_invocations import ExecutionInvocationKind
+        owner, original, root_marker = await self.signed_return()
+        root = self.actual_final(original)
+        command, authorization = self.approve_signed(original, root_marker)
+        self.unsent_signed_command = command
+
+        def interrupt(*_):
+            raise asyncio.CancelledError("controlled successor interruption")
+
+        if partial_keys:
+            self.health.preparation_error = asyncio.CancelledError("controlled partial key resolution")
+        elif admitted:
+            self.health.after_final_admission = interrupt
+        else:
+            self.health.before_final = interrupt
+        with self.assertRaises(asyncio.CancelledError):
+            await owner.reobserve_health(command, authorization_id=authorization)
+        receipt = self.receipt(command.execution)
+        self.assertIs(receipt.status, ExecutionCommandReceiptStatus.INCOMPLETE)
+        reference = operations.ExecutionCommandReference(command.execution.run_id,
+            command.execution.idempotency_key.value, receipt.intent_fingerprint)
+        with self.unit_of_work() as uow:
+            marker = uow.stores.execution.command_invocation_for_slot(reference,
+                activity_id=root_marker.activity_id, kind=ExecutionInvocationKind.SIGNED_HEALTH_TRANSPORT)
+            attempt = uow.stores.effect_attempts.get(EffectAttemptIdentity(
+                RunId(self.run_id), root_marker.activity_id, 2))
+        self.assertEqual(marker.attempt, 2)
+        self.assertEqual(marker.disposition.value, "admitted" if admitted else "planned")
+        if not admitted:
+            self.assertIsNone(marker.decision)
+            self.assertIsNone(marker.outcome)
+            self.assertEqual(attempt.state.status.value, "started")
+        self.assertEqual(self.actual_final(original), root)
+        self.assertEqual(len(self.health.final_calls), 1)
+        self.assertEqual(len(self.health.preparation_calls), 3 if partial_keys else 4)
+        return marker, receipt
+
+    def successor_preview(self, marker):
+        from control_plane_kit_operations.health_reobservation import read_health_reobservation
+        with self.unit_of_work() as uow:
+            return read_health_reobservation(uow.stores, "workspace-a", self.run_id,
+                marker.activity_id, 2, marker.invocation_id, self.successor.subject_id)
+
+    def successor_preview_truth(self):
+        return {table: self.rows(table) for table in (
+            "cpk_execution_requests", "cpk_execution_command_receipts",
+            "cpk_execution_command_invocations", "cpk_effect_attempts",
+            "cpk_effect_attempt_intents", "cpk_effect_attempt_outcomes",
+            "cpk_health_effect_preparations", "cpk_operation_actions", "cpk_activity_events",
+            "cpk_workspace_permissions", "cpk_workspace_permission_receipts", "cpk_workspaces",
+        )}
+
+    def expire_successor_lease(self):
+        self.connection.execute("UPDATE cpk_execution_requests SET lease_expires_at=clock_timestamp() "
+                                "WHERE request_id=%s", (self.request_id,))
+
+    async def test_unsent_signed_successor_preview_three_is_read_only(self):
+        from control_plane_kit_operations.health_reobservation import HealthReobservationApprovalService
+        from control_plane_kit_operations.read_services.run_graph import RunGraphReadService
+        from control_plane_kit_operations.postgres import PostgresUnitOfWork
+        from tests.draft_catalogue_fixture import principal
+        marker, receipt = await self.unsent_signed_successor()
+        self.expire_successor_lease()
+        before = self.successor_preview_truth()
+        preview = self.successor_preview(marker)
+        self.assertEqual({key: preview[key] for key in (
+            "status", "attempt", "next_attempt", "root_attempt", "transport",
+            "returned_key_count", "next_action", "missing_scopes", "next_generation")}, dict(
+                status="preview-only", attempt=2, next_attempt=3, root_attempt=1,
+                transport="planned", returned_key_count=2, next_action="request-approval",
+                missing_scopes=[], next_generation=receipt.claim_generation + 1))
+        self.assertRegex(preview["proposal_fingerprint"], r"^[0-9a-f]{64}$")
+        self.assertEqual(self.successor_preview(marker), preview)
+        # Use the actual public fingerprint as the historical reader would.
+        # No third command is created and the approval service stays closed.
+        from control_plane_kit_operations.health_reobservation import _signed_history, _require_signed_proposal
+        from control_plane_kit_core.operations import EffectAttemptIdentity, RunId
+        with self.unit_of_work() as uow:
+            stores = uow.stores
+            request = stores.execution.get_request(self.request_id)
+            plan = stores.activity_history.get_plan(request.identity.plan_id)
+            history = _signed_history(stores, request, plan, (stores.effect_attempts.get(
+                EffectAttemptIdentity(RunId(self.run_id), marker.activity_id, n)) for n in (1, 2)))
+            evidence = (stores, request, plan, self.installation, history.tip, self.successor, history.fingerprint)
+            link = dict(preview, status="approved")
+            _require_signed_proposal(*evidence, link)
+            with self.assertRaisesRegex(ValueError, "signed proposal changed"):
+                _require_signed_proposal(*evidence, dict(link, proposal_fingerprint="0" * 64))
+            with self.assertRaisesRegex(ValueError, "signed proposal changed"):
+                _require_signed_proposal(*evidence[:-1], "1" * 64, link)
+        reader = principal(scopes=(PolicyScope.INSTANCE_WORKSPACE_READ,)).command_context("workspace-a")
+        graph = RunGraphReadService(lambda: PostgresUnitOfWork(self.tracker._connect)).read(
+            "workspace-a", self.run_id, activity_id=marker.activity_id, context=reader).descriptor()
+        self.assertEqual([a["attempt"] for a in graph["attempts"]], [1, 2])
+        recovery = graph["attempts"][-1]["recovery"]
+        self.assertEqual({key: recovery[key] for key in ("root_attempt", "transport", "returned_key_count")},
+                         dict(root_attempt=1, transport="planned", returned_key_count=2))
+        self.assertEqual(len([i for i in graph["invocations"] if i["attempt"] == 2]), 3)
+        with self.assertRaises(ValueError):
+            HealthReobservationApprovalService(self.unit_of_work).approve(self.approver,
+                run_id=self.run_id, activity_id=marker.activity_id, attempt=2,
+                dispatch_id=marker.invocation_id, next_worker=self.successor,
+                idempotency_key="mismatched-preview",
+                proposal_fingerprint="0" * 64)
+        self.assertEqual(self.successor_preview_truth(), before)
+        self.assertEqual((len(self.health.preparation_calls), len(self.health.final_calls)), (4, 1))
+
+    async def test_unsent_signed_successor_preview_reports_missing_current_scopes(self):
+        marker, _ = await self.unsent_signed_successor()
+        self.expire_successor_lease()
+        missing = (PolicyScope.DELEGATION_KEY_USE, PolicyScope.EXECUTION_OPERATE)
+        self.permissions.revoke(operations.RevokeWorkspacePermissions(self.admin_context, "workspace-a",
+            self.successor, missing, 1, IdempotencyKey("revoke-successor-preview")))
+        before = self.successor_preview_truth()
+        preview = self.successor_preview(marker)
+        self.assertEqual(preview["status"], "blocked")
+        self.assertEqual(preview["next_action"], "grant-worker-permissions")
+        self.assertEqual(preview["missing_scopes"], sorted(scope.value for scope in missing))
+        self.assertNotIn("proposal_fingerprint", preview)
+        self.assertEqual((preview["attempt"], preview["next_attempt"], preview["returned_key_count"]), (2, 3, 2))
+        self.assertEqual(self.successor_preview_truth(), before)
+        self.assertEqual((len(self.health.preparation_calls), len(self.health.final_calls)), (4, 1))
+
+    async def test_unsent_signed_successor_live_lease_blocks_preview(self):
+        marker, _ = await self.unsent_signed_successor()
+        before = self.successor_preview_truth()
+        with self.assertRaisesRegex(ValueError, "successor lease is active"):
+            self.successor_preview(marker)
+        self.assertEqual(self.successor_preview_truth(), before)
+
+    async def test_unsent_signed_successor_partial_keys_block_preview(self):
+        marker, _ = await self.unsent_signed_successor(partial_keys=True)
+        self.expire_successor_lease()
+        before = self.successor_preview_truth()
+        with self.assertRaisesRegex(ValueError, "two returned key lookups required"):
+            self.successor_preview(marker)
+        self.assertEqual(self.successor_preview_truth(), before)
+
+    async def test_signed_successor_admitted_transport_blocks_preview_three(self):
+        marker, _ = await self.unsent_signed_successor(admitted=True)
+        self.expire_successor_lease()
+        before = self.successor_preview_truth()
+        with self.assertRaisesRegex(ValueError, "signed transport was already admitted or denied"):
+            self.successor_preview(marker)
+        self.assertEqual(self.successor_preview_truth(), before)
+
+    async def test_expired_signed_approval_without_start_is_blocked(self):
+        _, original, marker = await self.signed_return()
+        self.approve_signed(original, marker)
+        self.expire_successor_lease()
+        before = self.successor_preview_truth()
+        preview = self.signed_preview(marker)
+        self.assertEqual(preview["status"], "blocked")
+        self.assertEqual(preview["reason"], "approved-without-start")
+        self.assertNotIn("proposal_fingerprint", preview)
+        self.assertEqual(self.successor_preview_truth(), before)
+        self.assertEqual((len(self.health.preparation_calls), len(self.health.final_calls)), (2, 1))
+
+    async def test_unsent_signed_successor_rejects_foreign_workspace_and_broken_approval(self):
+        from control_plane_kit_operations.health_reobservation import read_health_reobservation
+        marker, _ = await self.unsent_signed_successor()
+        self.expire_successor_lease()
+        before = self.successor_preview_truth()
+        with self.unit_of_work() as uow:
+            with self.assertRaises(KeyError):
+                read_health_reobservation(uow.stores, "workspace-other", self.run_id,
+                    marker.activity_id, 2, marker.invocation_id, self.successor.subject_id)
+            from control_plane_kit_core.operations import EffectAttemptIdentity, RunId
+            from control_plane_kit_operations.execution_invocations import ExecutionInvocationKind
+            first = uow.stores.effect_attempts.get(EffectAttemptIdentity(RunId(self.run_id), marker.activity_id, 1))
+            root_marker = uow.stores.execution.original_final_invocation(first.state.identity,
+                original_event_id=first.original_start_event.event_id,
+                request_fingerprint=first.state.request_fingerprint,
+                kind=ExecutionInvocationKind.SIGNED_HEALTH_TRANSPORT)
+            action = uow.stores.activity_history.prepared_handoff_action(
+                "health-reobservation:" + root_marker.invocation_id)
+        self.assertIsNotNone(action)
+        for label, query in (
+                ("missing", "DELETE FROM cpk_operation_actions WHERE action_id=%s"),
+                ("torn", "UPDATE cpk_operation_actions SET payload=jsonb_set(payload, '{next_generation}', "
+                 "to_jsonb((payload->>'next_generation')::integer + 1)) WHERE action_id=%s")):
+            # Corrupt only the root approval in this caller-owned transaction.
+            # No commit: both cases roll back, and all tip reads remain real.
+            with self.subTest(approval=label), self.unit_of_work() as uow:
+                uow.stores.connection.execute(query, (action.action_id,))
+                with self.assertRaises(ValueError):
+                    read_health_reobservation(uow.stores, "workspace-a", self.run_id,
+                        marker.activity_id, 2, marker.invocation_id, self.successor.subject_id)
+            self.assertEqual(self.successor_preview_truth(), before)
+        self.assertEqual((len(self.health.preparation_calls), len(self.health.final_calls)), (4, 1))
+
+    async def test_unsent_signed_successor_requires_complete_history_and_exclusive_family(self):
+        from control_plane_kit_core.operations import EffectAttemptIdentity, RunId
+        from control_plane_kit_operations.execution_invocations import ExecutionInvocationKind
+        from control_plane_kit_operations.health_reobservation import read_health_reobservation
+        from psycopg.types.json import Jsonb
+        marker, _ = await self.unsent_signed_successor()
+        self.expire_successor_lease()
+        before = self.successor_preview_truth()
+        with self.unit_of_work() as uow:
+            first = uow.stores.effect_attempts.get(
+                EffectAttemptIdentity(RunId(self.run_id), marker.activity_id, 1))
+            root_marker = uow.stores.execution.original_final_invocation(first.state.identity,
+                original_event_id=first.original_start_event.event_id,
+                request_fingerprint=first.state.request_fingerprint,
+                kind=ExecutionInvocationKind.SIGNED_HEALTH_TRANSPORT)
+        self.assertIsNotNone(root_marker.decision.permission_revision)
+        with self.subTest(evidence="missing-root-permission-revision"), self.unit_of_work() as uow:
+            removed = uow.stores.connection.execute(
+                "DELETE FROM cpk_workspace_permission_receipts WHERE installation_id=%s AND workspace_id=%s "
+                "AND issuer=%s AND subject_id=%s AND kind=%s AND revision=%s RETURNING revision",
+                (self.installation, "workspace-a", self.member.issuer, self.member.subject_id,
+                 self.member.kind.value, root_marker.decision.permission_revision)).fetchall()
+            self.assertEqual(removed, [(root_marker.decision.permission_revision,)])
+            with self.assertRaises(ValueError):
+                read_health_reobservation(uow.stores, "workspace-a", self.run_id,
+                    marker.activity_id, 2, marker.invocation_id, self.successor.subject_id)
+        self.assertEqual(self.successor_preview_truth(), before)
+
+
+        with self.unit_of_work() as uow:
+            runtime = uow.stores.runtime_authorities.get_active_for_update(
+                "workspace-a", self.graph.runtimes["docker"].authority_ref)
+        extra = replace(marker, kind=ExecutionInvocationKind.PREPARED_RUNTIME_DISPATCH,
+                        runtime_registration_id=runtime.registration_id)
+        self.assertNotEqual(extra.invocation_id, marker.invocation_id)
+        with self.subTest(evidence="extra-planned-dispatch"), self.unit_of_work() as uow:
+            inserted = uow.stores.connection.execute(
+                "INSERT INTO cpk_execution_command_invocations "
+                "SELECT (jsonb_populate_record(NULL::cpk_execution_command_invocations, "
+                "to_jsonb(t) || %s::jsonb)).* FROM cpk_execution_command_invocations t "
+                "WHERE invocation_id=%s RETURNING invocation_id",
+                (Jsonb(dict(invocation_id=extra.invocation_id, kind=extra.kind.value,
+                            descriptor=extra.descriptor())), marker.invocation_id)).fetchall()
+            self.assertEqual(inserted, [(extra.invocation_id,)])
+            with self.assertRaises(ValueError):
+                read_health_reobservation(uow.stores, "workspace-a", self.run_id,
+                    marker.activity_id, 2, marker.invocation_id, self.successor.subject_id)
+        self.assertEqual(self.successor_preview_truth(), before)
+        self.assertEqual((len(self.health.preparation_calls), len(self.health.final_calls)), (4, 1))
+
+    async def test_unsent_signed_successor_history_survives_assignment_revocation(self):
+        from control_plane_kit_core.operations import EffectAttemptIdentity, RunId
+        from control_plane_kit_operations.read_services.run_graph import RunGraphReadService
+        from control_plane_kit_operations.postgres import PostgresUnitOfWork
+        from tests.draft_catalogue_fixture import principal
+        from control_plane_kit_operations.health_reobservation import signed_successor_approval
+        marker, _ = await self.unsent_signed_successor()
+        self.expire_successor_lease()
+        identity = EffectAttemptIdentity(RunId(self.run_id), marker.activity_id, 2)
+        with self.unit_of_work() as uow:
+            attempt = uow.stores.effect_attempts.get(identity)
+            intent = uow.stores.effect_attempt_intents.get(identity).intent
+            historical = signed_successor_approval(uow.stores, attempt, intent, marker)
+            runtime = uow.stores.runtime_authorities.get_active_for_update(
+                "workspace-a", self.graph.runtimes["docker"].authority_ref)
+        self.assignments.revoke(operations.RevokeManagedRuntimeAccess(self.admin_context,
+            "workspace-a", "docker", runtime.authority_ref, 1, IdempotencyKey("revoke-preview-assignment")))
+        before = self.successor_preview_truth()
+        with self.unit_of_work() as uow:
+            self.assertEqual(signed_successor_approval(uow.stores, attempt, intent, marker), historical)
+        reader = principal(scopes=(PolicyScope.INSTANCE_WORKSPACE_READ,)).command_context("workspace-a")
+        graph = RunGraphReadService(lambda: PostgresUnitOfWork(self.tracker._connect)).read(
+            "workspace-a", self.run_id, activity_id=marker.activity_id, context=reader).descriptor()
+        self.assertEqual([row["attempt"] for row in graph["attempts"]], [1, 2])
+        recovery = graph["attempts"][-1]["recovery"]
+        self.assertEqual({key: recovery[key] for key in ("root_attempt", "transport", "returned_key_count")},
+                         dict(root_attempt=1, transport="planned", returned_key_count=2))
+        with self.assertRaisesRegex(ValueError, "management assignment changed"):
+            self.successor_preview(marker)
+        self.assertEqual(self.successor_preview_truth(), before)
+        self.assertEqual((len(self.health.preparation_calls), len(self.health.final_calls)), (4, 1))
+
     async def test_signed_reobservation_successor_commits_and_replays_once(self):
         from control_plane_kit_operations.advancement import _require_recorded_health_reobservations
         from control_plane_kit_operations.read_services.run_graph import RunGraphReadService
@@ -930,7 +1206,8 @@ class PostgresCoordinatorHealthInvocationTests(_CoordinatorManagementPermissionF
             stores = uow.stores
             run = stores.execution.get_run(self.run_id)
             events = stores.execution.events_for_run(self.run_id)
-            self.assertEqual(_require_recorded_health_reobservations(stores, self.plan, run, events),
+            self.assertEqual(_require_recorded_health_reobservations(stores, stores.activity_history.get_plan(run.plan_id),
+                    stores.execution.get_request(run.admission.request_id), run, events),
                              frozenset((prior[1].state.identity,)))
         reader = principal(scopes=(PolicyScope.INSTANCE_WORKSPACE_READ,)).command_context("workspace-a")
         graph = RunGraphReadService(lambda: PostgresUnitOfWork(self.tracker._connect)).read(
@@ -1006,6 +1283,21 @@ class PostgresCoordinatorHealthInvocationTests(_CoordinatorManagementPermissionF
         self.assertEqual(len(self.health.preparation_calls), 4)
         self.assertEqual(len(self.health.final_calls), 1)
 
+        from control_plane_kit_operations.execution_invocations import ExecutionInvocationKind
+        receipt = self.receipt(command.execution)
+        reference = operations.ExecutionCommandReference(command.execution.run_id,
+            command.execution.idempotency_key.value, receipt.intent_fingerprint)
+        with self.unit_of_work() as uow:
+            denied = uow.stores.execution.command_invocation_for_slot(reference,
+                activity_id=marker.activity_id, kind=ExecutionInvocationKind.SIGNED_HEALTH_TRANSPORT)
+        self.assertEqual(denied.disposition.value, "denied")
+        self.expire_successor_lease()
+        before = self.successor_preview_truth()
+        with self.assertRaisesRegex(ValueError, "signed transport was already admitted or denied"):
+            self.successor_preview(denied)
+        self.assertEqual(self.successor_preview_truth(), before)
+        self.assertEqual(len(self.health.final_calls), 1)
+
     async def test_signed_reobservation_lost_second_verdict_never_dispatches_a_third(self):
         owner, original, marker = await self.signed_return()
         command, aid = self.approve_signed(original, marker)
@@ -1027,6 +1319,18 @@ class PostgresCoordinatorHealthInvocationTests(_CoordinatorManagementPermissionF
                 attempt = uow.stores.effect_attempts.get(EffectAttemptIdentity(RunId(self.run_id),
                     marker.activity_id, number))
                 self.assertEqual(attempt.state.status.value, "started")
+            from control_plane_kit_operations.execution_invocations import ExecutionInvocationKind
+            second = uow.stores.execution.original_final_invocation(attempt.state.identity,
+                original_event_id=attempt.original_start_event.event_id,
+                request_fingerprint=attempt.state.request_fingerprint,
+                kind=ExecutionInvocationKind.SIGNED_HEALTH_TRANSPORT)
+        self.assertEqual(second.outcome.value, "returned")
+        self.expire_successor_lease()
+        before = self.successor_preview_truth()
+        with self.assertRaises(ValueError):
+            self.successor_preview(second)
+        self.assertEqual(self.successor_preview_truth(), before)
+        self.assertEqual(len(self.health.final_calls), 2)
 
     async def test_signed_reobservation_regranted_assignment_is_not_the_approved_target(self):
         owner, original, marker = await self.signed_return()
@@ -1487,6 +1791,43 @@ class PostgresCoordinatorHealthInvocationTests(_CoordinatorManagementPermissionF
             self.assertEqual(attempt.state.status.value, "started")
             with self.assertRaises(KeyError):
                 uow.stores.effect_outcomes.get(attempt.state.identity, attempt.latest_transition_event.event_id)
+
+
+class SignedObservationHistoryTests(EffectAttemptRecordFixture, unittest.TestCase):
+    def test_one_read_and_one_adjacent_validation_per_successor(self):
+        from control_plane_kit_core.operations import ActivityEventKind
+        from control_plane_kit_operations.effect_attempts import EffectAttemptRecord
+        from control_plane_kit_operations.health_reobservation import _fold_signed_history, _SignedRead
+
+        # Count visits at the storage boundary. Authority and signed families
+        # are exercised separately with real records in the PostgreSQL cases.
+        def position(n):
+            state = self.state(attempt=n)
+            kind = ActivityEventKind.STEP_STARTED if n == 1 else ActivityEventKind.STEP_OBSERVATION_RESTARTED
+            start = self.event(state, kind, event_id=f"event-{n}", ordinal=n, occurred_at="2030-01-01T00:00:02Z")
+            return _SignedRead(EffectAttemptRecord(state, start, start), None, None, None, (), None)
+
+        for size in (2, 4, 32):
+            visits, pairs = [], []
+
+            def read():
+                for n in range(1, size + 1):
+                    visits.append(n)
+                    yield position(n)
+
+            def verify(previous, current, prefix):
+                self.assertEqual(prefix is None, previous.identity.attempt == 1)
+                pairs.append((previous.identity.attempt, current.identity.attempt))
+                return {"attempt": previous.identity.attempt}
+
+            result = _fold_signed_history(read(), verify)
+            self.assertEqual(visits, list(range(1, size + 1)))
+            self.assertEqual(pairs, [(n, n + 1) for n in range(1, size)])
+            self.assertEqual(tuple(i.attempt for i in result.covered), tuple(visits))
+            self.assertEqual(result.tip.identity.attempt, size)
+        for sequence in ((1, 3), (1, 2, 2), (2, 3)):
+            with self.subTest(sequence=sequence), self.assertRaisesRegex(ValueError, "not contiguous"):
+                _fold_signed_history(map(position, sequence), verify)
 
 
 class ManagedHealthAdapterRegistrationTests(unittest.TestCase):

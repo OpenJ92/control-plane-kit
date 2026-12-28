@@ -11,7 +11,8 @@ from control_plane_kit_core.operations import (
     EffectAttemptTransitionKind,
     RunId,
 )
-from control_plane_kit_core.planning import ActivityId
+from control_plane_kit_core.planning import ActivityId, WaitForHealthy
+from control_plane_kit_core.planning.saga import is_health_reobservation_operation
 from control_plane_kit_core.policies import PolicyScope
 from control_plane_kit_core.runtime_effect_observation import (
     RuntimeEffectIntent,
@@ -126,6 +127,8 @@ def _valid_start_command(command: object, *, reobservation=False) -> bool:
         or type(transition.request_fingerprint) is not str
         or not _valid_start_transition(transition, reobservation=reobservation)
         or type(intent) is not RuntimeEffectIntent
+        or (reobservation and transition.identity.attempt > 2 and
+            (type(intent.operation) is WaitForHealthy or not is_health_reobservation_operation(intent.operation)))
         or type(intent.source) is not RuntimeEffectIntentSource
         or type(intent.source.run_id) is not RunId
         or type(intent.source.run_id.value) is not str
@@ -189,8 +192,8 @@ def _valid_start_transition(transition: EffectAttemptTransition, *, reobservatio
     return (
         transition.kind is EffectAttemptTransitionKind.STARTED
         and ((identity.attempt == 1 and transition.prior_attempt is None and not reobservation)
-             or (identity.attempt == 2 and reobservation and transition.prior_attempt
-                 == EffectAttemptIdentity(identity.run_id, identity.activity_id, 1)))
+             or (identity.attempt >= 2 and reobservation and transition.prior_attempt
+                 == EffectAttemptIdentity(identity.run_id, identity.activity_id, identity.attempt - 1)))
         and reconstructed == transition
     )
 
